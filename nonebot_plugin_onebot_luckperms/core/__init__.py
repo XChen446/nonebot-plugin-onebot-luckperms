@@ -1,20 +1,9 @@
-from .models import ContextSet, PermissionNode, User, Group, QueryOptions
-from .engine import PermissionEngine
+"""Platform metadata and contexts, not a permission engine."""
+from .models import ContextSet, PermissionNode, QueryOptions
 from .registry import NodeRegistry, register_node
-from .exceptions import CircularInheritanceError, PermissionException
 from .context_provider import register_context_provider, ContextProvider
 
 __all__ = [
-    "ContextSet",
-    "PermissionNode",
-    "User",
-    "Group",
-    "QueryOptions",
-    "PermissionEngine",
-    "NodeRegistry",
-    "register_node",
-    "CircularInheritanceError",
-    "PermissionException",
-    "register_context_provider",
-    "ContextProvider",
+    "ContextSet", "PermissionNode", "QueryOptions", "NodeRegistry",
+    "register_node", "register_context_provider", "ContextProvider",
 ]

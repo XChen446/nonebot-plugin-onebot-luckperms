@@ -1,6 +1,18 @@
+"""Configurable chat messages; no permission checks or backend side effects.
+
+Legacy keys remain loadable for existing custom YAML. Keys for removed operations
+(user/group clone, group rename, primary group) are inactive compatibility entries:
+retaining their text does not enable those commands. Legacy editor_apply_ok and
+editor failure keys are also compatibility-only; use the explicit editor outcomes.
+Never pass remote responses as usage/target. Only locally generated usage and
+validated identifiers belong in display parameters; credentials/errors are redacted.
+"""
 from __future__ import annotations
 
 import asyncio
+import re
+from string import Formatter
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Dict, Optional
 import yaml
@@ -44,10 +56,23 @@ _DEFAULT_MESSAGES: Dict[str, str] = {
     "parent_cleared": "{entity}: parents cleared",
     "parent_no_parents": "{entity} has no parents.",
     "primary_group_set": "User {entity} primary group set to {group}.",
-    "editor_opened": "Web Editor opened: {url}",
-    "editor_failed": "Editor failed: {error}",
-    "editor_apply_ok": "Applied edits for code: {code}",
-    "editor_apply_failed": "Apply failed: {error}",
+    "permission_denied": "你没有执行此命令的权限，请联系管理员。",
+    "backend_unavailable": "官方后端暂不可用，请稍后查询或联系管理员。",
+    "backend_auth_failed": "官方后端鉴权失败，请管理员检查后端凭据与授权；这不是聊天用户权限拒绝。",
+    "backend_rejected": "官方后端拒绝了请求，请检查参数或联系管理员；未自动重试。",
+    "target_not_found": "目标不存在，请检查用户、组或轨道标识。",
+    "invalid_arguments": "参数无效。用法：{usage}",
+    "write_unknown": "写入结果未知，请求可能已生效；请查询官方状态，勿重复提交。未自动重试或回滚。",
+    "editor_unconfigured": "编辑器桥未配置或不可用，请联系管理员配置官方 Java 编辑扩展。",
+    "editor_opened": "Web 编辑器已开启：{url}\n保存后请手动使用 /lp applyedits <应用码>；不会实时自动应用。",
+    "editor_manual": "保存编辑后，请手动使用 /lp applyedits <应用码>；不会实时自动应用。",
+    "editor_applied": "编辑已应用；请查询官方状态确认，未承诺跨实体事务。",
+    "editor_partial": "编辑仅部分应用；请查询官方状态，勿重复提交。未自动重试或回滚。",
+    "editor_unknown": "编辑应用结果未知，部分或全部写入可能已生效；请查询官方状态，勿重复提交。未自动重试或回滚。",
+    "editor_rejected": "编辑请求已拒绝；请检查会话、应用码及编辑范围，或联系管理员。",
+    "editor_failed": "编辑器启动失败，请联系管理员。",
+    "editor_apply_ok": "编辑已应用；请查询官方状态确认。",
+    "editor_apply_failed": "编辑应用失败或结果未知；请查询官方状态，勿重复提交。",
 }
 
 _messages: Dict[str, str] = {}
@@ -57,6 +82,7 @@ _loaded_path: Optional[Path] = None
 async def load_messages(path: Optional[str] = None):
     global _messages, _loaded_path
     _messages = dict(_DEFAULT_MESSAGES)
+    _loaded_path = None
 
     if not path:
         return
@@ -97,15 +123,95 @@ def _read_file(p: Path) -> str:
         return f.read()
 
 
+_REDACTED = "[已隐藏]"
+_SENSITIVE_PARTS = (
+    "token", "secret", "password", "authorization", "credential", "apikey",
+    "bridgekey", "restkey", "error", "exception", "response", "remote", "code",
+)
+_SECRET_TEXT = re.compile(
+    r"(?i)\bBearer\s+[^\s,;]+|"
+    r"\b(?:[\w-]*(?:token|secret|password|api[_-]?key|authorization|credential)[\w-]*)"
+    r"\s*[:=]\s*[^\s&;,]+"
+)
+_URL_TEXT = re.compile(r"https?://[^\s<>]+", re.IGNORECASE)
+
+
+def _safe_url(match: re.Match) -> str:
+    # Editor session URLs are deliberately displayable, but URL credentials and
+    # secret query parameters are not. Do not reinterpret remote error bodies.
+    value = match.group(0)
+    try:
+        parsed = urlsplit(value)
+        if parsed.username is not None or parsed.password is not None:
+            return _REDACTED
+    except ValueError:
+        return _REDACTED
+    return _SECRET_TEXT.sub(_REDACTED, value)
+
+
+def _safe_parameter(name: str, value: object) -> object:
+    normalized = re.sub(r"[^a-z0-9]", "", name.lower())
+    if any(part in normalized for part in _SENSITIVE_PARTS):
+        return _REDACTED
+    # Never invoke an exception's or arbitrary remote object's __str__/__format__.
+    if type(value) not in (str, int, float, bool, type(None)):
+        return _REDACTED
+    if isinstance(value, str):
+        value = _URL_TEXT.sub(_safe_url, value)
+        value = _SECRET_TEXT.sub(_REDACTED, value)
+        return "".join(c for c in value if ord(c) >= 32 or c in "\n\t")[:4096]
+    return value
+
+
+class _SafeFormatter(Formatter):
+    def get_field(self, field_name, args, kwargs):
+        # Templates may use simple named parameters only. Traversal could expose
+        # object attributes, mapping secrets or exception internals.
+        if not field_name.isidentifier():
+            return _REDACTED, field_name
+        return super().get_field(field_name, args, kwargs)
+
+
 def msg(key: str, **kwargs) -> str:
+    """Format a configured template with safe, simple named parameters.
+
+    Missing parameters retain the entire original template (legacy behavior).
+    error/remote-error/credential/application-code parameters are never echoed,
+    even in custom legacy templates. Use usage only for locally produced help.
+    """
     template = _messages.get(key, _DEFAULT_MESSAGES.get(key, key))
     if kwargs:
         try:
-            return template.format(**kwargs)
-        except KeyError as e:
-            logger.warning(f"Missing placeholder {e} in message '{key}'")
+            safe = {name: _safe_parameter(name, value) for name, value in kwargs.items()}
+            return _SafeFormatter().vformat(template, (), safe)
+        except (KeyError, ValueError, IndexError, TypeError):
+            logger.warning("Message template has missing or invalid placeholders; using template")
             return template
     return template
+
+
+def format_backend_error(error: Exception, operation_is_write: bool = False,
+                         target: object = None) -> str:
+    """Return a message KEY without formatting/logging exceptions or remote data.
+
+    Pass target only for an entity lookup (GET), never for health/list/route 404.
+    It is a classification hint and is not rendered. Explicit HTTP 401/403 mean
+    backend credentials/authorization, never chat-user permission_denied. A write
+    with transport/protocol/5xx failure has an unknown outcome, not a safe retry.
+    CommandUsageError is intentionally not classified here: the command layer
+    supplies locally generated usage to msg('invalid_arguments', usage=...).
+    """
+    # Both BackendHTTPError and BridgeHTTPError expose a numeric status. No
+    # dependency on transport implementation or remote exception text is needed.
+    status = getattr(error, "status", None)
+    if type(status) is int:
+        if status in (401, 403):
+            return "backend_auth_failed"
+        if status == 404 and not operation_is_write and target is not None:
+            return "target_not_found"
+        if 400 <= status < 500 and status not in (408, 429):
+            return "backend_rejected" if operation_is_write or status != 404 else "backend_unavailable"
+    return "write_unknown" if operation_is_write else "backend_unavailable"
 
 
 async def _export_defaults(path: str):

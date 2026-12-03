@@ -1,0 +1,178 @@
+"""Real YAML loading in pytest's temporary workspace; no system configuration writes."""
+import pytest
+import yaml
+
+from nonebot_plugin_onebot_luckperms import message
+from nonebot_plugin_onebot_luckperms.backend.models import (
+    BackendError, BackendHTTPError, BackendProtocolError,
+)
+from nonebot_plugin_onebot_luckperms.editor.bridge import BridgeHTTPError
+
+NEW_KEYS = (
+    'permission_denied', 'backend_unavailable', 'backend_auth_failed',
+    'backend_rejected', 'target_not_found', 'invalid_arguments', 'write_unknown',
+    'editor_unconfigured', 'editor_opened', 'editor_manual', 'editor_applied',
+    'editor_partial', 'editor_unknown', 'editor_rejected',
+)
+
+
+@pytest.fixture(autouse=True)
+def isolate_messages(monkeypatch):
+    monkeypatch.setattr(message, '_messages', {})
+    monkeypatch.setattr(message, '_loaded_path', None)
+
+
+@pytest.mark.parametrize('key', NEW_KEYS)
+def test_new_defaults_are_chinese_without_config(key):
+    result = message.msg(key)
+    assert result != key
+    assert any('\u4e00' <= c <= '\u9fff' for c in result)
+
+
+async def test_real_yaml_overrides_every_new_key(tmp_path):
+    path = tmp_path / 'workspace' / 'data' / 'oblp' / 'messages.yml'
+    path.parent.mkdir(parents=True)
+    overrides = {key: f'自定义反馈：{key}' for key in NEW_KEYS}
+    path.write_text(yaml.safe_dump(overrides, allow_unicode=True), encoding='utf-8')
+    before = path.read_bytes()
+    await message.load_messages(str(path))
+    assert message._loaded_path == path
+    for key, value in overrides.items():
+        assert message.msg(key) == value
+    assert path.read_bytes() == before
+
+
+async def test_old_yaml_is_retained_and_inactive_keys_still_load(tmp_path):
+    path = tmp_path / 'messages.yml'
+    raw = 'group_cloned: "旧配置 {name} => {new_name}"\neditor_failed: "旧反馈 {error}"\n'
+    path.write_text(raw, encoding='utf-8')
+    await message.load_messages(str(path))
+    assert path.read_text(encoding='utf-8') == raw
+    assert message.msg('group_cloned', name='a', new_name='b') == '旧配置 a => b'
+    assert message.msg('editor_failed', error=RuntimeError('remote-secret')) == '旧反馈 [已隐藏]'
+    assert 'inactive compatibility entries' in message.__doc__
+    assert message.msg('editor_applied') != 'editor_applied'
+
+
+async def test_export_new_file_only_and_reset_loaded_path(tmp_path):
+    path = tmp_path / 'new-workspace' / 'messages.yml'
+    await message.load_messages(str(path))
+    loaded = yaml.safe_load(path.read_text(encoding='utf-8'))
+    assert set(NEW_KEYS) <= loaded.keys()
+    assert 'group_cloned' in loaded
+    await message.load_messages(str(path))
+    assert message._loaded_path == path
+    await message.load_messages()
+    assert message._loaded_path is None
+    assert message.msg('permission_denied') == loaded['permission_denied']
+
+
+@pytest.mark.parametrize('raw', ['', '[one, two]', 'permission_denied: [not, text]', 'x: ['])
+async def test_invalid_yaml_falls_back_without_rewriting(tmp_path, raw):
+    path = tmp_path / 'messages.yml'
+    path.write_text(raw, encoding='utf-8')
+    await message.load_messages(str(path))
+    assert message.msg('permission_denied') == message._DEFAULT_MESSAGES['permission_denied']
+    assert path.read_text(encoding='utf-8') == raw
+
+
+def test_missing_placeholder_preserves_whole_template():
+    message._messages['invalid_arguments'] = '用法 {usage}；缺少 {missing}'
+    assert message.msg('invalid_arguments', usage='help') == '用法 {usage}；缺少 {missing}'
+    assert message.msg('invalid_arguments') == '用法 {usage}；缺少 {missing}'
+    assert message.msg('unknown-key') == 'unknown-key'
+
+
+def test_safe_normal_parameters_and_numeric_format():
+    message._messages['user_created'] = '用户 {user_id}；数量 {count:03d}'
+    assert message.msg('user_created', user_id='42', count=2) == '用户 42；数量 002'
+    assert 'permission set <node>' in message.msg('invalid_arguments', usage='permission set <node>')
+
+
+@pytest.mark.parametrize('name', [
+    'token', 'api_key', 'bridge_key', 'remoteerror', 'error', 'response',
+    'exception', 'password', 'authorization', 'application_code',
+])
+def test_sensitive_parameters_never_echo_even_in_custom_templates(name):
+    message._messages['editor_failed'] = '反馈 {' + name + '}'
+    assert message.msg('editor_failed', **{name: 'TOPSECRET'}) == '反馈 [已隐藏]'
+
+
+def test_arbitrary_objects_and_traversal_do_not_expose_secrets():
+    class Hostile:
+        def __str__(self):
+            raise AssertionError('must not stringify remote data')
+
+        def __format__(self, spec):
+            raise AssertionError('must not format remote data')
+
+    message._messages['editor_failed'] = '{detail} {detail.secret} {detail[secret]}'
+    assert message.msg('editor_failed', detail=Hostile()) == '[已隐藏] [已隐藏] [已隐藏]'
+
+
+@pytest.mark.parametrize('value', [
+    'Bearer TOPSECRET', 'token=TOPSECRET', 'api_key:TOPSECRET',
+    'https://user:TOPSECRET@example.invalid/',
+    'https://example.invalid/editor?token=TOPSECRET&view=1',
+])
+def test_secret_text_in_ordinary_parameters_is_redacted(value):
+    message._messages['target_not_found'] = '{target}'
+    assert 'TOPSECRET' not in message.msg('target_not_found', target=value)
+
+
+def test_editor_url_and_manual_instruction_without_echoing_apply_code():
+    url = 'https://editor.example.invalid/session/public-id'
+    assert url in message.msg('editor_opened', url=url)
+    assert '/lp applyedits' in message.msg('editor_opened', url=url)
+    assert '不会实时自动应用' in message.msg('editor_manual')
+    assert 'TOPSECRET' not in message.msg('editor_apply_ok', code='TOPSECRET')
+    assert '部分' in message.msg('editor_partial')
+    assert '未知' in message.msg('editor_unknown')
+    assert '勿重复提交' in message.msg('write_unknown')
+
+
+@pytest.mark.parametrize('status,write,target,expected', [
+    (404, False, 'group-a', 'target_not_found'),
+    (404, False, None, 'backend_unavailable'),
+    (404, True, 'group-a', 'backend_rejected'),
+    (401, False, None, 'backend_auth_failed'),
+    (403, False, 'group-a', 'backend_auth_failed'),
+    (401, True, None, 'backend_auth_failed'),
+    (403, True, 'group-a', 'backend_auth_failed'),
+    (400, False, None, 'backend_rejected'),
+    (422, True, None, 'backend_rejected'),
+    (500, False, 'group-a', 'backend_unavailable'),
+    (500, True, 'group-a', 'write_unknown'),
+    (503, True, None, 'write_unknown'),
+    (408, True, None, 'write_unknown'),
+    (429, False, None, 'backend_unavailable'),
+])
+def test_backend_http_classification(status, write, target, expected):
+    error = BackendHTTPError(status)
+    before = vars(error).copy()
+    key = message.format_backend_error(error, write, target)
+    assert key == expected
+    assert vars(error) == before
+    assert key != 'permission_denied'
+    assert message.msg(key) != key
+
+
+@pytest.mark.parametrize('error', [
+    TimeoutError('remote-secret'), OSError('remote-secret'),
+    BackendError('remote-secret'), BackendProtocolError('remote-secret'),
+    RuntimeError('Bearer remote-secret'),
+])
+@pytest.mark.parametrize('write', [False, True])
+def test_transport_and_protocol_classification_do_not_render_error(error, write):
+    key = message.format_backend_error(error, write, target='secret-target')
+    assert key == ('write_unknown' if write else 'backend_unavailable')
+    result = message.msg(key)
+    assert 'remote-secret' not in result
+    assert 'secret-target' not in result
+
+
+def test_bridge_http_and_classifier_are_configuration_independent():
+    message._messages['backend_auth_failed'] = '自定义后端鉴权反馈'
+    assert message.format_backend_error(BridgeHTTPError(403)) == 'backend_auth_failed'
+    assert message.msg(message.format_backend_error(BridgeHTTPError(403))) == '自定义后端鉴权反馈'
+    assert message.format_backend_error(BridgeHTTPError(500), True) == 'write_unknown'

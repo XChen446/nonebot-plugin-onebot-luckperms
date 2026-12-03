@@ -4,6 +4,8 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+# Java bridge build outputs and compile-only official libraries
+java-editor-bridge/target/
 *.egg
 
 # Virtual environment

@@ -1,414 +1,149 @@
 # nonebot-plugin-onebot-luckperms (OBLP)
 
-A LuckPerms-style permission node management system for NoneBot2 + OneBot adapter.
+Official LuckPerms REST integration for NoneBot2 and OneBot v11. Permission calculation and persistence belong to Standalone; Python only adapts platform identity, trusted contexts, permission hooks and supported chat operations.
 
-> For Chinese documentation see README.md
+> **0.2 is a breaking rewrite.** Local memory/SQLite/Redis permission stores, `get_store`, local `User/Group` evaluation, role default grants and the Python decision cache are removed. Existing data is not automatically read, deleted or migrated.
+>
+> Set official NoneBot `SUPERUSERS` (plural, JSON array). Each startup removes old user memberships and deletes/recreates the reserved `_oblp_builtin_envsuperusers` group, granting `luckperms.*` via context-free inheritance to the current list. The group is exclusively plugin-owned; manual edits are discarded. No `role=superuser` or local authorization bypass exists.
 
----
+[中文文档](./README.md)
 
-## Table of Contents
+## Connect to the official backend
 
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Configuration](#configuration)
-- [Command Reference](#command-reference)
-- [Built-in Context Keys](#built-in-context-keys)
-- [Registering Permission Nodes (for Developers)](#registering-permission-nodes-for-developers)
-- [ContextProvider (for Developers)](#contextprovider-for-developers)
-- [API Reference](#api-reference)
-
----
-
-## Installation
+Run Standalone with the [official REST extension](https://github.com/LuckPerms/rest-api). The inspected REST build uses Java 21. Pin and validate the actual version/image you deploy, persist its data directory, and configure backend authentication. A Minecraft server is not required.
 
 ```bash
 pip install nonebot-plugin-onebot-luckperms
 ```
-
-With SQLite backend (default):
-
-```bash
-pip install nonebot-plugin-onebot-luckperms[sqlite]
-```
-
-With Redis backend:
-
-```bash
-pip install nonebot-plugin-onebot-luckperms[redis]
-```
-
-All backends:
-
-```bash
-pip install nonebot-plugin-onebot-luckperms[all]
-```
-
----
-
-## Quick Start
-
-Add the plugin in your NoneBot2 `pyproject.toml` or `.env`:
 
 ```toml
 [tool.nonebot]
 plugins = ["nonebot_plugin_onebot_luckperms"]
 ```
 
-All `/lp` commands require **SUPERUSER** permission (configure `SUPERUSER=123456` in `.env`).
-
-### Grant a permission to a user
-
-```text
-/lp user 123456 permission set myplugin.ban true
-```
-
-### Create a group and assign permissions
-
-```text
-/lp creategroup admin 100
-/lp group admin permission set myplugin.kick true
-/lp user 123456 parent add admin
-```
-
-### Permission scoped to a specific group
-
-```text
-/lp user 123456 permission set myplugin.mute true group_id=987654
-```
-
-### Temporary permission (auto-expires after 30 minutes)
-
-```text
-/lp user 123456 permission settemp myplugin.ban true 30m
-```
-
-### Open Web Editor
-
-```text
-/lp editor
-```
-
-When opened in a group chat, the editor automatically includes all group members in the user list.
-
----
-
-## Configuration
-
-Set via `.env` or environment variables (prefix `OBLP_`):
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `OBLP_STORE_TYPE` | `sqlite` | Storage backend: `memory` / `sqlite` / `redis` |
-| `OBLP_REDIS_URL` | `redis://localhost:6379/0` | Redis connection URL |
-| `OBLP_DEFAULT_GROUP_OWNER` | `["*"]` | Nodes auto-granted to group owners |
-| `OBLP_DEFAULT_GROUP_ADMIN` | `[]` | Nodes auto-granted to group admins |
-| `OBLP_DEFAULT_GROUP_MEMBER` | `[]` | Nodes auto-granted to regular members |
-| `OBLP_SUPERUSER_INHERIT` | `["luckperms.*"]` | Nodes auto-granted to SUPERUSER |
-| `OBLP_CACHE_TTL` | `300` | Permission cache TTL (seconds), `0` to disable |
-
-### Example
-
 ```ini
-SUPERUSER=123456
-OBLP_STORE_TYPE=sqlite
-OBLP_DEFAULT_GROUP_ADMIN=["myplugin.mute","myplugin.kick"]
-OBLP_DEFAULT_GROUP_MEMBER=[]
+OBLP_REST_URL=http://127.0.0.1:8080
+OBLP_REST_API_KEY=
+OBLP_REQUEST_TIMEOUT=10
+OBLP_CONTEXT_TIMEOUT=5
 ```
 
-### Data Storage
+| Setting | Default | Meaning |
+|---|---|---|
+| `OBLP_REST_URL` | local port 8080 | REST base URL, including an optional proxy path prefix |
+| `OBLP_REST_API_KEY` | empty | Private Bearer credential when backend auth is enabled |
+| `OBLP_REQUEST_TIMEOUT` | 10 seconds | HTTP request deadline |
+| `OBLP_CONTEXT_TIMEOUT` | 5 seconds | Total identity/provider deadline |
 
-The SQLite database and the custom message file are stored in the data directory managed by
-`nonebot-plugin-localstore`. You can customize it with the `LOCALSTORE_*` environment variables
-(e.g. `LOCALSTORE_PLUGIN_DATA_DIR`).
+Use HTTPS and authentication across networks. The client does not follow redirects, replay writes or cache decisions. Failed startup health checks prevent initialization. Undefined results, transport/protocol errors, invalid identities and failed context providers deny authorization.
 
----
+Official caches and cross-instance messaging still need configuration; absence of Python caching is not a distributed consistency guarantee.
 
-## Command Reference
+## Bootstrap administrator permissions
 
-All commands start with `/lp`. Each command is protected by a corresponding `luckperms.*` permission node.
+```dotenv
+SUPERUSERS=["123456","onebot:987654"]
+```
 
-SUPERUSER has `luckperms.*` by default (all commands). Group owners have `luckperms.help` by default (help only).
+The plugin reads NoneBot's parsed `driver.config.superusers`. Bare QQ IDs and `onebot:` entries are supported; other adapters are ignored. Startup first removes old user inheritance references, deletes/recreates the reserved group, writes `luckperms.*=true`, and assigns context-free, non-expiring membership only to the current list. Group deletion alone is not assumed to remove user references. Empty lists remove all managed memberships. Other direct/manual grants survive removal. Failed writes abort initialization; the next startup rebuilds again, without a ledger or local grants. Shared-backend instances must use the same list and avoid concurrent startup. Never use or modify the reserved group manually. Plugin commands reject group writes, membership edits and destructive parent/user/track operations affecting protected membership; startup uses its separate internal path. This does not intercept official console/editor or direct REST writes bypassing the plugin. REST credentials need management write access; console bootstrap is unnecessary.
 
-### General Commands
+External IDs map to deterministic namespace UUIDs. OneBot v11 private and group events share one subject; role, group and bot IDs remain contexts. In an initialized NoneBot development environment:
 
-| Command | Required Node | Description |
-|---------|--------------|-------------|
-| `/lp help` | `luckperms.help` | Show help |
-| `/lp sync` | `luckperms.sync` | Reload data from storage |
-| `/lp info` | `luckperms.info` | Show statistics |
-| `/lp editor` | `luckperms.editor` | Open LuckPerms Web Editor |
-| `/lp applyedits <code>` | `luckperms.applyedits` | Apply Web Editor edits |
+```python
+import nonebot
+nonebot.init(driver="~aiohttp")
+assert nonebot.load_plugin("nonebot_plugin_onebot_luckperms") is not None
+from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user
+print(subject_for_user("123456"))
+```
 
-### User Management
-
-| Command | Required Node | Description |
-|---------|--------------|-------------|
-| `/lp user <id> info` | `luckperms.user.info` | Show user details |
-| `/lp user <id> permission ...` | `luckperms.user.permission` | Manage user permissions |
-| `/lp user <id> parent ...` | `luckperms.user.parent` | Manage group membership |
-| `/lp user <id> promote <track>` | `luckperms.user.promote` | Promote along a track |
-| `/lp user <id> demote <track>` | `luckperms.user.demote` | Demote along a track |
-| `/lp user <id> clear [ctx...]` | `luckperms.user.clear` | Clear all permission nodes |
-| `/lp user <id> clone <target>` | `luckperms.user.clone` | Clone user |
-| `/lp user <id> editor` | `luckperms.editor` | Edit this user in the editor |
-| `/lp user create <id>` | `luckperms.user.create` | Create a user |
-| `/lp user delete <id>` | `luckperms.user.delete` | Delete a user |
-| `/lp user list` | `luckperms.user.list` | List all users |
-
-### Group Management
-
-| Command | Required Node | Description |
-|---------|--------------|-------------|
-| `/lp group <name> info` | `luckperms.group.info` | Show group details |
-| `/lp group <name> permission ...` | `luckperms.group.permission` | Manage group permissions |
-| `/lp group <name> parent ...` | `luckperms.group.parent` | Inheritance management |
-| `/lp group <name> setweight <weight>` | `luckperms.group.setweight` | Set weight |
-| `/lp group <name> setdisplayname <name>` | `luckperms.group.setdisplayname` | Set display name |
-| `/lp group <name> clear [ctx...]` | `luckperms.group.clear` | Clear permissions |
-| `/lp group <name> rename <new>` | `luckperms.group.rename` | Rename group |
-| `/lp group <name> clone <new>` | `luckperms.group.clone` | Clone group |
-| `/lp group <name> listmembers` | `luckperms.group.listmembers` | List group members |
-| `/lp group <name> editor` | `luckperms.editor` | Edit this group in the editor |
-| `/lp creategroup <name> [weight]` | `luckperms.group.create` | Create a group |
-| `/lp deletegroup <name>` | `luckperms.group.delete` | Delete a group |
-| `/lp listgroups` | `luckperms.group.list` | List all groups |
-
-### Track Commands (stub)
-
-| Command | Required Node | Description |
-|---------|--------------|-------------|
-| `/lp track <name> ...` | `luckperms.*` | Track operations |
-
-### System Commands
-
-| Command | Required Node | Description |
-|---------|--------------|-------------|
-| `/lp check <user> <node> [ctx...]` | `luckperms.check` | Simulate a permission check |
-| `/lp tree [scope]` | `luckperms.tree` | Visualize the permission inheritance tree |
-
-### Temporary Duration Format
-
-| Format | Meaning |
-|--------|---------|
-| `30s` | 30 seconds |
-| `5m` | 5 minutes |
-| `2h` | 2 hours |
-| `1d` | 1 day |
-
----
-
-## Built-in Context Keys
-
-Permission nodes can be scoped with `key=value` context constraints. These are injected automatically by the system:
-
-| Context Key | Type | Source          | Example Value |
-|-------------|------|-----------------|---------------|
-| `platform` | `str` | Adapter type    | `onebot_v11`, `onebot_v12` |
-| `user_id` | `str` | Sender's number | `123456` |
-| `group_id` | `str` | Group number    | `987654` |
-| `role` | `str` | Group role      | `owner`, `admin`, `member`, `superuser` |
-
-Third-party plugins can register custom context keys via ContextProvider (see below).
-
-### Context Usage Examples
-
-Only effective in group 123456:
+Use that mapped UUID in the official console:
 
 ```text
-/lp user 123456 permission set myplugin.ban true group_id=123456
+lp user <mapped UUID> permission set luckperms.* true
 ```
 
-Only effective for admins:
+Do not pass a QQ number to the official server as a UUID. Generated usernames are display identifiers, not authentication. Explicit official identities in chat use `uuid:<UUID>`; platform references use `platform:<platform>:<id>`.
 
-```text
-/lp user 123456 permission set myplugin.kick true role=admin
-```
-
-Only effective for group owner in group 123456:
-
-```text
-/lp group admin permission set myplugin.ban true group_id=123456 role=owner
-```
-
----
-
-## Registering Permission Nodes (for Developers)
-
-### Basic Usage
+## Enforce permissions
 
 ```python
 from nonebot import on_command
 from nonebot_plugin_onebot_luckperms import register_node, require
 
-# Register at plugin load time
-register_node("myplugin.ban", "Ban a user", default=False)
-
-# Bind to a command
-ban = on_command("ban", permission=require("myplugin.ban"))
-
-@ban.handle()
-async def _():
-    await ban.send("Banned")
+register_node("demo.ban", "Ban command", default=False)
+ban = on_command("ban", permission=require("demo.ban"))
 ```
 
-### Registering with Default Context
+`QueryOptions` uses the five official default flags. The pinned REST implementation rejects an empty flag array; disable inheritance by removing only `resolve_inheritance` while keeping the other four flags. Health uses the actual `healthy` property, and player-save outcomes retain uppercase official enum names instead of erroneous OpenAPI examples.
 
-```python
-from nonebot_plugin_onebot_luckperms import register_node, ContextSet
+Registration is discovery metadata only. `default=True` raises an error. Configure default grants in the official default group, optionally scoped by contexts. Old prefix/deny/glob rules are not preserved; official configured calculators decide.
 
-# Only group owners have this by default
-register_node("myplugin.admincmd", "Admin command", default=True,
-              contexts=ContextSet({"role": "owner"}))
+`require_any` and `require_all` combine individual official results; neither implements inheritance. Empty permission lists are errors. Adding a native OR permission deliberately introduces an independent authorization path.
 
-# Only in specific group + admin role
-register_node("myplugin.vipcmd", "VIP command", default=True,
-              contexts=ContextSet({"group_id": "123456", "role": "admin"}))
-```
+### Trusted contexts
 
-### require / require_any / require_all
-
-```python
-from nonebot_plugin_onebot_luckperms import require, require_any, require_all
-from nonebot.adapters.onebot.v11.permission import GROUP_ADMIN
-
-# Single node
-cmd = on_command("cmd", permission=require("myplugin.cmd"))
-
-# Multi-node OR
-cmd = on_command("cmd", permission=require_any("node.a", "node.b"))
-
-# Multi-node AND
-cmd = on_command("cmd", permission=require_all("node.a", "node.b"))
-
-# Combine with native permissions
-cmd = on_command("cmd", permission=require("myplugin.cmd") | GROUP_ADMIN)
-```
-
-### Retrieving Permission Context
-
-```python
-from nonebot_plugin_onebot_luckperms import get_context
-
-@cmd.handle()
-async def _():
-    ctx = get_context()
-    if not ctx:
-        return
-    print(ctx.user.user_id)       # "123456"
-    print(ctx.identity.role)      # "admin"
-    print(ctx.resolved_nodes)     # {"myplugin.ban": True, ...}
-```
-
----
-
-## ContextProvider (for Developers)
-
-ContextProvider lets third-party plugins inject custom context key-value pairs into the global permission resolution pipeline.
-
-### Define and Register
+Reserved keys are `platform`, `user_id`, `group_id`, `role`, and `bot_id`. Providers must declare a nonempty key set, cannot overwrite reserved/provider-owned keys, and must only return declared keys. Provider failure or timeout denies the check.
 
 ```python
 from nonebot_plugin_onebot_luckperms import register_context_provider
 
 class BindProvider:
-    context_keys = {"bind"}  # Declare which keys this provider produces
-
+    context_keys = {"bind"}
     async def __call__(self, bot, event, current_ctx):
-        # Query from database or API
         return {"bind": "true"}
 
 register_context_provider(BindProvider())
 ```
 
-After registration, any plugin can leverage this context:
+`ContextSet.from_pairs`/`to_pairs` retain same-key multiple values. `to_dict` rejects lossy conversion. Providers are trusted application code; do not accept user-supplied roles as authoritative.
 
-```python
-register_node("someplugin.premium", default=True,
-              contexts=ContextSet({"bind": "true"}))
+`get_context()` returns `subject_id`, `identity`, `query_options`, `decisions`, `matched_node`, and `timestamp`. Decisions only contain keys actually checked in this invocation; old `user` and `resolved_nodes` fields are removed.
+
+The permission wrapper bridges checker-child evidence back to the matcher task and validates bot/event/permission scope. Ambiguous OR combinations of independent OBLP checkers return no single snapshot; native-only authorization has no OBLP matched evidence. Do not unpack checkers into a new native `Permission`, which discards the evidence bridge.
+
+## Chat management
+
+`/lp` exposes supported REST operations, not arbitrary console execution. Every operation checks its exact permission node through the same platform adapter; there is no local wildcard fallback.
+
+Use `/lp help` for current syntax. Common operations include users/groups, contextual nodes, temporary permission nodes, permanent inheritance nodes, group weight/display nodes, tracks and official checks. Promotion/demotion uses official track endpoints.
+
+```text
+/lp createuser 123456
+/lp user 123456 permission set demo.ban true group_id=987654
+/lp user 123456 permission settemp demo.kick false 30m
+/lp user 123456 parent add admin group_id=987654
+/lp check 123456 demo.ban group_id=987654
 ```
 
-### Conflict Detection
+Deletion selects exact context sets and preserves returned node properties; no matches means no write, never an accidental clear. Remove-then-add changes and track updates are not cross-request transactions. Unknown write outcomes require inspection, not blind retry. Official unique-users output is not a complete platform identity directory.
 
-If two providers declare the same `context_keys`, the second one raises `DuplicateProviderError`:
+### Official editor bridge
 
-```python
-ProviderA: context_keys = {"bind"}  # Registered OK
-ProviderB: context_keys = {"bind"}  # → DuplicateProviderError!
-```
+The pinned **LuckPerms5.5.15 Java extension** restores `/lp editor`, `/lp user <id> editor`, `/lp group <name> editor` and `/lp applyedits <code>` using official Request, bytebin sessions and Response application. Actual official-page editing/saving/application/readback and all three chat scopes have passed. No realtime auto-apply socket is enabled.
 
----
+Build/install using the [Java bridge guide](./java-editor-bridge/README.md); place its JAR in Standalone `data/extensions`, restart, and configure `OBLP_EDITOR_BRIDGE_URL`, private `OBLP_EDITOR_BRIDGE_KEY` and `OBLP_EDITOR_TIMEOUT=30`. Both services need the same secret. Default bind is loopback8081; containers require explicit listen0.0.0.0 with host loopback mapping. Remote access needs TLS and network controls. Other LuckPerms versions fail explicitly.
 
-## API Reference
+Phase one edits existing user/group nodes only. New/deleted holders, tracks, changed meta/prefix/suffix and temporary/false structural nodes are rejected; unchanged special nodes remain. Sessions bind owner+bot, expire after15min, reauthorize current contexts and reject replay/scope/snapshot/protected-group changes. Links are echoed in the requesting chat, not guaranteed private messages. Partial/unknown outcomes never imply success or safe retries. External CLI/REST writes are outside the bridge lock: use a single-writer maintenance window, not a global transaction guarantee.
 
-### User-facing Functions
+Public `/lp help` exposes usage only; `/lp whoami` shows the caller's account and `uuid:` identifier. Chinese feedback uses configurable message keys. See editor acceptance. Unsupported rename/clone and other operations are not reported successful.
 
-| Function | Description |
-|----------|-------------|
-| `require(node_key, contexts=None) -> Permission` | Single-node permission checker |
-| `require_any(*node_keys, contexts=None) -> Permission` | OR permission checker |
-| `require_all(*node_keys, contexts=None) -> Permission` | AND permission checker |
-| `get_context() -> Optional[LPContext]` | Get permission context in handler |
-| `get_store() -> Optional[PermissionStore]` | Get current storage backend |
+## Migrate and verify
 
-### Developer-facing Functions
-
-| Function | Description |
-|----------|-------------|
-| `register_node(key, description="", default=False, contexts=None)` | Register a permission node |
-| `register_context_provider(provider)` | Register a global ContextProvider |
-| `set_resolver(resolver)` | Override the IdentityResolver |
-| `ContextSet(data={})` | Context key-value collection |
-| `PermissionNode(key, value=True, expiry=None, contexts=ContextSet())` | A single permission node |
-
-### Data Model Classes
-
-```python
-@dataclass(frozen=True)
-class ContextSet:
-    data: Dict[str, str]
-    def with_context(self, key, value) -> ContextSet
-    def matches(self, requirement) -> bool
-    def is_empty(self) -> bool
-
-@dataclass
-class PermissionNode:
-    key: str
-    value: bool
-    expiry: Optional[int]
-    contexts: ContextSet
-    def is_expired(self) -> bool
-    def applies_in(self, ctx) -> bool
-
-@dataclass(frozen=True)
-class LPContext:
-    user: User
-    identity: Identity
-    query_options: QueryOptions
-    resolved_nodes: Dict[str, bool]
-    matched_node: Optional[str]
-    timestamp: float
-```
-
----
-
-## Test Suite
+Back up old data, map identities, convert group memberships to `group.<name>` nodes, import into an isolated backend, and compare denial, wildcards, inheritance, contexts, expiry and revocation. Do not preserve old default management grants. Update consumers of removed local APIs before switching production.
 
 ```bash
-pytest tests/ -v
+pip install -e ".[test]"
+python -m pytest tests -v
 ```
 
-91 tests, all passing.
+Protocol and adapter tests do not prove runtime parity with the official server. Optional integration tests require an isolated writable backend and explicit permission to write; skipped tests are not passes.
 
----
+Set `OBLP_INTEGRATION_URL`, privately set `OBLP_INTEGRATION_API_KEY`, and set `OBLP_INTEGRATION_ALLOW_WRITES=1`; then run `python -m pytest tests/test_official_integration.py -v`. The isolated profile requires an empty default group, default calculators and H2/SQL storage. Tests use and clean only random subjects/groups; do not point them at production.
 
-## Architecture
+See validation status for executed checks and the outstanding real-server acceptance.
 
-```
-Layer 4: NoneBot Integration (adapter/) — require(), IdentityResolver, LPContext
-Layer 3: Core Engine (core/) — Pure Python, no NoneBot dependency
-Layer 2: Storage (storage/) — Memory / SQLite / Redis
-Layer 1: Config & Bootstrap (config/) — Pydantic configuration
-```
+See implementation contract and [official OpenAPI](https://github.com/LuckPerms/rest-api/blob/main/src/main/resources/luckperms-openapi.yml).
 
 ## License
 

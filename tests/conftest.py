@@ -1,3 +1,4 @@
+import os
 import tempfile
 from pathlib import Path
 
@@ -17,6 +18,8 @@ nonebot.load_plugin("nonebot_plugin_localstore")
 # 避免测试在真实用户数据目录落盘（get_plugin_data_file 只建目录不建文件）。
 import nonebot_plugin_localstore as store
 
-store.BASE_DATA_DIR = Path(tempfile.mkdtemp(prefix="oblp-test-data-"))
+cache_dir = Path("D:/.cache/oblp-tests") if os.name == "nt" else Path.home() / ".cache" / "oblp-tests"
+cache_dir.mkdir(parents=True, exist_ok=True)
+store.BASE_DATA_DIR = Path(tempfile.mkdtemp(prefix="data-", dir=cache_dir))
 
 nonebot.load_plugin("nonebot_plugin_onebot_luckperms")

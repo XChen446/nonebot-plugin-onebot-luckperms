@@ -1,854 +1,520 @@
+"""Thin command adapter for the pinned official LuckPerms REST contract.
+
+No local permission resolution, entity persistence or editor protocol lives here.
+Node selection is exact (context set equality), never effective-context matching.
+"""
+from __future__ import annotations
+
+import json
+import re
+import shlex
 import time
-from typing import Optional
+from uuid import UUID
 
 from nonebot import on_command
 from nonebot.adapters import Bot, Event
-from nonebot.log import logger
-from nonebot.params import CommandArg
 from nonebot.matcher import Matcher
+from nonebot.params import CommandArg
 
-from ..core.models import ContextSet, PermissionNode, User, Group, QueryOptions
-from ..core.registry import NodeRegistry
-from ..core.engine import PermissionEngine
-from ..core.cache import PermissionCache
-from ..core.context_provider import get_context_providers
-from ..storage import get_store
-from ..adapter.identity import get_resolver, Identity
-from ..adapter.context import LPContext, set_context
-from ..message import msg
+from ..adapter import permission as permission_adapter
+from ..adapter.identity import subject_for_user, subject_username
+from ..backend.models import ContextSet, PermissionNode, QueryOptions
+from ..backend.runtime import get_backend
+from ..bootstrap import ENV_SUPERUSERS_GROUP
+from ..message import msg, format_backend_error
 
 
-def _parse_context(args: list) -> ContextSet:
-    ctx = {}
-    for a in args:
-        if "=" in a:
-            k, v = a.split("=", 1)
-            ctx[k] = v
-    return ContextSet.from_dict(ctx)
+def _reserved_group(name):
+    return isinstance(name, str) and name.lower() == ENV_SUPERUSERS_GROUP
 
 
-def _parse_duration(dur_str: str) -> Optional[int]:
-    if not dur_str:
-        return None
-    dur_str = dur_str.lower()
-    multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    suffix = dur_str[-1]
-    if suffix in multipliers:
-        try:
-            return int(dur_str[:-1]) * multipliers[suffix]
-        except ValueError:
-            return None
-    try:
-        return int(dur_str)
-    except ValueError:
-        return None
+def _guard_group(kind, subject):
+    if kind == 'group' and _reserved_group(subject):
+        raise CommandUsageError('内建环境名单组由启动配置管理，禁止手动修改')
 
 
-async def _check_lp(bot: Bot, event: Event, matcher: Matcher, node_key: str) -> bool:
-    """Check luckperms node + fallback luckperms.*, send deny message on failure."""
-    resolver = get_resolver()
-    store = get_store()
-    if resolver is None or store is None:
-        return False
-
-    try:
-        identity = await resolver.resolve(bot, event)
-    except Exception:
-        return False
-
-    ctx = ContextSet.from_dict({
-        "platform": identity.platform,
-        "user_id": identity.user_id,
-        "role": identity.role,
-    })
-    if identity.group_id:
-        ctx = ctx.with_context("group_id", identity.group_id)
-
-    for provider in get_context_providers():
-        try:
-            extra = await provider(bot, event, ctx)
-            if extra:
-                for k, v in extra.items():
-                    ctx = ctx.with_context(k, v)
-        except Exception:
-            logger.exception(f"ContextProvider error")
-
-    opts = QueryOptions(mode="contextual", contexts=ctx, flags={"include_inherited", "resolve_inheritance"})
-
-    user_obj = await store.get_user(identity.user_id)
-    if user_obj is None:
-        user_obj = User(user_id=identity.user_id)
-
-    resolved = await user_obj.get_effective_nodes(store, opts, ctx)
-
-    if PermissionEngine.check(resolved, node_key):
-        return True
-    if node_key != "luckperms.*" and PermissionEngine.check(resolved, "luckperms.*"):
-        return True
-
-    try:
-        await matcher.send(msg("deny"))
-        await matcher.send(msg("deny_hint"))
-    except Exception:
-        pass
-    return False
-
+def _guard_nodes(kind, subject, nodes):
+    _guard_group(kind, subject)
+    if any(n.key.lower() == 'group.' + ENV_SUPERUSERS_GROUP for n in nodes):
+        raise CommandUsageError('禁止修改内建环境名单组继承；请修改 SUPERUSERS 后重启')
 
 CLP = None
+HELP = """官方 LuckPerms REST 管理命令：
+/lp help（公开用法） | whoami（自己的账号与UUID）
+/lp info | sync [user] | check <user> <node> [key=value ...]
+/lp createuser <user> | deleteuser <user> | listusers
+/lp creategroup <name> | deletegroup <name> | listgroups
+/lp createtrack <name> | deletetrack <name> | listtracks
+/lp user <user> create|delete|info|check <node> [context ...]
+/lp user <user> promote|demote <track> [context ...]
+/lp user <user> permission info|check|set|unset|settemp|unsettemp ...
+/lp group <name> create|delete|info|listmembers
+/lp group <name> permission info|check|set|unset|settemp|unsettemp ...
+/lp user|group <id> parent info|add|remove|set|clear [context ...]
+/lp group <name> setweight <integer> [context ...]
+/lp group <name> setdisplayname <quoted name> [context ...]
+/lp track <name> create|delete|info|set <groups...>|append <group>|remove <group>|clear
+/lp tree <user|group> <id>：仅展示官方直接节点，不计算继承
+permission set <node> [true|false] [context ...]
+permission unset|unsettemp <node> [context ...]
+permission settemp <node> <true|false> <positive duration: s/m/h/d> [context ...]
+parent add|remove|set <group> [context ...]；clear [context ...]
+user 为平台ID（默认 onebot_v11）、platform:<platform>:<id> 或 uuid:<uuid>。
+相同key可多值context；删除仅匹配完全相同context；unset仅永久、unsettemp仅临时。
+permission写仅权限/regex权限；不允许group/weight/displayname/meta/prefix/suffix保留前缀。
+parent操作仅永久继承节点；set不影响临时节点。写操作非原子，失败不自动重试/回滚。
+sync仅推送官方messaging更新，不代表本地重载；可能不支持。
+编辑器（需官方Java桥）：/lp editor | user <id> editor | group <name> editor | applyedits <code>。
+首阶段编辑器采用手动应用码，只编辑既有用户/组节点；不启实时自动应用。
+不支持：rename/clone/primarygroup/meta/跨实体事务。"""
+
+
+class CommandUsageError(ValueError):
+    pass
+
+
+def _need(args, minimum, usage, maximum=None):
+    if len(args) < minimum or (maximum is not None and len(args) > maximum):
+        raise CommandUsageError(usage)
+
+
+def _name(value):
+    if _reserved_group(value):
+        return ENV_SUPERUSERS_GROUP
+    if not re.fullmatch(r"[a-z0-9]{1,36}", value):
+        raise CommandUsageError("聊天命令组/track名称须为1至36位小写英文字母或数字")
+    return value
+
+
+def _subject(value):
+    if value.startswith("uuid:"):
+        try:
+            return str(UUID(value[5:]))
+        except ValueError:
+            raise CommandUsageError("uuid:<uuid> 格式错误") from None
+    if value.startswith("platform:"):
+        parts = value.split(":", 2)
+        if len(parts) != 3 or not parts[1] or not parts[2]:
+            raise CommandUsageError("使用 platform:<platform>:<id>")
+        return str(subject_for_user(parts[2], platform=parts[1]))
+    if not value:
+        raise CommandUsageError("用户ID不能为空")
+    return str(subject_for_user(value))
+
+
+def _parse_context(args):
+    pairs = []
+    for item in args:
+        if "=" not in item:
+            raise CommandUsageError("上下文必须为 key=value，不接受未识别参数")
+        key, value = item.split("=", 1)
+        if not key or not value:
+            raise CommandUsageError("上下文key/value不能为空")
+        pairs.append({"key": key, "value": value})
+    return ContextSet.from_pairs(pairs)
+
+
+def _context_key(context):
+    return frozenset((p["key"], p["value"]) for p in context.to_pairs())
+
+
+def _parse_duration(value):
+    match = re.fullmatch(r"([0-9]+)([smhd]?)", value.lower())
+    if not match or int(match[1]) <= 0:
+        raise CommandUsageError("时长必须为正整数，可用 s/m/h/d 后缀")
+    return int(match[1]) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[match[2]]
+
+
+def _permission_key(key):
+    # Official special-node parsers use case-insensitive markers. This is an
+    # authorization boundary, not a permission evaluator: conservatively reject
+    # all reserved categories even when their remainder is malformed.
+    reserved = ("group.", "weight.", "displayname.", "meta.", "prefix.", "suffix.")
+    if key.lower().startswith(reserved):
+        raise CommandUsageError("permission操作不能管理继承/weight/display/meta/prefix/suffix节点；使用对应授权命令")
+    if key.startswith(("r=", "R=")) and len(key) <= 2:
+        raise CommandUsageError("regex权限pattern不能为空")
+    return key
+
+
+def _bool(value):
+    if value.lower() not in ("true", "false"):
+        raise CommandUsageError("权限值必须为 true 或 false")
+    return value.lower() == "true"
+
+
+def _dump(value):
+    return json.dumps(value, ensure_ascii=False, indent=2)
+
+
+async def _check_lp(bot, event, matcher, node_key):
+    # One call to the central fail-closed adapter. No SUPERUSER or wildcard fallback.
+    try:
+        allowed = await permission_adapter.check_permission(bot, event, node_key)
+    except Exception:
+        allowed = False
+    if not allowed:
+        await matcher.send(msg('permission_denied'))
+    return bool(allowed)
 
 
 def register_admin_commands():
     global CLP
-    CLP = on_command("lp", aliases={"luckperms"}, block=True)
-    CLP.handle()(_handler)
+    if CLP is None:
+        CLP = on_command("lp", aliases={"luckperms"}, block=True)
+        CLP.handle()(_handler)
 
 
 async def _handler(bot: Bot, event: Event, matcher: Matcher, arg=CommandArg()):
-    store = get_store()
-    if store is None:
-        return
+    parts = []
+    try:
+        parts = shlex.split(arg.extract_plain_text().strip()) or ["help"]
+        await _dispatch(bot, event, matcher, parts)
+    except CommandUsageError as exc:
+        await matcher.send(str(exc))
+    except ValueError:
+        await matcher.send(msg('invalid_arguments', usage='/lp help'))
+    except Exception as exc:
+        # Read-only operations cannot have an uncertain write outcome.
+        readonly = bool(parts) and (parts[0].lower() in {'help','info','check','tree','listusers','listgroups','listtracks','whoami'} or (parts[0].lower() in {'user','group','track'} and len(parts)>2 and parts[2].lower() in {'info','check','listmembers'}))
+        target = parts[1] if readonly and len(parts)>1 and parts[0].lower() in {'user','group','track'} else None
+        await matcher.send(msg(format_backend_error(exc, operation_is_write=not readonly, target=target)))
 
-    raw = arg.extract_plain_text().strip()
-    parts = raw.split()
-    if not parts:
-        if await _check_lp(bot, event, matcher, "luckperms.help"):
-            await matcher.send(
-                "LuckPerms commands:\n"
-                "  sync / info / editor / applyedits <code>\n"
-                "  creategroup / deletegroup / listgroups\n"
-                "  createtrack / deletetrack / listtracks\n"
-                "  check <user> <node> [ctx...]\n"
-                "  tree [scope] [player]\n"
-                "  user <user> <action> ...\n"
-                "  group <group> <action> ...\n"
-                "  track <track> <action> ..."
-            )
-        return
 
+async def _dispatch(bot, event, matcher, parts):
     cmd = parts[0].lower()
-
-    try:
-        # ── General commands ────────────────────────────────
-
-        if cmd in ("help", "?"):
-            if await _check_lp(bot, event, matcher, "luckperms.help"):
-                await matcher.send(
-                    "LuckPerms commands:\n"
-                    "  sync / info / editor / applyedits <code>\n"
-                    "  creategroup / deletegroup / listgroups\n"
-                    "  createtrack / deletetrack / listtracks\n"
-                    "  check <user> <node> [ctx...]\n"
-                    "  tree [scope] [player]\n"
-                    "  user <user> <action> ...\n"
-                    "  group <group> <action> ...\n"
-                    "  track <track> <action> ..."
-                )
-
-        elif cmd == "sync":
-            if not await _check_lp(bot, event, matcher, "luckperms.sync"):
-                return
-            await store.load_all()
-            PermissionCache.invalidate_all()
-            await matcher.send(msg("data_reloaded"))
-
-        elif cmd == "info":
-            if not await _check_lp(bot, event, matcher, "luckperms.info"):
-                return
-            groups = await store.list_groups()
-            users = await store.list_users()
-            await matcher.send(f"OBLP v0.1.0\nUsers: {len(users)}\nGroups: {len(groups)}\nStore: {type(store).__name__}")
-
-        elif cmd == "editor":
-            if not await _check_lp(bot, event, matcher, "luckperms.editor"):
-                return
-            await _cmd_editor(bot, event, matcher, store, parts[1:])
-
-        elif cmd == "applyedits":
-            if not await _check_lp(bot, event, matcher, "luckperms.applyedits"):
-                return
-            if len(parts) < 2:
-                await matcher.finish("Usage: /lp applyedits <code>")
-            await _apply_edits(matcher, parts[1])
-
-        elif cmd == "creategroup":
-            if not await _check_lp(bot, event, matcher, "luckperms.group.create"):
-                return
-            name = parts[1] if len(parts) > 1 else None
-            if not name:
-                await matcher.finish("Usage: /lp creategroup <name> [weight]")
-            weight = int(parts[2]) if len(parts) > 2 else 0
-            existing = await store.get_group(name)
-            if existing:
-                await matcher.finish(f"Group {name} already exists")
-            await store.save_group(Group(name=name, weight=weight))
-            await matcher.send(f"Group {name} created (weight={weight})")
-
-        elif cmd == "deletegroup":
-            if not await _check_lp(bot, event, matcher, "luckperms.group.delete"):
-                return
-            if len(parts) < 2:
-                await matcher.finish("Usage: /lp deletegroup <name>")
-            await store.delete_group(parts[1])
-            await matcher.send(f"Group {parts[1]} deleted")
-
-        elif cmd == "listgroups":
-            if not await _check_lp(bot, event, matcher, "luckperms.group.list"):
-                return
-            groups = await store.list_groups()
-            if not groups:
-                await matcher.send("No groups")
-            else:
-                lines = ["Groups:"]
-                for gname in groups:
-                    g = await store.get_group(gname)
-                    if g:
-                        lines.append(f"  {g.name} (weight={g.weight}, parents={g.parents})")
-                await matcher.send("\n".join(lines))
-
-        elif cmd == "check":
-            if not await _check_lp(bot, event, matcher, "luckperms.check"):
-                return
-            if len(parts) < 3:
-                await matcher.finish("Usage: /lp check <user> <node> [ctx...]")
-            await _cmd_check(matcher, store, parts[1], parts[2], parts[3:])
-
-        elif cmd == "tree":
-            if not await _check_lp(bot, event, matcher, "luckperms.tree"):
-                return
-            await _cmd_tree(matcher, store, parts[1:])
-
-        elif cmd == "user":
-            if len(parts) < 2:
-                await matcher.finish("Usage: /lp user <user> info|permission|parent|meta|editor|promote|demote|showtracks|clear|clone")
-            await _cmd_user(bot, event, matcher, store, parts[1], parts[2:])
-
-        elif cmd == "group":
-            if len(parts) < 2:
-                await matcher.finish("Usage: /lp group <group> info|permission|parent|meta|editor|setweight|setdisplayname|showtracks|clear|rename|clone|listmembers")
-            await _cmd_group(bot, event, matcher, store, parts[1], parts[2:])
-
-        elif cmd == "track":
-            if len(parts) < 2:
-                await matcher.finish("Usage: /lp track <track> info|editor|append|insert|remove|clear|rename|clone")
-            await _cmd_track(matcher, store, parts[1], parts[2:])
-
+    args = parts[1:]
+    if cmd in {'editor', 'apply', 'applyedits'}:
+        from ..editor.sessions import get_editor_manager
+        from .editor import handle_editor, handle_apply
+        manager = get_editor_manager()
+        if manager is None:
+            await matcher.send('编辑器桥未配置或不可用；请管理员安装官方Java编辑扩展并配置 OBLP_EDITOR_BRIDGE_URL/KEY')
+            return
+        if cmd == 'editor':
+            _need(args, 0, 'editor 不接受额外参数', 0)
+            await handle_editor(bot, event, matcher, manager, {'type': 'global'})
         else:
-            if await _check_lp(bot, event, matcher, "luckperms.help"):
-                await matcher.send(f"Unknown command: {cmd}. Use /lp help")
-
-    except Exception as e:
-        logger.exception("Command error")
-        await matcher.finish(f"Error: {e}")
-
-
-# ── User ──────────────────────────────────────────────────────────
-
-async def _cmd_user(bot: Bot, event: Event, matcher: Matcher, store, user_id: str, args):
-    if not args:
-        await matcher.finish("Usage: /lp user <user> info|permission|parent|meta|editor|promote|demote|showtracks|clear|clone")
-
-    action = args[0].lower()
-
-    if action == "info":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.info"):
-            return
-        user = await store.get_user(user_id)
-        if user is None:
-            await matcher.finish(f"User {user_id} not found")
-        lines = [
-            f"User: {user.user_id}",
-            f"Username: {user.username or 'N/A'}",
-            f"Primary Group: {user.primary_group or 'N/A'}",
-            f"Groups: {', '.join(user.groups) if user.groups else 'None'}",
-            f"Nodes ({len(user.nodes)}):",
-        ]
-        for n in user.nodes:
-            ctx_str = n.contexts.to_dict()
-            ctx_info = f" ctx={ctx_str}" if ctx_str else ""
-            expiry_info = f" expires={n.expiry}" if n.expiry else ""
-            lines.append(f"  {n.key}={'grant' if n.value else 'deny'}{ctx_info}{expiry_info}")
-        await matcher.send("\n".join(lines))
-
-    elif action == "permission":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.permission"):
-            return
-        await _cmd_permission(matcher, store, user_id, is_user=True, args=args[1:])
-
-    elif action == "parent":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.parent"):
-            return
-        await _cmd_parent(matcher, store, user_id, is_user=True, args=args[1:])
-
-    elif action == "meta":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.permission"):
-            return
-        await _cmd_meta(matcher, store, user_id, is_user=True, args=args[1:])
-
-    elif action == "editor":
-        if not await _check_lp(bot, event, matcher, "luckperms.editor"):
-            return
-        await _cmd_editor(bot, event, matcher, store, [])
-
-    elif action == "promote":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.promote"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp user <user> promote <track> [ctx...]")
-        track_name = args[1]
-        user = await store.get_user(user_id)
-        if user is None:
-            user = User(user_id=user_id)
-        if track_name not in user.groups:
-            user.groups.append(track_name)
-        await store.save_user(user)
-        await matcher.send(f"User {user_id} promoted to {track_name}")
-
-    elif action == "demote":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.demote"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp user <user> demote <track> [ctx...]")
-        track_name = args[1]
-        user = await store.get_user(user_id)
-        if user is None:
-            await matcher.finish(f"User {user_id} not found")
-        user.groups = [g for g in user.groups if g != track_name]
-        await store.save_user(user)
-        await matcher.send(f"User {user_id} demoted from {track_name}")
-
-    elif action == "showtracks":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.info"):
-            return
-        user = await store.get_user(user_id)
-        if user is None:
-            await matcher.finish(f"User {user_id} not found")
-        await matcher.send(f"Groups for {user_id}: {', '.join(user.groups) if user.groups else 'None'}")
-
-    elif action == "clear":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.clear"):
-            return
-        ctx = _parse_context(args[1:])
-        user = await store.get_user(user_id)
-        if user:
-            if ctx.is_empty():
-                user.nodes = []
-            else:
-                user.nodes = [n for n in user.nodes if not n.applies_in(ctx)]
-            await store.save_user(user)
-        await matcher.send(f"User {user_id} permissions cleared")
-
-    elif action == "clone":
-        if not await _check_lp(bot, event, matcher, "luckperms.user.clone"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp user <user> clone <target_user>")
-        target = args[1]
-        src = await store.get_user(user_id)
-        if src is None:
-            await matcher.finish(f"User {user_id} not found")
-        dst = User(user_id=target, username=src.username, primary_group=src.primary_group,
-                    groups=list(src.groups), nodes=[PermissionNode(**n.__dict__) for n in src.nodes])
-        await store.save_user(dst)
-        await matcher.send(f"User {user_id} cloned to {target}")
-
-    else:
-        await matcher.finish(f"Unknown user action: {action}")
-
-
-# ── Group ─────────────────────────────────────────────────────────
-
-async def _cmd_group(bot: Bot, event: Event, matcher: Matcher, store, name: str, args):
-    if not args:
-        await matcher.finish("Usage: /lp group <group> info|permission|parent|meta|editor|setweight|setdisplayname|showtracks|clear|rename|clone|listmembers")
-
-    action = args[0].lower()
-
-    if action == "info":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.info"):
-            return
-        group = await store.get_group(name)
-        if group is None:
-            await matcher.finish(f"Group {name} not found")
-        lines = [
-            f"Group: {group.name}",
-            f"Display Name: {group.display_name or 'N/A'}",
-            f"Weight: {group.weight}",
-            f"Parents: {', '.join(group.parents) if group.parents else 'None'}",
-            f"Nodes ({len(group.nodes)}):",
-        ]
-        for n in group.nodes:
-            ctx_str = n.contexts.to_dict()
-            ctx_info = f" ctx={ctx_str}" if ctx_str else ""
-            lines.append(f"  {n.key}={'grant' if n.value else 'deny'}{ctx_info}")
-        await matcher.send("\n".join(lines))
-
-    elif action == "permission":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.permission"):
-            return
-        await _cmd_permission(matcher, store, name, is_user=False, args=args[1:])
-
-    elif action == "parent":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.parent"):
-            return
-        await _cmd_parent(matcher, store, name, is_user=False, args=args[1:])
-
-    elif action == "meta":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.permission"):
-            return
-        await _cmd_meta(matcher, store, name, is_user=False, args=args[1:])
-
-    elif action == "editor":
-        if not await _check_lp(bot, event, matcher, "luckperms.editor"):
-            return
-        await _cmd_editor(bot, event, matcher, store, [])
-
-    elif action == "setweight":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.setweight"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp group <group> setweight <weight>")
-        group = await store.get_group(name)
-        if group is None:
-            await matcher.finish(f"Group {name} not found")
-        group.weight = int(args[1])
-        await store.save_group(group)
-        await matcher.send(f"Group {name} weight set to {args[1]}")
-
-    elif action == "setdisplayname":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.setdisplayname"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp group <group> setdisplayname <name>")
-        group = await store.get_group(name)
-        if group is None:
-            await matcher.finish(f"Group {name} not found")
-        group.display_name = args[1]
-        await store.save_group(group)
-        await matcher.send(f"Group {name} display name set to {args[1]}")
-
-    elif action == "showtracks":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.info"):
-            return
-        group = await store.get_group(name)
-        if group is None:
-            await matcher.finish(f"Group {name} not found")
-        await matcher.send(f"Parents of {name}: {', '.join(group.parents) if group.parents else 'None'}")
-
-    elif action == "clear":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.clear"):
-            return
-        ctx = _parse_context(args[1:])
-        group = await store.get_group(name)
-        if group:
-            if ctx.is_empty():
-                group.nodes = []
-            else:
-                group.nodes = [n for n in group.nodes if not n.applies_in(ctx)]
-            await store.save_group(group)
-        await matcher.send(f"Group {name} permissions cleared")
-
-    elif action == "rename":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.rename"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp group <group> rename <new_name>")
-        group = await store.get_group(name)
-        if group is None:
-            await matcher.finish(f"Group {name} not found")
-        await store.delete_group(name)
-        group.name = args[1]
-        await store.save_group(group)
-        await matcher.send(f"Group {name} renamed to {args[1]}")
-
-    elif action == "clone":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.clone"):
-            return
-        if len(args) < 2:
-            await matcher.finish("Usage: /lp group <group> clone <new_name>")
-        group = await store.get_group(name)
-        if group is None:
-            await matcher.finish(f"Group {name} not found")
-        new_name = args[1]
-        new_group = Group(name=new_name, display_name=group.display_name, weight=group.weight,
-                          nodes=[PermissionNode(**n.__dict__) for n in group.nodes],
-                          parents=list(group.parents))
-        await store.save_group(new_group)
-        await matcher.send(f"Group {name} cloned to {new_name}")
-
-    elif action == "listmembers":
-        if not await _check_lp(bot, event, matcher, "luckperms.group.listmembers"):
-            return
-        users = await store.list_users()
-        members = []
-        for uid in users:
-            u = await store.get_user(uid)
-            if u and name in u.groups:
-                members.append(uid)
-        if not members:
-            await matcher.send(f"No members in group {name}")
-        else:
-            await matcher.send(f"Members of {name}:\n" + "\n".join(f"  {m}" for m in members))
-
-    else:
-        await matcher.finish(f"Unknown group action: {action}")
-
-
-# ── Track ─────────────────────────────────────────────────────────
-
-async def _cmd_track(matcher: Matcher, store, track_name: str, args):
-    if not args:
-        await matcher.finish("Usage: /lp track <track> info|editor|append|insert|remove|clear|rename|clone")
-    action = args[0].lower()
-    await matcher.send(f"Track commands not yet implemented (stub)")
-
-
-# ── Permission subcommand ─────────────────────────────────────────
-
-async def _cmd_permission(matcher: Matcher, store, entity_id: str, is_user: bool, args):
-    if not args:
-        await matcher.finish("Usage: permission info|set|unset|settemp|unsettemp|check|clear")
-
-    sub = args[0].lower()
-    entity = await (store.get_user(entity_id) if is_user else store.get_group(entity_id))
-    if entity is None:
-        entity = User(user_id=entity_id) if is_user else Group(name=entity_id)
-
-    async def _save():
-        if is_user:
-            await store.save_user(entity)
-        else:
-            await store.save_group(entity)
-
-    if sub == "info":
-        if not entity.nodes:
-            await matcher.send("No permission nodes")
-        else:
-            lines = [f"Permissions for {entity_id}:"]
-            for n in entity.nodes:
-                ctx_str = n.contexts.to_dict()
-                ctx_info = f" ctx={ctx_str}" if ctx_str else ""
-                expiry_info = f" expires={n.expiry}" if n.expiry else ""
-                lines.append(f"  {n.key}={'grant' if n.value else 'deny'}{ctx_info}{expiry_info}")
-            await matcher.send("\n".join(lines))
+            _need(args, 1, 'applyedits <应用码>', 1)
+            await handle_apply(bot, event, matcher, manager, args[0])
         return
-
-    elif sub == "set":
-        if len(args) < 2:
-            await matcher.finish("Usage: permission set <node> <true|false> [ctx...]")
-        node_key = args[1]
-        value = True
-        idx = 2
-        if len(args) > 2 and args[2].lower() in ("true", "false", "grant", "deny"):
-            value = args[2].lower() in ("true", "grant")
-            idx = 3
-        ctx = _parse_context(args[idx:])
-        node = PermissionNode(key=node_key, value=value, contexts=ctx)
-        entity.nodes = [n for n in entity.nodes if not (n.key == node.key and n.contexts == node.contexts)]
-        entity.nodes.append(node)
-        await _save()
-        info = f"{'grant' if value else 'deny'} {node_key}"
-        if not ctx.is_empty():
-            info += f" (ctx: {ctx.to_dict()})"
-        await matcher.send(f"{entity_id}: {info}")
-
-    elif sub == "unset":
-        if len(args) < 2:
-            await matcher.finish("Usage: permission unset <node> [ctx...]")
-        node_key = args[1]
-        ctx = _parse_context(args[2:])
-        if ctx.is_empty():
-            entity.nodes = [n for n in entity.nodes if n.key != node_key]
-        else:
-            entity.nodes = [n for n in entity.nodes if not (n.key == node_key and n.contexts == ctx)]
-        await _save()
-        await matcher.send(f"{entity_id}: removed {node_key}")
-
-    elif sub == "settemp":
-        if len(args) < 4:
-            await matcher.finish("Usage: permission settemp <node> <true|false> <duration> [ctx...]")
-        node_key = args[1]
-        value = args[2].lower() in ("true", "grant")
-        duration = _parse_duration(args[3])
-        if duration is None:
-            await matcher.finish("Invalid duration. Use e.g. 30s, 5m, 2h, 1d")
-        ctx = _parse_context(args[4:])
-        expiry = int(time.time()) + duration
-        node = PermissionNode(key=node_key, value=value, expiry=expiry, contexts=ctx)
-        entity.nodes = [n for n in entity.nodes if not (n.key == node.key and n.contexts == node.contexts)]
-        entity.nodes.append(node)
-        await _save()
-        await matcher.send(f"{entity_id}: temp {'grant' if value else 'deny'} {node_key} ({args[3]})")
-
-    elif sub == "unsettemp":
-        if len(args) < 2:
-            await matcher.finish("Usage: permission unsettemp <node> [duration] [ctx...]")
-        node_key = args[1]
-        entity.nodes = [n for n in entity.nodes if n.key != node_key]
-        await _save()
-        await matcher.send(f"{entity_id}: removed temp {node_key}")
-
-    elif sub == "check":
-        if len(args) < 2:
-            await matcher.finish("Usage: permission check <node>")
-        node_key = args[1]
-        ctx = _parse_context(args[2:])
-        if is_user:
-            opts = type("Opts", (), {
-                "mode": "contextual",
-                "contexts": ctx,
-                "flags": {"include_inherited", "resolve_inheritance"},
-            })()
-            resolved = await entity.get_effective_nodes(store, opts) if isinstance(entity, User) else {}
-        else:
-            resolved = {}
-            for n in entity.nodes:
-                if not n.is_expired() and n.applies_in(ctx):
-                    resolved[n.key] = n.value
-        result = PermissionEngine.check(resolved, node_key)
-        await matcher.send(f"{entity_id} check {node_key}: {'ALLOW' if result else 'DENY'}")
-
-    elif sub == "clear":
-        ctx = _parse_context(args[1:])
-        if ctx.is_empty():
-            entity.nodes = []
-        else:
-            entity.nodes = [n for n in entity.nodes if not n.applies_in(ctx)]
-        await _save()
-        await matcher.send(f"{entity_id}: permissions cleared")
-
-    else:
-        await matcher.finish(f"Unknown permission action: {sub}")
-
-
-# ── Parent subcommand ─────────────────────────────────────────────
-
-async def _cmd_parent(matcher: Matcher, store, entity_id: str, is_user: bool, args):
-    if not args:
-        await matcher.finish("Usage: parent info|set|add|remove|settrack|addtemp|removetemp|clear|cleartrack|switchprimarygroup")
-
-    sub = args[0].lower()
-    entity = await (store.get_user(entity_id) if is_user else store.get_group(entity_id))
-    if entity is None:
-        entity = User(user_id=entity_id) if is_user else Group(name=entity_id)
-
-    def _get_parents():
-        return entity.groups if is_user else entity.parents
-
-    async def _save():
-        if is_user:
-            await store.save_user(entity)
-        else:
-            await store.save_group(entity)
-
-    async def _add_parent(gname: str):
-        current = _get_parents()
-        if gname not in current:
-            if is_user:
-                entity.groups.append(gname)
-            else:
-                entity.parents.append(gname)
-        await _save()
-
-    async def _remove_parent(gname: str):
-        if is_user:
-            entity.groups = [g for g in entity.groups if g != gname]
-        else:
-            entity.parents = [p for p in entity.parents if p != gname]
-        await _save()
-
-    if sub == "info":
-        parents = _get_parents()
-        if not parents:
-            await matcher.send(f"{entity_id} has no parents")
-        else:
-            await matcher.send(f"Parents of {entity_id}:\n" + "\n".join(f"  {p}" for p in parents))
-
-    elif sub == "set":
-        if len(args) < 2:
-            await matcher.finish("Usage: parent set <group> [ctx...]")
-        ctx = _parse_context(args[2:])
-        if is_user:
-            entity.groups = []
-        else:
-            entity.parents = []
-        await _add_parent(args[1])
-
-    elif sub == "add":
-        if len(args) < 2:
-            await matcher.finish("Usage: parent add <group> [ctx...]")
-        await _add_parent(args[1])
-        await matcher.send(f"Added parent {args[1]} to {entity_id}")
-
-    elif sub == "remove":
-        if len(args) < 2:
-            await matcher.finish("Usage: parent remove <group> [ctx...]")
-        await _remove_parent(args[1])
-        await matcher.send(f"Removed parent {args[1]} from {entity_id}")
-
-    elif sub in ("settrack", "addtemp", "removetemp", "cleartrack"):
-        await matcher.send(f"'{sub}' not yet implemented")
-
-    elif sub == "clear":
-        ctx = _parse_context(args[1:])
-        if is_user:
-            entity.groups = []
-        else:
-            entity.parents = []
-        await _save()
-        await matcher.send(f"{entity_id}: parents cleared")
-
-    elif sub == "switchprimarygroup":
-        if len(args) < 2:
-            await matcher.finish("Usage: parent switchprimarygroup <group>")
-        if is_user:
-            entity.primary_group = args[1]
-            await _save()
-            await matcher.send(f"User {entity_id} primary group set to {args[1]}")
-        else:
-            await matcher.finish("switchprimarygroup only applies to users")
-
-    else:
-        await matcher.finish(f"Unknown parent action: {sub}")
-
-
-# ── Meta subcommand (stub) ────────────────────────────────────────
-
-async def _cmd_meta(matcher: Matcher, store, entity_id: str, is_user: bool, args):
-    if not args:
-        await matcher.finish("Usage: meta info|set|unset|settemp|unsettemp|addprefix|addsuffix|setprefix|setsuffix|removeprefix|removesuffix|clear")
-    await matcher.send("Meta commands not yet implemented")
-
-
-# ── Check ─────────────────────────────────────────────────────────
-
-async def _cmd_check(matcher: Matcher, store, user_id: str, node_key: str, ctx_args):
-    ctx = _parse_context(ctx_args)
-    opts = type("Opts", (), {
-        "mode": "contextual",
-        "contexts": ctx,
-        "flags": {"include_inherited", "resolve_inheritance"},
-    })()
-    user = await store.get_user(user_id)
-    if user is None:
-        user = User(user_id=user_id)
-    resolved = await user.get_effective_nodes(store, opts)
-    result = PermissionEngine.check(resolved, node_key)
-    lines = [
-        f"Check: user={user_id}, node={node_key}",
-        f"Context: {ctx.to_dict() or '(empty)'}",
-        f"Result: {'ALLOW' if result else 'DENY'}",
-        f"Resolved nodes ({len(resolved)}):",
-    ]
-    for k, v in sorted(resolved.items()):
-        lines.append(f"  {k}={'grant' if v else 'deny'}")
-    await matcher.send("\n".join(lines))
-
-
-# ── Tree ──────────────────────────────────────────────────────────
-
-async def _cmd_tree(matcher: Matcher, store, args):
-    scope = args[0] if args else None
-    user = await store.get_user(scope) if scope else None
-    group = await store.get_group(scope) if scope else None
-
-    if user:
-        lines = [f"User: {user.user_id}"]
-        for gname in user.groups:
-            g = await store.get_group(gname)
-            if g:
-                lines.append(f"  └── Group: {g.name} (weight={g.weight})")
-                for n in g.nodes:
-                    lines.append(f"        ├── {n.key}={'grant' if n.value else 'deny'}")
-        await matcher.send("\n".join(lines))
-    elif group:
-        lines = [f"Group: {group.name} (weight={group.weight})"]
-        for n in group.nodes:
-            lines.append(f"  ├── {n.key}={'grant' if n.value else 'deny'}")
-        await matcher.send("\n".join(lines))
-    else:
-        groups = await store.list_groups()
-        if not groups:
-            await matcher.send("No groups")
-        else:
-            lines = ["Groups:"]
-            for gname in groups:
-                g = await store.get_group(gname)
-                if g:
-                    lines.append(f"  {g.name} (weight={g.weight})")
-                    for n in g.nodes:
-                        lines.append(f"    ├── {n.key}={'grant' if n.value else 'deny'}")
-            await matcher.send("\n".join(lines))
-
-
-# ── Editor ────────────────────────────────────────────────────────
-
-async def _cmd_editor(bot: Bot, event: Event, matcher: Matcher, store, args):
-    from ..webeditor.manager import to_webeditor_payload, apply_webeditor_changes
-    from ..webeditor.session import WebEditorSession
-    from ..adapter.identity import get_resolver
-
-    resolver = get_resolver()
-    group_members: list[str] | None = None
-    extra_users: list[str] = []
-    chat_type = "unknown"
-
-    try:
-        identity = await resolver.resolve(bot, event) if resolver else None
-    except Exception:
-        identity = None
-
-    if identity:
-        chat_type = identity.platform
-        if identity.group_id:
-            try:
-                from nonebot.adapters.onebot.v11 import Bot as V11Bot
-                if isinstance(bot, V11Bot):
-                    member_list = await bot.get_group_member_list(group_id=int(identity.group_id))
-                    group_members = [str(m["user_id"]) for m in member_list]
-                    extra_users = group_members
-            except Exception:
-                pass
-            chat_type = f"group({identity.group_id})"
-        else:
-            extra_users = [identity.user_id]
-
-    try:
-        payload = await to_webeditor_payload(extra_user_ids=extra_users)
-    except RuntimeError as e:
-        await matcher.finish(f"Editor error: {e}")
-
-    payload["metadata"]["context"] = {
-        "chat_type": chat_type,
-        "group_members": len(group_members) if group_members else 0,
+    if cmd in {"rename", "clone", "bootstrap"}:
+        await matcher.send("不支持此操作：固定官方REST无安全契约；bootstrap须独立部署处理")
+        return
+    if cmd in {'whoami', 'identity'}:
+        from ..adapter.identity import get_resolver, subject_uuid
+        resolver = get_resolver()
+        if resolver is None:
+            await matcher.send('身份解析器未初始化，请联系管理员')
+            return
+        identity = await resolver.resolve(bot, event)
+        await matcher.send(f'当前平台：{identity.platform}\n你的账号：{identity.user_id}\n权限主体：uuid:{subject_uuid(identity)}\n当前角色：{identity.role}')
+        return
+    if cmd in {"help", "?"}:
+        # Public usage contains no holder data; access checks happen per operation.
+        await matcher.send(HELP)
+        return
+    aliases = {
+        "createuser": ("user", "create"), "deleteuser": ("user", "delete"),
+        "creategroup": ("group", "create"), "deletegroup": ("group", "delete"),
+        "createtrack": ("track", "create"), "deletetrack": ("track", "delete"),
     }
+    if cmd in aliases:
+        _need(args, 1, "此命令需要一个目标", 1)
+        kind, action = aliases[cmd]
+        return await _dispatch(bot, event, matcher, [kind, args[0], action])
+    if cmd in {"user", "group", "track"}:
+        _need(args, 2, "使用 /lp user|group|track <id> <action>")
+        action = args[1].lower()
+        tail = args[2:]
+        if action == 'editor' and cmd in {'user', 'group'}:
+            _need(tail, 0, 'editor 不接受额外参数', 0)
+            from ..editor.sessions import get_editor_manager
+            from .editor import handle_editor
+            manager = get_editor_manager()
+            if manager is None:
+                await matcher.send('编辑器桥未配置或不可用；请管理员配置 OBLP_EDITOR_BRIDGE_URL/KEY')
+                return
+            target = _subject(args[0]) if cmd == 'user' else _name(args[0])
+            if cmd == 'group' and _reserved_group(target):
+                raise CommandUsageError('内建环境名单组不允许编辑')
+            await handle_editor(bot, event, matcher, manager, {'type': cmd, 'id': target})
+            return
+        supported = {"create", "delete", "info"}
+        if cmd == "track":
+            supported |= {"set", "append", "remove", "clear"}
+        else:
+            supported |= {"permission", "parent", "check"}
+            if cmd == "user":
+                supported |= {"promote", "demote"}
+            else:
+                supported |= {"setweight", "setdisplayname", "listmembers"}
+        if action not in supported:
+            await matcher.send("不支持此操作：固定官方REST无安全契约；使用 /lp help")
+            return
+        suffix = action
+        if action in {"permission", "parent"}:
+            _need(tail, 1, "需要节点子操作；使用 /lp help")
+            sub = tail[0].lower()
+            valid = {"info", "set", "unset", "settemp", "unsettemp", "check"} if action == "permission" else {"info", "add", "remove", "set", "clear"}
+            if sub not in valid:
+                await matcher.send("不支持此节点子操作；使用 /lp help")
+                return
+            suffix += "." + sub
+        if not await _check_lp(bot, event, matcher, f"luckperms.{cmd}.{suffix}"):
+            return
+        client = get_backend()
+        if client is None:
+            await matcher.send("官方后端未初始化")
+            return
+        entity_id = _subject(args[0]) if cmd == "user" else _name(args[0])
+        if cmd == 'group' and action not in {'info', 'check', 'listmembers'} and not (action in {'permission', 'parent'} and tail[0].lower() in {'info', 'check'}):
+            _guard_group(cmd, entity_id)
+        if cmd == "track":
+            await _cmd_track(matcher, client, entity_id, [action, *tail])
+        else:
+            await _cmd_entity(matcher, client, cmd, entity_id, action, tail)
+        return
+    list_kinds = {"listusers": "user", "listgroups": "group", "listtracks": "track"}
+    if cmd in list_kinds:
+        node = f"luckperms.{list_kinds[cmd]}.list"
+    elif cmd in {"info", "sync", "check", "tree"}:
+        node = f"luckperms.{cmd}"
+    else:
+        if await _check_lp(bot, event, matcher, "luckperms.help"):
+            await matcher.send("未知命令；使用 /lp help")
+        return
+    if not await _check_lp(bot, event, matcher, node):
+        return
+    client = get_backend()
+    if client is None:
+        await matcher.send("官方后端未初始化")
+        return
+    if cmd in list_kinds:
+        _need(args, 0, "list不接受参数", 0)
+        method = {"user": client.list_users, "group": client.list_groups, "track": client.list_tracks}[list_kinds[cmd]]
+        await matcher.send(_dump(await method()))
+    elif cmd == "info":
+        _need(args, 0, "info不接受参数", 0)
+        await matcher.send("官方REST health:\n" + _dump(await client.health()))
+    elif cmd == "sync":
+        _need(args, 0, "sync [user]", 1)
+        await client.push_update(_subject(args[0]) if args else None)
+        await matcher.send("官方messaging更新已接受；不代表同步完成或本地重载")
+    elif cmd == "check":
+        _need(args, 2, "check <user> <node> [context ...]")
+        await _cmd_check(matcher, client, _subject(args[0]), args[1], args[2:])
+    elif cmd == "tree":
+        _need(args, 2, "tree <user|group> <id>", 2)
+        if args[0] not in {"user", "group"}:
+            raise CommandUsageError("tree <user|group> <id>")
+        target = _subject(args[1]) if args[0] == "user" else _name(args[1])
+        nodes = await client.get_nodes(args[0], target)
+        await matcher.send("仅官方直接节点（不解析继承树）:\n" + _dump([n.to_payload() for n in nodes]))
 
-    session = WebEditorSession(
-        get_payload=lambda: payload,
-        apply_changes=lambda p: None,
-    )
 
-    async def _apply(p):
-        await apply_webeditor_changes(p)
-    session.apply_changes = _apply
+async def _cmd_entity(matcher, client, kind, entity_id, action, args):
+    if action not in {'info', 'check', 'listmembers', 'permission', 'parent'}:
+        _guard_group(kind, entity_id)
+    if kind == 'user' and action in {'delete', 'promote', 'demote'}:
+        current_nodes = await client.get_nodes('user', entity_id)
+        _guard_nodes(kind, entity_id, current_nodes)
+    if action == "permission":
+        return await _cmd_permission(matcher, client, entity_id, kind == "user", args)
+    if action == "parent":
+        return await _cmd_parent(matcher, client, entity_id, kind == "user", args)
+    if action == "check":
+        _need(args, 1, "check <node> [context ...]")
+        return await _cmd_check(matcher, client, entity_id, args[0], args[1:], kind=kind)
+    if action in {"create", "delete", "info"}:
+        _need(args, 0, f"{action}不接受额外参数", 0)
+        if action == "create":
+            if kind == "user":
+                result = await client.create_user(entity_id, subject_username(entity_id))
+            else:
+                result = await client.create_group(entity_id)
+            await matcher.send("官方创建结果:\n" + _dump(result))
+        elif action == "delete":
+            await getattr(client, f"delete_{kind}")(entity_id)
+            await matcher.send("官方删除请求完成；不承诺跨实体级联清理")
+        else:
+            await matcher.send(_dump(await getattr(client, f"get_{kind}")(entity_id)))
+    elif action in {"promote", "demote"}:
+        _need(args, 1, f"{action} <track> [context ...]")
+        track_name = _name(args[0])
+        track = await client.get_track(track_name)
+        if any(_reserved_group(group) for group in track['groups']):
+            raise CommandUsageError('禁止通过轨道修改内建环境名单组继承')
+        result = await getattr(client, action)(entity_id, track_name, _parse_context(args[1:]))
+        await matcher.send("官方track结果:\n" + _dump(result))
+    elif action == "listmembers":
+        _need(args, 0, "listmembers不接受额外参数", 0)
+        await matcher.send("官方继承节点搜索（不是有效成员推导）:\n" + _dump(await client.search_users(group=entity_id)))
+    elif action in {"setweight", "setdisplayname"}:
+        _need(args, 1, f"{action} <value> [context ...]")
+        context = _parse_context(args[1:])
+        prefix = "weight." if action == "setweight" else "displayname."
+        if action == "setweight":
+            try:
+                weight = int(args[0])
+                if not -2147483648 <= weight <= 2147483647:
+                    raise ValueError
+                value = str(weight)
+            except ValueError:
+                raise CommandUsageError("weight必须为32位有符号整数") from None
+        else:
+            value = args[0]
+        nodes = await client.get_nodes(kind, entity_id)
+        old = [n for n in nodes if n.type == ("weight" if action == "setweight" else "display_name") and n.key.lower().startswith(prefix) and n.expiry is None and _context_key(n.contexts) == _context_key(context)]
+        await _replace_selected(matcher, client, kind, entity_id, old, PermissionNode(key=prefix + value, contexts=context))
 
+
+async def _remove_selected(matcher, client, kind, entity_id, selected):
+    _guard_nodes(kind, entity_id, selected)
+    if not selected:
+        await matcher.send("无匹配节点，未发送写请求")
+        return
+    await client.remove_nodes(kind, entity_id, selected)
+    await matcher.send(f"官方精确删除请求完成（{len(selected)}节点；非原子bulk，不承诺事务）")
+
+
+async def _replace_selected(matcher, client, kind, entity_id, selected, new_node):
+    _guard_nodes(kind, entity_id, [*selected, new_node])
+    # No full PUT: unrelated contexts/nodes and concurrent additions must survive.
+    if selected:
+        try:
+            await client.remove_nodes(kind, entity_id, selected)
+        except Exception:
+            await matcher.send("非原子替换：删除失败或结果未知，未尝试添加；请查询官方状态")
+            return
     try:
-        url = await session.open()
-        await matcher.send(msg("editor_opened", url=url))
-    except Exception as e:
-        await matcher.finish(msg("editor_failed", error=str(e)))
+        await client.add_nodes(kind, entity_id, [new_node], merge_strategy="none")
+    except Exception:
+        await matcher.send("非原子替换：旧节点删除已完成/无需删除，新节点添加失败或结果未知；未回滚，请查询官方状态")
+        return
+    await matcher.send("官方节点写请求完成；读取/删除/添加非原子，未承诺事务")
 
 
-async def _apply_edits(matcher: Matcher, code: str):
-    from ..webeditor.manager import apply_webeditor_changes
-    from ..webeditor.bytebin import BytebinClient
+async def _cmd_permission(matcher, client, entity_id, is_user, args):
+    kind = "user" if is_user else "group"
+    _need(args, 1, "permission info|check|set|unset|settemp|unsettemp")
+    action = args[0].lower()
+    tail = args[1:]
+    if action == "check":
+        _need(tail, 1, "permission check <node> [context ...]")
+        return await _cmd_check(matcher, client, entity_id, tail[0], tail[1:], kind=kind)
+    if action == "info":
+        _need(tail, 0, "permission info不接受参数", 0)
+        nodes = await client.get_nodes(kind, entity_id)
+        await matcher.send(_dump([n.to_payload() for n in nodes]))
+        return
+    if action not in {"set", "unset", "settemp", "unsettemp"}:
+        raise CommandUsageError("不支持此permission操作")
+    _need(tail, 1, "需要节点key；使用 /lp help")
+    _guard_group(kind, entity_id)
+    key = _permission_key(tail[0])
+    temporary = action in {"settemp", "unsettemp"}
+    expiry = None
+    value = True
+    offset = 1
+    if action == "settemp":
+        _need(tail, 3, "settemp <node> <true|false> <duration> [context ...]")
+        value = _bool(tail[1])
+        expiry = int(time.time()) + _parse_duration(tail[2])
+        offset = 3
+    elif action == "set" and len(tail) > 1 and "=" not in tail[1]:
+        value = _bool(tail[1])
+        offset = 2
+    context = _parse_context(tail[offset:])
+    nodes = await client.get_nodes(kind, entity_id)
+    selected = [n for n in nodes if n.type in {"permission", "regex_permission"} and n.key == key and (n.expiry is not None) == temporary and _context_key(n.contexts) == _context_key(context)]
+    if action in {"unset", "unsettemp"}:
+        return await _remove_selected(matcher, client, kind, entity_id, selected)
+    await _replace_selected(matcher, client, kind, entity_id, selected, PermissionNode(key=key, value=value, expiry=expiry, contexts=context))
 
-    try:
-        client = BytebinClient()
-        payload = await client.download(code)
-        await apply_webeditor_changes(payload)
-        store = get_store()
-        if store:
-            await store.save_all()
-        await matcher.send(msg("editor_apply_ok", code=code))
-    except Exception as e:
-        await matcher.finish(f"Apply failed: {e}")
+
+async def _cmd_parent(matcher, client, entity_id, is_user, args):
+    kind = "user" if is_user else "group"
+    _need(args, 1, "parent info|add|remove|set|clear")
+    action = args[0].lower()
+    tail = args[1:]
+    if action == "info":
+        _need(tail, 0, "parent info不接受参数", 0)
+        nodes = await client.get_nodes(kind, entity_id)
+        await matcher.send(_dump([n.to_payload() for n in nodes if n.key.startswith("group.")]))
+        return
+    if action not in {"add", "remove", "set", "clear"}:
+        raise CommandUsageError("不支持此parent操作")
+    if action != "clear":
+        _need(tail, 1, "parent add|remove|set <group> [context ...]")
+        if _reserved_group(tail[0]):
+            raise CommandUsageError('禁止手动修改内建环境名单组继承或轨道')
+        group = _name(tail[0])
+        context = _parse_context(tail[1:])
+    else:
+        group = None
+        context = _parse_context(tail)
+    _guard_group(kind, entity_id)
+    nodes = await client.get_nodes(kind, entity_id)
+    selected = [n for n in nodes if n.type == "inheritance" and n.key.startswith("group.") and n.expiry is None and _context_key(n.contexts) == _context_key(context) and (action in {"clear", "set"} or n.key == "group." + group)]
+    if action in {"clear", "remove"}:
+        return await _remove_selected(matcher, client, kind, entity_id, selected)
+    _guard_nodes(kind, entity_id, selected)
+    await client.get_group(group)  # Confirm target group exists before any deletion.
+    new_node = PermissionNode(key="group." + group, contexts=context)
+    if action == "add":
+        await client.add_nodes(kind, entity_id, [new_node], merge_strategy="none")
+        await matcher.send("官方永久继承节点添加请求完成（非原子）")
+    else:
+        await _replace_selected(matcher, client, kind, entity_id, selected, new_node)
+
+
+async def _cmd_check(matcher, client, entity_id, node_key, ctx_args, *, kind="user"):
+    options = QueryOptions(contexts=_parse_context(ctx_args))
+    decision = await client.check(entity_id, node_key, options, kind=kind)
+    await matcher.send(f"官方结果: {decision.result}\n命中节点: " + _dump(decision.node.to_payload() if decision.node else None))
+
+
+async def _cmd_track(matcher, client, name, args):
+    action, tail = args[0], args[1:]
+    if action in {"create", "delete", "info", "clear"}:
+        _need(tail, 0, f"track {action}不接受额外参数", 0)
+    if action == "create":
+        await matcher.send("官方创建结果:\n" + _dump(await client.create_track(name)))
+    elif action == "delete":
+        await client.delete_track(name)
+        await matcher.send("官方track删除请求完成")
+    elif action == "info":
+        await matcher.send(_dump(await client.get_track(name)))
+    else:
+        if action == "set":
+            groups = [_name(g) for g in tail]
+            if len(set(groups)) != len(groups):
+                raise CommandUsageError("track groups不能重复")
+        elif action == "clear":
+            groups = []
+        elif action in {"append", "remove"}:
+            _need(tail, 1, f"track {action} <group>", 1)
+            if _reserved_group(tail[0]):
+                raise CommandUsageError('禁止手动修改内建环境名单组继承或轨道')
+            group = _name(tail[0])
+            current = await client.get_track(name)
+            groups = list(current["groups"])
+            if action == "append":
+                if group in groups:
+                    await matcher.send("组已在track中，未写入")
+                    return
+                groups.append(group)
+            else:
+                if group not in groups:
+                    await matcher.send("track无匹配组，未写入")
+                    return
+                groups.remove(group)
+        else:
+            raise CommandUsageError("不支持此track操作")
+        if any(_reserved_group(group) for group in groups):
+            raise CommandUsageError('轨道不得包含内建环境名单组')
+        for group in groups:
+            await client.get_group(group)
+        await client.update_track(name, groups)
+        await matcher.send("官方track groups更新请求完成；读取/更新非原子，可能存在并发覆盖")

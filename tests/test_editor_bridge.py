@@ -1,0 +1,307 @@
+"""Scripted Java wire fixtures over real loopback HTTP, not official E2E.
+
+These tests verify transport and validation. They do not prove an official
+editor key, signature or Java application has been exercised successfully.
+"""
+import asyncio
+import json
+import socket
+import time
+from contextlib import asynccontextmanager
+
+import pytest
+from aiohttp import web
+
+from nonebot_plugin_onebot_luckperms.backend.models import ContextSet
+from nonebot_plugin_onebot_luckperms.editor.bridge import (
+    BridgeError, BridgeHTTPError, BridgeProtocolError, EditorBridgeClient,
+)
+
+OWNER = "c1d60c50-70b5-4722-8057-87767557e50d"
+CONTEXTS = ContextSet((("role", "admin"), ("role", "member")))
+SCOPE = {"type": "global"}
+HEALTH = {"healthy": True, "version": "1", "luckPermsVersion": "5.5.15", "mode": "manual_apply_code"}
+SESSION = {"sessionId": "FixtureKey123", "url": "https://luckperms.net/editor/FixtureKey123",
+           "expiresAt": 2000000000, "scope": SCOPE, "snapshot": {"holders": [], "tracks": []}}
+
+
+@asynccontextmanager
+async def endpoint(handler, *, timeout=20):
+    app = web.Application()
+    app.router.add_route("*", "/{tail:.*}", handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    site = web.SockSite(runner, sock)
+    await site.start()
+    client = EditorBridgeClient(f"http://127.0.0.1:{sock.getsockname()[1]}/api/", "test-secret", timeout)
+    try:
+        yield client
+    finally:
+        await client.close()
+        await runner.cleanup()
+
+
+@asynccontextmanager
+async def scripted(value, *, status=200, raw=False, content_type="application/json", headers=None):
+    calls = []
+
+    async def handler(request):
+        body = await request.read()
+        calls.append({"method": request.method, "path": request.path,
+                      "body": json.loads(body) if body else None,
+                      "auth": request.headers.get("Authorization"),
+                      "cookie": request.headers.get("Cookie")})
+        if raw:
+            return web.Response(body=value, status=status, content_type=content_type, headers=headers)
+        return web.json_response(value, status=status, headers=headers)
+
+    async with endpoint(handler) as client:
+        yield client, calls
+
+
+async def create(client, scope=SCOPE):
+    return await client.create_session(OWNER, "bot-123", CONTEXTS, scope, ["lp.editor"])
+
+
+async def apply(client, **kwargs):
+    return await client.apply(kwargs.get("session_id", "FixtureKey123"), kwargs.get("code", "Code123"),
+                              kwargs.get("owner", OWNER), "bot-123", CONTEXTS)
+
+
+@pytest.mark.parametrize("scope", [SCOPE, {"type": "user", "id": OWNER}, {"type": "group", "id": "staff"}])
+async def test_create_wire(scope):
+    response = {**SESSION, "scope": scope}
+    async with scripted(response, status=201) as (client, calls):
+        assert await create(client, scope) == response
+        assert calls == [{"method": "POST", "path": "/api/v1/editor/sessions", "auth": "Bearer test-secret",
+                          "cookie": None, "body": {"owner": OWNER, "botId": "bot-123",
+                          "contexts": CONTEXTS.to_pairs(), "scope": scope, "knownPermissions": ["lp.editor"]}}]
+
+
+@pytest.mark.parametrize("status", ["applied", "no_changes", "partial", "unknown"])
+async def test_apply_outcomes_are_preserved(status):
+    response = {"status": status, "changes": 2, "sessionId": SESSION["sessionId"]}
+    async with scripted(response) as (client, calls):
+        assert await apply(client) == response
+        assert calls[0]["method"] == "POST"
+        assert calls[0]["path"] == "/api/v1/editor/apply"
+        assert calls[0]["body"] == {"sessionId": SESSION["sessionId"], "code": "Code123",
+                                     "owner": OWNER, "botId": "bot-123", "contexts": CONTEXTS.to_pairs()}
+        assert len(calls) == 1
+
+
+async def test_health_wire_and_lifecycle():
+    async with scripted(HEALTH) as (client, calls):
+        assert await client.health() == HEALTH
+        await client.start()
+        await client.close()
+        await client.close()
+        with pytest.raises(BridgeError, match="closed"):
+            await client.health()
+        assert len(calls) == 1
+        await client.start()
+        await client.health()
+        assert calls[-1]["path"] == "/api/health" and calls[-1]["body"] is None
+
+
+@pytest.mark.parametrize("url", ["", "https://u:secret@example.com", "file:///tmp", "http://x?",
+    "https://x#", "http://x:0", "http://x:65536", "http://x:", "http://x\\a", "http://x/../api",
+    "http://x/%2e%2e/api", "http://x/%252e%252e/api", "http://x/%0a", "http://x/%5c",
+    "http://x/ a", "http://x\n", "https://%65xample.com", "http://x/%ff"])
+def test_base_url_rejected(url):
+    with pytest.raises(ValueError):
+        EditorBridgeClient(url, "test-secret")
+
+
+@pytest.mark.parametrize("key", [None, "", "a b", "a\r\nb", "中文", "x\x7f"])
+def test_api_key_rejected(key):
+    with pytest.raises(ValueError):
+        EditorBridgeClient("http://127.0.0.1", key)
+
+
+@pytest.mark.parametrize("timeout", [True, 0, -1, float("nan"), float("inf"), "20"])
+def test_timeout_rejected(timeout):
+    with pytest.raises(ValueError):
+        EditorBridgeClient("http://127.0.0.1", "test-secret", timeout)
+
+
+@pytest.mark.parametrize("scope", [{}, {"type": []}, {"type": "all"}, {"type": "global", "id": "x"},
+    {"type": "user", "id": "123"}, {"type": "user"}, {"type": "group", "id": "../x"},
+    {"type": "group", "id": "x y"}, {"type": "group", "id": "x", "extra": True}])
+async def test_scope_validation_before_transport(scope):
+    async with scripted(SESSION) as (client, calls):
+        with pytest.raises(ValueError):
+            await create(client, scope)
+        assert calls == []
+
+
+@pytest.mark.parametrize("kwargs", [{"session_id": ""}, {"session_id": "not/a/key"}, {"code": "a-b"},
+    {"code": "https://evil"}, {"code": "x\n"}, {"code": "中文"}, {"code": "a" * 129}, {"owner": "no"}])
+async def test_apply_validation_before_transport(kwargs):
+    async with scripted({"status": "applied"}) as (client, calls):
+        with pytest.raises(ValueError):
+            await apply(client, **kwargs)
+        assert calls == []
+
+
+@pytest.mark.parametrize("update", [
+    {"sessionId": ""}, {"sessionId": "key-with-dash"}, {"sessionId": OWNER},
+    {"url": "https://luckperms.net/editor/OtherKey"}, {"url": "http://luckperms.net/editor/FixtureKey123"},
+    {"url": "https://luckperms.net.evil/editor/FixtureKey123"},
+    {"url": "https://luckperms.net/editor/FixtureKey123?x=1"},
+    {"url": "https://luckperms.net/editor/FixtureKey123#x"},
+    {"url": "https://luckperms.net:443/editor/FixtureKey123"},
+    {"url": "https://u@luckperms.net/editor/FixtureKey123"},
+    {"url": "https://luckperms.net/editor/%46ixtureKey123"},
+    {"expiresAt": True}, {"expiresAt": 2000000000.0}, {"expiresAt": "2000000000"},
+    {"expiresAt": int(time.time()) - 1}, {"expiresAt": 253402300800},
+    {"scope": {"type": "group", "id": "staff"}}, {"snapshot": []},
+])
+async def test_session_response_rejected(update):
+    async with scripted({**SESSION, **update}) as (client, calls):
+        with pytest.raises(BridgeProtocolError):
+            await create(client)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("field", ["sessionId", "url", "expiresAt", "scope"])
+async def test_session_required_fields(field):
+    response = dict(SESSION)
+    response.pop(field)
+    async with scripted(response) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await create(client)
+
+
+@pytest.mark.parametrize("response", [{}, {"status": True}, {"status": "success"}, {"status": "rejected"},
+    {"status": "applied", "changes": True}, {"status": "partial", "changes": -1},
+    {"status": "unknown", "changes": {}}, {"status": "applied", "sessionId": "OtherKey"}])
+async def test_apply_response_rejected(response):
+    async with scripted(response) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await apply(client)
+
+
+@pytest.mark.parametrize("raw", [b'[]', b'null', b'{', b'{"x":1,"x":2}',
+    b'{"nested":{"x":1,"x":2}}', b'{"x":NaN}', b'{"x":Infinity}', b'{"x":1e999}',
+    b'{"x":"\\ud800"}', b'{"x":"\xff"}', b'\xff\xfe{\x00}\x00'])
+async def test_strict_json(raw):
+    async with scripted(raw, raw=True) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.health()
+
+
+@pytest.mark.parametrize("update", [{"healthy": 1}, {"healthy": "true"}, {"version": "2"},
+    {"version": 1}, {"luckPermsVersion": "5.5.16"}, {"mode": "automatic_socket"}])
+async def test_health_incompatible_contract_rejected(update):
+    async with scripted({**HEALTH, **update}) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.health()
+
+
+@pytest.mark.parametrize("field", list(HEALTH))
+async def test_health_required_fields(field):
+    response = dict(HEALTH)
+    response.pop(field)
+    async with scripted(response) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.health()
+
+
+async def test_code_bounds_and_optional_payload_fields():
+    session_id = "K" * 128
+    response = {"sessionId": session_id, "url": "https://luckperms.net/editor/" + session_id,
+                "expiresAt": 2000000000, "scope": SCOPE}
+    async with scripted(response) as (client, _):
+        assert await client.create_session(OWNER, "bot", ContextSet(), SCOPE) == response
+    async with scripted({"status": "no_changes"}) as (client, _):
+        assert await apply(client, session_id=session_id, code="C" * 128) == {"status": "no_changes"}
+    async with scripted({**SESSION, "sessionId": "K" * 129}) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await create(client)
+
+
+async def test_wrong_content_type_and_response_limit():
+    async with scripted(b'{}', raw=True, content_type="text/plain") as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.health()
+    async with scripted(b' ' * (2 * 1024 * 1024 + 1), raw=True) as (client, _):
+        with pytest.raises(BridgeProtocolError, match="size limit"):
+            await client.health()
+
+
+async def test_streaming_response_limit():
+    async def handler(request):
+        response = web.StreamResponse(headers={"Content-Type": "application/json"})
+        await response.prepare(request)
+        try:
+            for _ in range(34):
+                await response.write(b" " * 65536)
+            await response.write_eof()
+        except (ConnectionResetError, OSError):
+            pass
+        return response
+    async with endpoint(handler) as client:
+        with pytest.raises(BridgeProtocolError, match="size limit"):
+            await client.health()
+
+
+@pytest.mark.parametrize("status", [301, 302, 307, 308, 400, 401, 403, 404, 409, 410, 413, 429, 500, 503])
+async def test_http_errors_no_redirect_and_redacted(status):
+    async with scripted({"error": "test-secret Code123 remote"}, status=status,
+                        headers={"Location": "/api/redirected"}) as (client, calls):
+        with pytest.raises(BridgeHTTPError) as error:
+            await apply(client)
+        assert error.value.status == status
+        assert "test-secret" not in str(error.value) and "Code123" not in str(error.value)
+        assert len(calls) == 1
+
+
+async def test_cookie_and_environment_ignored(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:1")
+    monkeypatch.setenv("NO_PROXY", "")
+    monkeypatch.setenv("no_proxy", "")
+    async with scripted(HEALTH, headers={"Set-Cookie": "secret=remote; Path=/"}) as (client, calls):
+        await client.health()
+        await client.health()
+        assert all(call["cookie"] is None for call in calls)
+        assert all(call["auth"] == "Bearer test-secret" for call in calls)
+
+
+async def test_timeout_write_not_retried():
+    calls = []
+    async def handler(request):
+        calls.append(await request.json())
+        await asyncio.sleep(0.1)
+        return web.json_response({"status": "applied"})
+    async with endpoint(handler, timeout=0.02) as client:
+        with pytest.raises(BridgeError, match="outcome may be unknown"):
+            await apply(client)
+        assert len(calls) == 1
+
+
+async def test_connection_lost_write_not_retried():
+    calls = []
+    async def handler(request):
+        calls.append(await request.json())
+        request.transport.close()
+        return web.Response()
+    async with endpoint(handler) as client:
+        with pytest.raises(BridgeError) as error:
+            await apply(client)
+        assert len(calls) == 1 and "test-secret" not in str(error.value)
+
+
+async def test_oversized_request_and_invalid_collections_not_sent():
+    async with scripted(SESSION) as (client, calls):
+        with pytest.raises(ValueError, match="oversized"):
+            await client.create_session(OWNER, "bot", CONTEXTS, SCOPE, ["p" * 4096] * 600)
+        for permissions in ("permission", {}, [None]):
+            with pytest.raises(ValueError):
+                await client.create_session(OWNER, "bot", CONTEXTS, SCOPE, permissions)
+        with pytest.raises(ValueError):
+            await client.create_session(OWNER, "bot", {}, SCOPE)
+        assert calls == []

@@ -1,14 +1,13 @@
-from typing import List, Literal
 from pydantic import BaseModel, Field
 
 
 class OBLPConfig(BaseModel):
-    oblp_store_type: Literal["memory", "sqlite", "redis"] = "sqlite"
-    oblp_redis_url: str = "redis://localhost:6379/0"
-    oblp_default_group_owner: List[str] = Field(
-        default_factory=lambda: ["luckperms.help"]
-    )
-    oblp_default_group_admin: List[str] = Field(default_factory=list)
-    oblp_default_group_member: List[str] = Field(default_factory=list)
-    oblp_superuser_inherit: List[str] = Field(default_factory=lambda: ["luckperms.*"])
-    oblp_cache_ttl: int = 300
+    """Connection to the sole official LuckPerms REST backend."""
+
+    oblp_rest_url: str = "http://127.0.0.1:8080"
+    oblp_rest_api_key: str = Field(default="", repr=False)
+    oblp_request_timeout: float = Field(default=10.0, gt=0, le=120)
+    oblp_context_timeout: float = Field(default=5.0, gt=0, le=120)
+    oblp_editor_bridge_url: str = ""
+    oblp_editor_bridge_key: str = Field(default="", repr=False)
+    oblp_editor_timeout: float = Field(default=30.0, gt=0, le=120)

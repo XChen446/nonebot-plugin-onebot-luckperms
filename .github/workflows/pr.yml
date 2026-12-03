@@ -40,13 +40,11 @@ jobs:
 
       - name: Lint (syntax check)
         run: |
-          python -m py_compile nonebot_plugin_onebot_luckperms/__init__.py
-          python -m py_compile nonebot_plugin_onebot_luckperms/core/engine.py
-          python -m py_compile nonebot_plugin_onebot_luckperms/storage/sqlite.py
-          python -m py_compile nonebot_plugin_onebot_luckperms/webeditor/session.py
+          python -m compileall -q nonebot_plugin_onebot_luckperms
 
       - name: Import check
-        run: python -c "from nonebot_plugin_onebot_luckperms import oblp_config, register_node, require, register_context_provider; print('imports OK')"
+        run: |
+          python -c "import nonebot; nonebot.init(driver='~aiohttp'); plugin=nonebot.load_plugin('nonebot_plugin_onebot_luckperms'); assert plugin is not None; assert plugin.module.get_backend() is None; print('imports OK')"
 
       - name: Run tests
         run: pytest tests/ -v --tb=short

@@ -1,483 +1,214 @@
 # nonebot-plugin-onebot-luckperms（OBLP）
 
-LuckPerms 风格的权限节点管理系统，专为 NoneBot2 + OneBot 适配器设计。
+NoneBot2 + OneBot v11 的 **官方 LuckPerms REST 适配插件**。权限解析、继承、上下文匹配、临时节点和持久化由官方 Standalone 完成，Python 不实现另一套权限引擎。
 
-> English： [README_EN.md](./README_EN.md)
+> **0.2 是破坏性重构。** 不再提供 memory/SQLite/Redis 权限后端、`get_store`、`User/Group` 本地求值或默认角色授权。旧数据不会自动读取、删除或迁移。先备份旧数据，再在隔离环境核对原版语义。
+>
+> 配置官方 NoneBot `SUPERUSERS`（复数JSON数组）即可自动引导管理权限。每次启动会删除重建保留组 `_oblp_builtin_envsuperusers`，清理旧用户继承后，只为当前名单添加无上下文继承。该组专属插件，不保留手动修改。权限仍由原版判定，不设置 `role=superuser`。
 
----
+English: [README_EN.md](./README_EN.md)
 
-## 目录
+## 连接官方后端
 
-- [安装](#安装)
-- [快速开始](#快速开始)
-- [配置](#配置)
-- [命令列表](#命令列表)
-- [内建 Context 键](#内建-context-键)
-- [权限节点注册（面向开发者）](#权限节点注册面向开发者)
-- [ContextProvider（面向开发者）](#contextprovider面向开发者)
-- [API 参考](#api-参考)
-
----
-
-## 安装
-
-### 通过 NB-CLI（推荐）
-
-```bash
-nb plugin install nonebot-plugin-onebot-luckperms
-```
-
-### 通过 pip
+按[官方 REST 文档](https://github.com/LuckPerms/rest-api)运行 Standalone 与 REST extension。当前核查的 REST 构建要求 Java 21；Docker 只是运行方式，不是 Minecraft 服务依赖。使用持久化的数据目录，固定并验证你实际使用的发行版或镜像。
 
 ```bash
 pip install nonebot-plugin-onebot-luckperms
 ```
-
-如需 Redis 后端：
-
-```bash
-pip install nonebot-plugin-onebot-luckperms[redis]
-```
-
-全部安装：
-
-```bash
-pip install nonebot-plugin-onebot-luckperms[all]
-```
-
----
-
-## 快速开始
-
-在 NoneBot2 的 `pyproject.toml` 或 `.env` 中添加插件：
 
 ```toml
 [tool.nonebot]
 plugins = ["nonebot_plugin_onebot_luckperms"]
 ```
 
-插件加载后，所有 `/lp` 命令默认仅 **SUPERUSER**（在 `env` 中配置 `SUPERUSER=123456`）可执行。
-
-### 给用户一个权限
-
-```text
-/lp user 123456 permission set myplugin.ban true
-```
-
-### 创建一个组并分配权限
-
-```text
-/lp creategroup admin 100
-/lp group admin permission set myplugin.kick true
-/lp user 123456 parent add admin
-```
-
-### 设置仅在特定群生效的权限
-
-```text
-/lp user 123456 permission set myplugin.mute true group_id=987654
-```
-
-### 临时权限（30 分钟后自动过期）
-
-```text
-/lp user 123456 permission settemp myplugin.ban true 30m
-```
-
-### 打开 Web Editor
-
-```text
-/lp editor
-```
-
-在群聊中打开时，editor 会自动附带该群所有成员 QQ 到用户列表。
-
----
-
-## 配置
-
-在 `.env` 或 `pyproject.toml` 中（前缀 `OBLP_`）：
-
-| 环境变量 | 默认值 | 说明 |
-|---------|--------|------|
-| `OBLP_STORE_TYPE` | `sqlite` | 存储后端：`memory` / `sqlite` / `redis` |
-| `OBLP_REDIS_URL` | `redis://localhost:6379/0` | Redis 连接 URL |
-| `OBLP_DEFAULT_GROUP_OWNER` | `["luckperms.help"]` | 群主自动继承的权限节点 |
-| `OBLP_DEFAULT_GROUP_ADMIN` | `[]` | 群管理自动继承的权限节点 |
-| `OBLP_DEFAULT_GROUP_MEMBER` | `[]` | 普通成员自动继承的权限节点 |
-| `OBLP_SUPERUSER_INHERIT` | `["luckperms.*"]` | SUPERUSER 自动继承的权限节点 |
-| `OBLP_CACHE_TTL` | `300` | 权限缓存时间（秒），`0` 禁用缓存 |
-
-### 配置示例
-
 ```ini
-SUPERUSER=123456
-OBLP_STORE_TYPE=sqlite
-OBLP_DEFAULT_GROUP_ADMIN=["myplugin.mute","myplugin.kick"]
-OBLP_DEFAULT_GROUP_MEMBER=[]
+OBLP_REST_URL=http://127.0.0.1:8080
+OBLP_REST_API_KEY=
+OBLP_REQUEST_TIMEOUT=10
+OBLP_CONTEXT_TIMEOUT=5
 ```
 
-### 数据存储
+| 配置 | 默认 | 说明 |
+|---|---|---|
+| `OBLP_REST_URL` | `http://127.0.0.1:8080` | REST 根URL，可含反代路径前缀 |
+| `OBLP_REST_API_KEY` | 空 | 后端启用鉴权时使用Bearer凭据，私下配置，不写进仓库 |
+| `OBLP_REQUEST_TIMEOUT` | 10秒 | 请求截止时间 |
+| `OBLP_CONTEXT_TIMEOUT` | 5秒 | 身份解析和业务上下文总截止时间 |
 
-SQLite 数据库与自定义回复消息文件存放在 `nonebot-plugin-localstore` 管理的数据目录下（可用
-`LOCALSTORE_*` 系列环境变量自定义，例如 `LOCALSTORE_PLUGIN_DATA_DIR`）。
+远程连接应使用 HTTPS 与鉴权。插件不跟随重定向，不重试未知结果的写操作，不缓存授权结果。启动健康检查失败会阻止初始化；运行中超时、未定义权限、错误响应和上下文失败都拒绝访问。
 
----
+官方缓存与跨实例 messaging 仍需按[同步文档](https://github.com/LuckPerms/wiki/blob/master/pages/Syncing-data-between-servers.md)配置。没有Python缓存不等于跨实例自动强一致。
 
-## 命令列表
+## 配置初始管理员
 
-所有命令均以 `/lp` 开头。每个命令都受对应的 `luckperms.*` 权限节点保护。
-
-SUPERUSER 默认拥有 `luckperms.*`（全部权限）。群主默认拥有 `luckperms.help`（仅能看帮助）。
-
-### 通用命令
-
-| 命令 | 所需权限节点 | 说明 |
-|------|-------------|------|
-| `/lp help` | `luckperms.help` | 显示帮助 |
-| `/lp sync` | `luckperms.sync` | 重新加载数据 |
-| `/lp info` | `luckperms.info` | 显示统计信息 |
-| `/lp editor` | `luckperms.editor` | 打开 LuckPerms Web Editor |
-| `/lp applyedits <code>` | `luckperms.applyedits` | 应用 Web Editor 的 edits |
-
-### 用户管理
-
-| 命令 | 所需权限节点 | 说明 |
-|------|-------------|------|
-| `/lp user <id> info` | `luckperms.user.info` | 查看用户详情 |
-| `/lp user <id> permission ...` | `luckperms.user.permission` | 管理用户权限节点 |
-| `/lp user <id> parent ...` | `luckperms.user.parent` | 管理用户组 |
-| `/lp user <id> promote <track>` | `luckperms.user.promote` | 晋升 |
-| `/lp user <id> demote <track>` | `luckperms.user.demote` | 降级 |
-| `/lp user <id> clear [ctx...]` | `luckperms.user.clear` | 清空所有权限节点 |
-| `/lp user <id> clone <target>` | `luckperms.user.clone` | 克隆用户 |
-| `/lp user <id> editor` | `luckperms.editor` | 在 editor 中编辑此用户 |
-| `/lp user create <id>` | `luckperms.user.create` | 创建用户 |
-| `/lp user delete <id>` | `luckperms.user.delete` | 删除用户 |
-| `/lp user list` | `luckperms.user.list` | 列出所有用户 |
-
-### 组管理
-
-| 命令 | 所需权限节点 | 说明 |
-|------|-------------|------|
-| `/lp group <name> info` | `luckperms.group.info` | 查看组详情 |
-| `/lp group <name> permission ...` | `luckperms.group.permission` | 管理组权限 |
-| `/lp group <name> parent ...` | `luckperms.group.parent` | 继承管理 |
-| `/lp group <name> setweight <weight>` | `luckperms.group.setweight` | 设置权重 |
-| `/lp group <name> setdisplayname <name>` | `luckperms.group.setdisplayname` | 设置显示名 |
-| `/lp group <name> clear [ctx...]` | `luckperms.group.clear` | 清空权限 |
-| `/lp group <name> rename <new>` | `luckperms.group.rename` | 重命名组 |
-| `/lp group <name> clone <new>` | `luckperms.group.clone` | 克隆组 |
-| `/lp group <name> listmembers` | `luckperms.group.listmembers` | 列出组成员 |
-| `/lp group <name> editor` | `luckperms.editor` | 在 editor 中编辑此组 |
-| `/lp creategroup <name> [weight]` | `luckperms.group.create` | 创建组 |
-| `/lp deletegroup <name>` | `luckperms.group.delete` | 删除组 |
-| `/lp listgroups` | `luckperms.group.list` | 列出所有组 |
-
-### 轨道管理（预留）
-
-| 命令 | 所需权限节点 | 说明 |
-|------|-------------|------|
-| `/lp track <name> ...` | `luckperms.*` | 轨道操作 |
-
-### 系统命令
-
-| 命令 | 所需权限节点 | 说明 |
-|------|-------------|------|
-| `/lp check <user> <node> [ctx...]` | `luckperms.check` | 模拟权限检查 |
-| `/lp tree [scope]` | `luckperms.tree` | 权限继承树可视化 |
-
-### 命令执行反馈
-
-无权限时（用户没有所需的 `luckperms.xxx` 节点），bot 回复 `deny` 消息。
-
-### 自定义回复消息
-
-所有用户可见的回复文本均存储在插件数据目录下的 `messages.yml` 文件中。
-插件首次运行时会自动生成此文件。你可以编辑它来自定义所有回复，支持占位符：
-
-```yaml
-# messages.yml (位于插件数据目录)
-deny: "你没有权限执行此命令。"
-deny_hint: "请联系管理员开通对应权限节点。"
-perm_set: "{entity}: {action} {node}"
-perm_temp: "{entity}: 临时{action} {node} ({duration})"
-editor_opened: "Web 编辑器已开启: {url}"
+```dotenv
+SUPERUSERS=["123456","onebot:987654"]
 ```
 
-可用占位符：
-| 占位符 | 说明 |
-|--------|------|
-| `{user_id}` | 用户 ID |
-| `{node}` | 权限节点名 |
-| `{entity}` | 用户或组 ID |
-| `{action}` | grant 或 deny |
-| `{duration}` | 持续时间 |
-| `{context}` | 上下文键值对 |
-| `{url}` | Editor URL |
-| `{code}` | Edit code |
-| `{error}` | 错误描述 |
-| `{name}` | 组名 |
-| `{weight}` | 组权重 |
+插件读取NoneBot已解析的 `get_driver().config.superusers`，支持多个QQ号；其他适配器前缀不作为OneBot账号授权。启动时先移除旧 `group._oblp_builtin_envsuperusers` 用户继承（删组本身不保证清理引用），删除组，再建立只有 `luckperms.*=true` 的组并赋给当前名单。节点无上下文、无expiry；群聊私聊均适用，原版显式拒绝仍照常裁决。
 
-有权限时的执行反馈示例：
+名单变更下一次启动生效。移出者仅失去这条受管组授权，其他手动权限不删除。空名单也会重建空成员组。失败阻止初始化，部分REST写入不是事务；下次启动重新清理重建，不用本地账本或权限兜底。共享同一后端的实例必须使用相同名单并避免并发启动，否则会互相覆盖；不要手动引用、使用或编辑这个保留组。插件命令拒绝该组写入、手动增删其继承，以及会删除该继承的parent clear/set、用户删除或晋升降级。批量操作命中保护时整次拒绝；启动重建走独立内部路径。该保护不拦截绕过插件的官方控制台、原版编辑器或直接REST写入。
 
-```
-/lp sync
-→ Data reloaded
+REST凭据需有管理写权限，用户不用手动进控制台初始化。普通用户手动授权仍可用聊天命令或官方控制台。外部OneBot ID映射为稳定UUID，私聊群聊共用主体：
 
-/lp user 123456 permission set myplugin.ban true
-→ 123456: grant myplugin.ban
-
-/lp user 123456 permission settemp myplugin.kick false 30m
-→ 123456: temp deny myplugin.kick (30m)
-
-/lp group admin permission set myplugin.mute true group_id=987654
-→ admin: grant myplugin.mute (ctx: {'group_id': '987654'})
-
-/lp check 123456 myplugin.ban
-→ Check: user=123456, node=myplugin.ban
-  Context: (empty)
-  Result: ALLOW
-  Resolved nodes (2):
-    myplugin.ban=grant
-    luckperms.*=grant
+```python
+import nonebot
+nonebot.init(driver="~aiohttp")
+assert nonebot.load_plugin("nonebot_plugin_onebot_luckperms") is not None
+from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user
+print(subject_for_user("123456"))
 ```
 
-### 默认角色权限
-
-| 角色 | 默认拥有的节点 | 说明 |
-|------|--------------|------|
-| SUPERUSER | `luckperms.*` | 全部命令 |
-| 群主 (owner) | `luckperms.help` | 仅可看帮助（可配置） |
-| 管理 (admin) | *(空)* | 无内建命令权限（可配置） |
-| 成员 (member) | *(空)* | 无内建命令权限（可配置） |
-
-可通过 `OBLP_DEFAULT_GROUP_OWNER`、`OBLP_DEFAULT_GROUP_ADMIN`、`OBLP_DEFAULT_GROUP_MEMBER` 配置。
-
-### 临时权限 duration 格式
-
-| 写法 | 含义 |
-|------|------|
-| `30s` | 30 秒 |
-| `5m` | 5 分钟 |
-| `2h` | 2 小时 |
-| `1d` | 1 天 |
-
----
-
-## 内建 Context 键
-
-权限节点可以通过 `key=value` 附加上下文约束，使节点仅在特定环境中生效。由系统自动注入：
-
-| Context 键 | 类型 | 来源      | 示例值 |
-|-----------|------|---------|--------|
-| `platform` | `str` | 适配器类型   | `onebot_v11`, `onebot_v12` |
-| `user_id` | `str` | 发送者 ID  | `123456` |
-| `group_id` | `str` | 群号（群聊时） | `987654` |
-| `role` | `str` | 群内角色    | `owner`, `admin`, `member`, `superuser` |
-
-第三方插件可通过 ContextProvider（见下文）注册自定义 Context 键。
-
-### Context 使用示例
-
-仅群 123456 中有效：
+将输出UUID用于官方控制台：
 
 ```text
-/lp user 123456 permission set myplugin.ban true group_id=123456
+lp user <映射UUID> permission set luckperms.* true
 ```
 
-仅群管理时有效：
+不要把QQ号直接传给原版作为UUID。插件生成的username仅是长度受限的展示标识，不是身份认证依据。显式原版主体使用聊天目标 `uuid:<UUID>`。`SUPERUSERS` 仅作为启动名单使用，不参与运行时角色判定。
 
-```text
-/lp user 123456 permission set myplugin.kick true role=admin
-```
-
-仅群 123456 且为群主时有效：
-
-```text
-/lp group admin permission set myplugin.ban true group_id=123456 role=owner
-```
-
----
-
-## 权限节点注册（面向开发者）
-
-### 基本用法
+## 使用权限入口
 
 ```python
 from nonebot import on_command
 from nonebot_plugin_onebot_luckperms import register_node, require
 
-# 在插件加载时注册节点
-register_node("myplugin.ban", "禁言用户", default=False)
-
-# 绑定到命令
-ban = on_command("ban", permission=require("myplugin.ban"))
-
-@ban.handle()
-async def _():
-    await ban.send("已执行")
+register_node("demo.ban", "禁言命令", default=False)
+ban = on_command("ban", permission=require("demo.ban"))
 ```
 
-### 带默认上下文的注册
+`QueryOptions`采用原版五个默认标志。当前固定REST不能接收空flags数组；关闭继承时只移除 `resolve_inheritance`，保留其他四个标志。健康响应按实际 `healthy` 字段验证，用户创建outcomes保留原版大写枚举，不按有误的OpenAPI示例转换。
 
-```python
-from nonebot_plugin_onebot_luckperms import register_node, ContextSet
+注册仅保存发现元数据，不授予权限。`default=True` 会报错；默认授权应在原版 `default` 组配置，可带上下文。旧版普通前缀允许、父键拒绝、任意位置通配符等规则不再作为兼容保证，以原版配置及计算器结果为准。
 
-# 仅群主默认拥有此权限
-register_node("myplugin.admincmd", "管理命令", default=True,
-              contexts=ContextSet({"role": "owner"}))
+`require_any("node.a", "node.b")` 与 `require_all(...)` 组合原版单节点结果，不自行解析继承。空节点集合是配置错误。使用 `require(...) | GROUP_ADMIN` 等原生OR组合会显式引入另一条授权路径，不再是只由LuckPerms控制。
 
-# 仅在特定群 + admin 时默认拥有
-register_node("myplugin.vipcmd", "VIP 命令", default=True,
-              contexts=ContextSet({"group_id": "123456", "role": "admin"}))
-```
+### 可信上下文
 
-### require / require_any / require_all
+| 键 | 来源 |
+|---|---|
+| `platform` | 身份解析器 |
+| `user_id` | 外部用户ID |
+| `group_id` | 群号，仅群聊 |
+| `role` | 实际群角色 owner/admin/member；私聊为member |
+| `bot_id` | 当前机器人ID |
 
-```python
-from nonebot_plugin_onebot_luckperms import require, require_any, require_all
-from nonebot.adapters.onebot.v11.permission import GROUP_ADMIN
-
-# 单节点
-cmd = on_command("cmd", permission=require("myplugin.cmd"))
-
-# 多节点 OR
-cmd = on_command("cmd", permission=require_any("node.a", "node.b"))
-
-# 多节点 AND
-cmd = on_command("cmd", permission=require_all("node.a", "node.b"))
-
-# 与原生权限组合
-cmd = on_command("cmd", permission=require("myplugin.cmd") | GROUP_ADMIN)
-```
-
-### 获取权限上下文
-
-```python
-from nonebot_plugin_onebot_luckperms import get_context
-
-@cmd.handle()
-async def _():
-    ctx = get_context()
-    if not ctx:
-        return
-    print(ctx.user.user_id)       # "123456"
-    print(ctx.identity.role)      # "admin"
-    print(ctx.resolved_nodes)     # {"myplugin.ban": True, ...}
-```
-
----
-
-## ContextProvider（面向开发者）
-
-ContextProvider 允许第三方插件向全局权限判定环境注入自定义 Context 键值对。
-
-### 定义并注册
+自定义provider必须声明非空键集合，不能覆写保留键或其他provider的键，返回键必须已声明。失败或超时拒绝本次授权，不忽略异常后继续grant。
 
 ```python
 from nonebot_plugin_onebot_luckperms import register_context_provider
 
 class BindProvider:
-    context_keys = {"bind"}  # 声明此 provider 会注入的键
+    context_keys = {"bind"}
 
     async def __call__(self, bot, event, current_ctx):
-        # 从数据库或 API 查询用户的绑定状态
-        return {"bind": "true"}  # 键值对会合并到判定上下文中
+        return {"bind": "true"}
 
 register_context_provider(BindProvider())
 ```
 
-注册后，其他所有插件都可以利用这个 Context 来控制权限生效范围：
+`ContextSet.from_pairs` / `to_pairs`保留同键多值。`to_dict`遇多值拒绝转换，不能悄悄取第一个值。自定义provider是受信代码，应根据可信业务来源产生上下文，不能照抄聊天者自报角色。
+
+### 获取检查证据
 
 ```python
-register_node("someplugin.premium", default=True,
-              contexts=ContextSet({"bind": "true"}))
+from nonebot_plugin_onebot_luckperms import get_context
+
+ctx = get_context()
+if ctx:
+    print(ctx.subject_id)
+    print(ctx.identity.role)
+    print(ctx.decisions)
 ```
 
-### 冲突检测
+`LPContext.decisions`只包含本次实际查询的节点与原版三态结果，不是全部有效权限快照。旧 `ctx.user` 和 `ctx.resolved_nodes` 已删除。
 
-如果两个不同的 Provider 声明了相同的 `context_keys`，后者注册时会抛出 `DuplicateProviderError`：
+权限封装显式将 NoneBot 子任务证据传回当前 matcher 任务，并校验当前机器人、事件和权限作用域。多个独立 OBLP checker 的 OR 组合没有唯一快照时返回 `None`；仅由原生权限放行时也不提供 OBLP 命中证据。不要手动拆出 checker 重新构造原生 `Permission`，那会丢失证据传递封装。
 
-```python
-ProviderA: context_keys = {"bind"}  # 注册成功
-ProviderB: context_keys = {"bind"}  # → DuplicateProviderError!
+## 聊天管理边界
+
+`/lp`是对官方REST的受限封装，不是任意原版控制台命令执行器。每次管理授权检查具体操作权限节点，没有本地 `luckperms.*` 兜底；通配符是否匹配由原版决定。
+
+常用操作包括用户/组节点、带上下文的继承节点、临时节点、组权重与显示名、轨道及原版权限检查。具体语法以 `/lp help` 当前实现为准。针对平台用户的目标为裸ID（默认v11）、`platform:<平台>:<id>`或`uuid:<UUID>`。
+
+```text
+/lp createuser 123456
+/lp user 123456 permission set demo.ban true group_id=987654
+/lp user 123456 permission settemp demo.kick false 30m
+/lp user 123456 parent add admin group_id=987654
+/lp check 123456 demo.ban group_id=987654
 ```
 
----
+重复context键表示多值，不会覆盖早先的值。继承使用原版 `group.<name>` 节点，保留其上下文与到期时间。晋升/降级通过原版track端点，不再把轨道名当组名。
 
-## API 参考
+需要先删再加的操作不具备跨请求原子性；请求失败后不能宣称整体成功或自动回滚。精确删除保留官方节点属性，空匹配不会触发全量清空。用户列表来自官方unique users，不能当作全量平台注册表。
 
-### 用户端函数
+### 编辑器与不支持的操作
 
-| 函数 | 说明 |
-|------|------|
-| `require(node_key, contexts=None) -> Permission` | 单节点权限检查器 |
-| `require_any(*node_keys, contexts=None) -> Permission` | OR 权限检查器 |
-| `require_all(*node_keys, contexts=None) -> Permission` | AND 权限检查器 |
-| `get_context() -> Optional[LPContext]` | 在 Handler 中获取权限上下文 |
-| `get_store() -> Optional[PermissionStore]` | 获取当前存储后端 |
+官方REST本身没有editor接口，本项目通过固定 **LuckPerms5.5.15 Java扩展桥**调用原版编辑数据生成、bytebin会话登记与应用。支持：
 
-### 开发者端函数
-
-| 函数 | 说明 |
-|------|------|
-| `register_node(key, description="", default=False, contexts=None)` | 注册权限节点 |
-| `register_context_provider(provider)` | 注册全局 ContextProvider |
-| `set_resolver(resolver)` | 覆盖 IdentityResolver |
-| `ContextSet(data={})` | 上下文集合 |
-| `PermissionNode(key, value=True, expiry=None, contexts=ContextSet())` | 权限节点 |
-
-### 模型类
-
-```python
-@dataclass(frozen=True)
-class ContextSet:
-    data: Dict[str, str]
-    def with_context(self, key, value) -> ContextSet
-    def matches(self, requirement) -> bool
-    def is_empty(self) -> bool
-
-@dataclass
-class PermissionNode:
-    key: str
-    value: bool
-    expiry: Optional[int]
-    contexts: ContextSet
-    def is_expired(self) -> bool
-    def applies_in(self, ctx) -> bool
-
-@dataclass(frozen=True)
-class LPContext:
-    user: User
-    identity: Identity
-    query_options: QueryOptions
-    resolved_nodes: Dict[str, bool]
-    matched_node: Optional[str]
-    timestamp: float
+```text
+/lp editor
+/lp user 123456 editor
+/lp group staff editor
+/lp applyedits <官方页面生成的应用码>
 ```
 
----
+已在真实官网完成添加节点、保存应用码、Java应用和官方REST读回；global/user/group三种聊天入口也已实际验证。第一阶段只编辑会话中已有用户/组的权限、永久继承、组权重/显示名；不支持创建/删除持有者、track编辑、修改meta/prefix/suffix、临时或false继承/权重/显示名。未变的特殊节点原样保留。**不启实时自动应用**，页面保存后把code发回聊天；重新编辑须再开新会话。
 
-## 测试
+### 安装编辑桥
+
+按[Java扩展构建与配置说明](./java-editor-bridge/README.md)构建，将扩展JAR放到官方Standalone的 `data/extensions` 后重启。固定5.5.15，其他版本明确拒绝加载，不自动反射回退。
+
+```dotenv
+OBLP_EDITOR_BRIDGE_URL=http://127.0.0.1:8081
+OBLP_EDITOR_BRIDGE_KEY=
+OBLP_EDITOR_TIMEOUT=30
+```
+
+NoneBot与扩展配置同一私密key。扩展监听默认127.0.0.1、端口8081；Docker内需显式 `OBLP_EDITOR_BRIDGE_LISTEN=0.0.0.0`，宿主端口仅绑定127.0.0.1。跨网络须TLS反代、鉴权与网络限制，不向用户暴露服务密钥。未配置桥不影响普通REST命令，会明确提示编辑桥未启用。
+
+### 会话与应用边界
+
+创建和应用均重新查官方权限，逐项参数/上下文/目标组检查；绑定owner UUID+bot，不锁定旧群上下文，应用用当次可信上下文。15分钟到期、未知/他人会话、重放、scope扩大、快照变化与保留组/继承变更拒绝。混合批次在写前完整预检。失败或超时结果未知，不盲重试；跨实体应用不是事务，部分应用如实提示。
+
+链接会回显当前聊天，不保证私聊发送，请不要转发。持服务key可委派身份，key必须保密。官网自有服务首页公告不代表上传API停服，实际POST与页面均已验证。
+
+**单写者边界：**编辑应用期间不要从官方控制台、其他REST客户端或其他实例并发修改同一数据。桥接锁不覆盖这些入口，不承诺全局CAS或外部改写原子隔离。配置开启argument-based与组成员限制时也已进行真实拒绝验收。详见编辑器验收记录。
+
+没有安全直接契约的重命名级联、克隆等也不伪装支持。不要依靠旧版文档中的命令存在性推断此版本能力。
+
+## 从旧版迁移
+
+1. 备份旧SQLite/Redis数据，不在生产环境直接试迁移。
+2. 映射用户ID到UUID；将parents/groups转换为原版继承节点。
+3. 将权限、否定、上下文和expiry导入隔离官方后端。
+4. 核对显式拒绝、通配符、组冲突、临时到期与撤权。不要保留旧默认管理授权错误。
+5. 更新依赖旧 `get_store/User/Group/resolved_nodes` 的插件，再切换。
+
+本次不提供静默自动迁移。语义不同的节点必须人工审查，不能按字段相似度宣称无损。
+
+## 开发与验收
 
 ```bash
-pytest tests/ -v
+pip install -e ".[test]"
+python -m pytest tests -v
 ```
 
-当前 91 项测试全部通过。
+协议测试和平台测试可以在不运行官方后端时执行，但mock通过不能证明原版语义已经实测。真实集成测试使用单独可写后端和显式写入许可；未配置时会跳过，交付需区分跳过与通过。
 
----
+真实验收使用空 default 组、默认计算器配置与 H2/SQL 存储的隔离后端。仅测试随机主体与组，并精确清理，不允许指向生产服务。
 
-## 架构
-
+```powershell
+$env:OBLP_INTEGRATION_URL = 'http://127.0.0.1:18080'
+# 在本地私下设置 OBLP_INTEGRATION_API_KEY，与隔离后端一致。
+$env:OBLP_INTEGRATION_ALLOW_WRITES = '1'
+python -m pytest tests/test_official_integration.py -v
 ```
-Layer 4: NoneBot Integration (adapter/) — require(), IdentityResolver, LPContext
-Layer 3: Core Engine (core/) — 纯 Python，不依赖 NoneBot
-Layer 2: Storage (storage/) — Memory / SQLite / Redis
-Layer 1: Config & Bootstrap (config/) — Pydantic 配置
-```
+
+已执行检查及未覆盖的边界见验收记录。
+
+参考：[官方规格](https://github.com/LuckPerms/rest-api/blob/main/src/main/resources/luckperms-openapi.yml)、重构契约。
 
 ## License
 
