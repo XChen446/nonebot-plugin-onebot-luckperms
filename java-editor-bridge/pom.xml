@@ -1,10 +1,16 @@
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
  <modelVersion>4.0.0</modelVersion><groupId>org.oblp</groupId><artifactId>editor-bridge</artifactId><version>1.0.0</version>
- <properties><maven.compiler.release>21</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><lp.cache>D:/.cache/oblp-editor</lp.cache></properties>
+ <properties><maven.compiler.release>21</maven.compiler.release><project.build.sourceEncoding>UTF-8</project.build.sourceEncoding><lp.version>5.5.15</lp.version><lp.cache>D:/.cache/oblp-editor</lp.cache><lp.compile>${project.basedir}/target/lp-${lp.version}/compile-libs</lp.compile></properties>
  <dependencies>
-  <dependency><groupId>net.luckperms.local</groupId><artifactId>standalone</artifactId><version>5.5.15</version><scope>system</scope><systemPath>${lp.cache}/luckperms-standalone.jar</systemPath></dependency>
-  <dependency><groupId>net.luckperms.local</groupId><artifactId>internal</artifactId><version>5.5.15</version><scope>system</scope><systemPath>${lp.cache}/luckperms-internal.jar</systemPath></dependency>
-  <dependency><groupId>net.luckperms.local</groupId><artifactId>relocated-okhttp</artifactId><version>3.14.9</version><scope>system</scope><systemPath>${lp.cache}/libs/okhttp-3.14.9-remapped.jar</systemPath></dependency>
+  <dependency><groupId>net.luckperms.local</groupId><artifactId>standalone</artifactId><version>${lp.version}</version><scope>system</scope><systemPath>${lp.cache}/luckperms-standalone.jar</systemPath></dependency>
+  <dependency><groupId>net.luckperms.local</groupId><artifactId>internal</artifactId><version>${lp.version}</version><scope>system</scope><systemPath>${lp.cache}/luckperms-internal.jar</systemPath></dependency>
+  <dependency><groupId>net.luckperms.local</groupId><artifactId>relocated-okhttp</artifactId><version>3.14.9</version><scope>system</scope><systemPath>${lp.compile}/okhttp-3.14.9-remapped.jar</systemPath></dependency>
+  <dependency><groupId>net.luckperms.local</groupId><artifactId>relocated-okio</artifactId><version>1.17.6</version><scope>system</scope><systemPath>${lp.compile}/okio-1.17.6-remapped.jar</systemPath></dependency>
  </dependencies>
- <build><plugins><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.14.1</version></plugin><plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.2</version></plugin></plugins></build>
+ <!-- build.ps1 is authoritative: it verifies real inputs and runs every test main before optional Maven packaging. -->
+ <build><directory>${project.basedir}/target/lp-${lp.version}/maven</directory><finalName>editor-bridge-1.0.0-lp-${lp.version}</finalName><plugins>
+  <plugin><groupId>org.codehaus.mojo</groupId><artifactId>build-helper-maven-plugin</artifactId><version>3.6.1</version><executions><execution><id>exact-profile</id><phase>generate-sources</phase><goals><goal>add-source</goal></goals><configuration><sources><source>src/profile/${lp.version}/java</source></sources></configuration></execution></executions></plugin>
+  <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-compiler-plugin</artifactId><version>3.14.1</version></plugin>
+  <plugin><groupId>org.apache.maven.plugins</groupId><artifactId>maven-jar-plugin</artifactId><version>3.4.2</version></plugin>
+ </plugins></build>
 </project>

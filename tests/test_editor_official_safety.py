@@ -15,6 +15,7 @@ from uuid import uuid4
 
 import aiohttp
 import pytest
+from tests.official.harness import configuration, EntityLedger
 
 from nonebot_plugin_onebot_luckperms.backend import (
     ContextSet, LuckPermsClient, PermissionNode, QueryOptions,
@@ -35,21 +36,7 @@ _REQUIRED_ENV = (
 
 
 def _configuration():
-    if os.environ.get("OBLP_EDITOR_SAFETY_ALLOW_WRITES") != "1":
-        pytest.skip("Real official safety tests require OBLP_EDITOR_SAFETY_ALLOW_WRITES=1")
-    if any(not os.environ.get(name, "").strip() for name in _REQUIRED_ENV):
-        pytest.skip("Real official safety tests require configured REST/bridge URLs and keys")
-    # Restrict backend writes even when a developer accidentally exports production URLs.
-    for name, port in (("OBLP_INTEGRATION_URL", 18080),
-                       ("OBLP_EDITOR_INTEGRATION_URL", 18081)):
-        try:
-            url = urlsplit(os.environ[name])
-            safe = (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"}
-                    and url.port == port and url.username is None and url.password is None
-                    and not url.query and not url.fragment)
-        except ValueError:
-            safe = False
-        assert safe, "Official safety tests only permit localhost REST:18080 / bridge:18081"
+    return configuration("OBLP_EDITOR_SAFETY_ALLOW_WRITES", editor=True)
 
 
 @dataclass
@@ -65,7 +52,7 @@ class _Run:
     async def session(self, owner=None):
         return await self.bridge.create_session(
             owner or self.owner, _BOT, self.ctx, {"type": "user", "id": self.target},
-            (_ALLOWED,),
+            (_ALLOWED,), realtime=False,
         )
 
     async def state(self):
@@ -93,39 +80,21 @@ async def _isolated_run():
                                 os.environ["OBLP_EDITOR_INTEGRATION_KEY"], timeout=60)
     run = _Run(rest, bridge, str(uuid4()), str(uuid4()), str(uuid4()),
                "oblpsafe" + uuid4().hex[:20], ContextSet())
-    users = []
-    groups = []
+    ledger = EntityLedger()
     try:
         health = await bridge.health()
         assert health["healthy"] is True
         # Track only this run's exact identifiers, including an uncertain write outcome.
-        groups.append(run.group)
+        ledger.track_group(run.group)
         await rest.create_group(run.group)
         for owner in (run.owner, run.other_owner):
-            users.append(owner)
+            ledger.track_user(owner)
             await rest.add_nodes("user", owner, [PermissionNode("luckperms.*")])
-        users.append(run.target)
+        ledger.track_user(run.target)
         await rest.add_nodes("user", run.target, [PermissionNode(_SENTINEL)])
         yield run
     finally:
-        failures = []
-        for subject in users:
-            try:
-                await rest.delete_user(subject)
-            except Exception as error:
-                failures.append(f"user {subject}: {type(error).__name__} HTTP {getattr(error, 'status', 'n/a')}")
-        for group in groups:
-            try:
-                await rest.delete_group(group)
-            except Exception as error:
-                failures.append(f"group {group}: {type(error).__name__} HTTP {getattr(error, 'status', 'n/a')}")
-        for label, client in (("bridge", bridge), ("REST", rest)):
-            try:
-                await client.close()
-            except Exception as error:
-                failures.append(f"{label} close: {type(error).__name__}")
-        if failures:
-            pytest.fail("Exact random-holder cleanup failed: " + "; ".join(failures), pytrace=False)
+        await ledger.cleanup(rest, closers=[("bridge", bridge.close), ("REST", rest.close)])
 
 
 def _baseline(session):

@@ -1,4 +1,7 @@
-from pydantic import BaseModel, Field
+import math
+from typing import Literal
+
+from pydantic import BaseModel, Field, validator
 
 
 class OBLPConfig(BaseModel):
@@ -11,3 +14,50 @@ class OBLPConfig(BaseModel):
     oblp_editor_bridge_url: str = ""
     oblp_editor_bridge_key: str = Field(default="", repr=False)
     oblp_editor_timeout: float = Field(default=30.0, gt=0, le=120)
+
+    # Preserve external deployments unless local management is explicitly selected.
+    oblp_backend_mode: Literal["external", "managed"] = "external"
+    # Resolve selectors at managed startup only; external versions are opaque.
+    oblp_standalone_version: str | None = "5.5.93"
+    oblp_standalone_cache_dir: str = ""
+    oblp_standalone_data_dir: str = ""
+    oblp_java_command: str = "java"
+    oblp_standalone_download_timeout: float = Field(default=120.0, gt=0, le=600)
+    oblp_standalone_startup_timeout: float = Field(default=60.0, gt=0, le=300)
+    oblp_standalone_shutdown_timeout: float = Field(default=10.0, gt=0, le=60)
+
+    @validator(
+        "oblp_standalone_download_timeout",
+        "oblp_standalone_startup_timeout",
+        "oblp_standalone_shutdown_timeout",
+        pre=True,
+    )
+    def _finite_managed_timeout(cls, value):
+        # Keep numeric environment strings, but not bool -> 1 or NaN/Infinity.
+        if isinstance(value, bool):
+            raise ValueError("Managed timeout must be a finite number, not a boolean")
+        try:
+            finite = math.isfinite(float(value))
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Managed timeout must be a finite number") from None
+        if not finite:
+            raise ValueError("Managed timeout must be a finite number")
+        return value
+
+    @validator("oblp_standalone_version", pre=True)
+    def _version_selector_type(cls, value):
+        if value is not None and not isinstance(value, str):
+            raise ValueError("Version selector must be a string or None")
+        return value
+
+    @validator(
+        "oblp_standalone_cache_dir",
+        "oblp_standalone_data_dir",
+        "oblp_java_command",
+        pre=True,
+    )
+    def _managed_strings(cls, value):
+        # Pydantic 1 otherwise coerces integers/bools to str unlike Pydantic 2.
+        if not isinstance(value, str):
+            raise ValueError("Managed setting must be a string")
+        return value

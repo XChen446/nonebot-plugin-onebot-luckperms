@@ -42,6 +42,7 @@ from uuid import uuid4
 import aiohttp
 import pytest
 import pytest_asyncio
+from tests.official.harness import configuration, EntityLedger
 
 from nonebot_plugin_onebot_luckperms.backend import (
     BackendError, BackendHTTPError, ContextSet, DEFAULT_QUERY_FLAGS, LuckPermsClient,
@@ -57,7 +58,7 @@ class OfficialSandbox:
     subject: str
     username: str
     prefix: str
-    groups: list[str] = field(default_factory=list)
+    ledger: EntityLedger = field(default_factory=EntityLedger)
 
     async def raw(self, method, path, *, payload=None, params=None, status=200):
         # Independent real HTTP oracle: no client private methods or mocks.
@@ -78,7 +79,7 @@ class OfficialSandbox:
             await self.client.get_group(name)
         assert missing.value.status == 404
         # Register BEFORE write, so a response lost after commit is cleaned too.
-        self.groups.append(name)
+        self.ledger.track_group(name)
         await self.client.create_group(name)
         return name
 
@@ -110,10 +111,8 @@ class OfficialSandbox:
 
 @pytest_asyncio.fixture
 async def official():
-    url = os.environ.get("OBLP_INTEGRATION_URL", "").strip()
-    key = os.environ.get("OBLP_INTEGRATION_API_KEY", "").strip()
-    if not url or not key or os.environ.get("OBLP_INTEGRATION_ALLOW_WRITES") != "1":
-        pytest.skip("Real official backend NOT run: require OBLP_INTEGRATION_URL/API_KEY and ALLOW_WRITES=1")
+    settings = configuration()
+    url, key = settings["OBLP_INTEGRATION_URL"], settings["OBLP_INTEGRATION_API_KEY"]
     client = LuckPermsClient(url, api_key=key, timeout=10.0)
     # Construction validates URL; never print URL, key or remote error bodies.
     wire = aiohttp.ClientSession(
@@ -124,40 +123,16 @@ async def official():
     wire._retry_connection = False  # no automatic write replay
     sandbox = OfficialSandbox(client, wire, url.rstrip("/"), str(uuid4()),
                               "ob" + uuid4().hex[:14], "oblp" + uuid4().hex[:20])
-    owns_user = False
     try:
         assert (await client.health())["healthy"] is True
         await sandbox.raw("GET", "/user/lookup", params={"uniqueId": sandbox.subject}, status=404)
         await sandbox.raw("GET", "/user/lookup", params={"username": sandbox.username}, status=404)
-        owns_user = True
+        sandbox.ledger.track_user(sandbox.subject)
         result = await client.create_user(sandbox.subject, sandbox.username)
         assert "CLEAN_INSERT" in result["outcomes"]
         yield sandbox
     finally:
-        # Only our exact random UUID / names, never enumeration/bulk/default.
-        # All cleanup attempts run even when another cleanup operation fails.
-        failures = []
-        if owns_user:
-            try:
-                await client.delete_user(sandbox.subject)
-            except BackendHTTPError as exc:
-                if exc.status != 404:
-                    failures.append(f"user {sandbox.subject}: HTTP {exc.status}")
-            except Exception as exc:
-                failures.append(f"user {sandbox.subject}: {type(exc).__name__}")
-        for name in reversed(sandbox.groups):
-            assert name != "default" and len(name) <= 36 and name.startswith(sandbox.prefix)
-            try:
-                await client.delete_group(name)
-            except BackendHTTPError as exc:
-                if exc.status != 404:
-                    failures.append(f"group {name}: HTTP {exc.status}")
-            except Exception as exc:
-                failures.append(f"group {name}: {type(exc).__name__}")
-        await client.close()
-        await wire.close()
-        if failures:
-            pytest.fail("Exact sandbox cleanup failed; inspect isolated backend: " + "; ".join(failures))
+        await sandbox.ledger.cleanup(client, closers=[("REST", client.close), ("oracle", wire.close)])
 
 
 async def test_create_user_is_identity_mapping_not_permission_storage(official, record_property):
@@ -286,53 +261,51 @@ async def test_temporary_expiry_and_exact_revocation_have_no_python_stale_cache(
 
 
 async def test_envsuperusers_reserved_group_rebuild_revokes_removed_members(official):
-    if os.environ.get('OBLP_INTEGRATION_ALLOW_BUILTIN_RESET') != '1':
-        pytest.skip('Reserved group destructive acceptance requires ALLOW_BUILTIN_RESET=1')
+    configuration('OBLP_INTEGRATION_ALLOW_BUILTIN_RESET')
     from nonebot_plugin_onebot_luckperms.bootstrap import ENV_SUPERUSERS_GROUP, rebuild_envsuperusers
     from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user
+    from tests.official.builtin import builtin_preflight, ExactBootstrapClient
     s = official
     ids = [str(int(uuid4().hex[:16], 16)) for _ in range(3)]
     subjects = [subject_for_user(i) for i in ids]
     group = ENV_SUPERUSERS_GROUP
-    # Never destroy an existing reserved group in an arbitrary integration target.
+    # Preflight is read-only; unknown business objects forbid any reset mutation.
+    await builtin_preflight(s.client, users=s.ledger.users, groups=s.ledger.groups)
     with pytest.raises(BackendHTTPError) as missing:
         await s.client.get_group(group)
     assert missing.value.status == 404
     for subject in subjects:
         assert await s.raw('GET', '/user/lookup', params={'uniqueId': subject}, status=404) is None
-    try:
-        await rebuild_envsuperusers(s.client, {ids[0], 'onebot:' + ids[1]})
-        for subject in subjects[:2]:
-            await s.expect('luckperms.help', 'true', subject=subject)
-        # Manual direct permission must survive removal from the environment list.
-        manual = PermissionNode('manual.keep')
-        await s.client.add_nodes('user', subjects[0], [manual])
-        await rebuild_envsuperusers(s.client, {ids[1], ids[2]})
-        await s.expect('luckperms.help', 'undefined', subject=subjects[0])
-        await s.expect(manual.key, 'true', subject=subjects[0])
-        for subject in subjects[1:]:
-            for contexts in (ContextSet(), ContextSet.from_dict({'group_id': '1001', 'role': 'member'})):
-                await s.expect('luckperms.help', 'true', subject=subject, options=QueryOptions(contexts=contexts))
-        # External writers can leave indirect group references. They must not
-        # restore management grants when the same reserved name is recreated.
-        indirect = await s.group('indirect')
-        await s.client.add_nodes('group', indirect, [PermissionNode('group.' + group)])
-        await s.client.add_nodes('user', s.subject, [PermissionNode('group.' + indirect)])
-        await s.expect('luckperms.help', 'true')
-        await rebuild_envsuperusers(s.client, set())
-        await s.expect('luckperms.help', 'undefined')
-        assert not any(n.key.lower() == 'group.' + group for n in await s.client.get_nodes('group', indirect))
-        assert await s.client.search_users(group=group) == []
-        for subject in subjects:
-            await s.expect('luckperms.help', 'undefined', subject=subject)
-    finally:
-        for subject in subjects:
-            await s.client.delete_user(subject)
-        try:
-            await s.client.delete_group(group)
-        except BackendHTTPError as exc:
-            if exc.status != 404:
-                raise
+    for subject in subjects:
+        s.ledger.track_user(subject)
+    s.ledger.track_reserved_group(group)
+    guarded = ExactBootstrapClient(s.client, set(s.ledger.users), set(s.ledger.groups), group)
+    async def rebuild(values):
+        # Recheck the exclusive DB allow-list immediately before each reset.
+        await builtin_preflight(s.client, users=s.ledger.users, groups=s.ledger.groups)
+        guarded.groups = set(s.ledger.groups)
+        await rebuild_envsuperusers(guarded, values)
+    await rebuild({ids[0], 'onebot:' + ids[1]})
+    for subject in subjects[:2]:
+        await s.expect('luckperms.help', 'true', subject=subject)
+    manual = PermissionNode('manual.keep')
+    await s.client.add_nodes('user', subjects[0], [manual])
+    await rebuild({ids[1], ids[2]})
+    await s.expect('luckperms.help', 'undefined', subject=subjects[0])
+    await s.expect(manual.key, 'true', subject=subjects[0])
+    for subject in subjects[1:]:
+        for contexts in (ContextSet(), ContextSet.from_dict({'group_id': '1001', 'role': 'member'})):
+            await s.expect('luckperms.help', 'true', subject=subject, options=QueryOptions(contexts=contexts))
+    indirect = await s.group('indirect')
+    await s.client.add_nodes('group', indirect, [PermissionNode('group.' + group)])
+    await s.client.add_nodes('user', s.subject, [PermissionNode('group.' + indirect)])
+    await s.expect('luckperms.help', 'true')
+    await rebuild(set())
+    await s.expect('luckperms.help', 'undefined')
+    assert not any(n.key.lower() == 'group.' + group for n in await s.client.get_nodes('group', indirect))
+    assert await s.client.search_users(group=group) == []
+    for subject in subjects:
+        await s.expect('luckperms.help', 'undefined', subject=subject)
 
 
 async def test_real_transport_disconnect_is_error_not_cached_allow(official):

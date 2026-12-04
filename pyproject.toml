@@ -15,7 +15,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest>=9.0", "pytest-asyncio>=1.4"]
+test = ["pytest>=9.0", "pytest-asyncio>=1.4", "build>=1.2"]
 all = ["nonebot-plugin-onebot-luckperms[test]"]
 
 [project.urls]
@@ -29,7 +29,7 @@ build-backend = "setuptools.build_meta"
 include = ["nonebot_plugin_onebot_luckperms*"]
 
 [tool.setuptools.package-data]
-nonebot_plugin_onebot_luckperms = ["py.typed"]
+nonebot_plugin_onebot_luckperms = ["py.typed", "standalone/resources/*.json", "standalone/resources/*.jar"]
 
 [tool.nonebot]
 plugins = ["nonebot_plugin_onebot_luckperms"]

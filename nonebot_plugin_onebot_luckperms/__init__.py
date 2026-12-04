@@ -1,4 +1,6 @@
 """NoneBot/OneBot integration for the official LuckPerms REST backend."""
+import asyncio
+
 from nonebot import get_driver, get_plugin_config, require as require_plugin
 from nonebot.log import logger
 from nonebot.plugin import PluginMetadata
@@ -37,6 +39,12 @@ __all__ = [
 ]
 
 _initialized = False
+_commands_registered = False
+_lifecycle_lock = asyncio.Lock()
+_CLEANUP_TIMEOUT = 5.0
+# Keep late cancellation-resistant closers observable, without blocking shutdown.
+_cleanup_tasks: set[asyncio.Task] = set()
+_service = None
 
 
 def _register_builtin_nodes():
@@ -67,66 +75,163 @@ def _register_builtin_nodes():
 _register_builtin_nodes()
 
 
-async def _init():
-    global _initialized
-    if _initialized:
-        return
-    from .adapter.identity import get_resolver, OneBotV11Resolver
-    from .commands import register_admin_commands
-    from .message import load_messages
-    editor_manager = None
+def _create_startup_service():
+    """Integration seam: return an owned service with async start/close, or None.
 
-    client = LuckPermsClient(
-        plugin_config.oblp_rest_url,
-        api_key=plugin_config.oblp_rest_api_key or None,
-        timeout=plugin_config.oblp_request_timeout,
+    Construction must not acquire resources before returning. The lifecycle owns
+    the object before awaiting start, including partial-start failure/cancellation.
+    Official Standalone provisioning is integrated here by its owning module.
+    """
+    if plugin_config.oblp_backend_mode == "external":
+        return None
+    from .standalone.runtime import ManagedStandalone
+    return ManagedStandalone(
+        plugin_config,
+        cache_dir=plugin_config.oblp_standalone_cache_dir or str(localstore.get_plugin_cache_dir()),
+        data_dir=plugin_config.oblp_standalone_data_dir or str(localstore.get_plugin_data_dir() / "standalone"),
     )
-    try:
-        await client.start()
-        health = await client.health()
-        if not isinstance(health, dict) or health.get("healthy") is not True:
-            raise RuntimeError("Official LuckPerms backend is unhealthy")
-        from .bootstrap import rebuild_envsuperusers
-        await rebuild_envsuperusers(client, get_driver().config.superusers)
-        await load_messages(PLUGIN_MESSAGE_FILE)
-        if get_resolver() is None:
-            set_resolver(OneBotV11Resolver())
-        if plugin_config.oblp_editor_bridge_url:
-            from .editor.bridge import EditorBridgeClient
-            from .editor.sessions import EditorSessionManager, set_editor_manager
-            bridge = EditorBridgeClient(plugin_config.oblp_editor_bridge_url, plugin_config.oblp_editor_bridge_key, timeout=plugin_config.oblp_editor_timeout)
-            editor_manager = EditorSessionManager(bridge)
-            await bridge.start()
-            editor_health = await bridge.health()
-            if editor_health.get('healthy') is not True:
-                raise RuntimeError('Official editor bridge is unhealthy')
+
+
+async def _close_resources(*resources):
+    """Attempt all distinct closers concurrently within one total deadline.
+
+    Caller cancellation does not cancel sibling closers. No unbounded shield or
+    wait_for cancellation handshake: after the deadline cancel pending tasks and
+    retain/observe them, since Python cannot force a cancellation-resistant task
+    to terminate. Return errors so init can preserve its original failure.
+    """
+    errors = []
+    cancellation = None
+
+    async def close(resource):
+        try:
+            await resource.close()
+        except BaseException as exc:
+            errors.append(exc)
+
+    def settled(task):
+        _cleanup_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
+
+    tasks = set()
+    seen = set()
+    for resource in resources:
+        if resource is not None and id(resource) not in seen:
+            seen.add(id(resource))
+            task = asyncio.create_task(close(resource))
+            tasks.add(task)
+            _cleanup_tasks.add(task)
+            task.add_done_callback(settled)
+    deadline = asyncio.get_running_loop().time() + _CLEANUP_TIMEOUT
+    pending = tasks
+    while pending:
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            break
+        try:
+            _, pending = await asyncio.wait(pending, timeout=remaining)
+        except asyncio.CancelledError as exc:
+            cancellation = exc
+            # Continue only until the ORIGINAL deadline, even on repeated cancel.
+    if pending:
+        for task in pending:
+            task.cancel()
+        errors.append(TimeoutError("OBLP resource cleanup deadline exceeded"))
+    return errors, cancellation
+
+
+def _report_cleanup_errors(errors):
+    for error in errors:
+        # Log types only: backend exception strings can include credentials.
+        logger.warning("OBLP cleanup failed: {}", type(error).__name__)
+
+
+async def _init():
+    """Serialize init/init and init/shutdown; publish only a complete startup."""
+    global _initialized, _commands_registered, _service
+    async with _lifecycle_lock:
+        if _initialized:
+            return
+        if any(not task.done() for task in _cleanup_tasks):
+            raise RuntimeError("Previous OBLP resource cleanup is still running")
+        from .adapter.identity import get_resolver, OneBotV11Resolver
+        from .commands import register_admin_commands
+        from .message import load_messages
+        from .editor.sessions import set_editor_manager
+        client = bridge = editor_manager = service = None
+        try:
+            service = _create_startup_service()
+            if service is not None:
+                await service.start()
+            rest_url = service.rest_url if service is not None else plugin_config.oblp_rest_url
+            rest_key = service.rest_api_key if service is not None else plugin_config.oblp_rest_api_key
+            bridge_url = service.bridge_url if service is not None else plugin_config.oblp_editor_bridge_url
+            bridge_key = service.bridge_key if service is not None else plugin_config.oblp_editor_bridge_key
+            client = LuckPermsClient(
+                rest_url,
+                api_key=rest_key or None,
+                timeout=plugin_config.oblp_request_timeout,
+            )
+            await client.start()
+            health = await client.health()
+            if not isinstance(health, dict) or health.get("healthy") is not True:
+                raise RuntimeError("Official LuckPerms backend is unhealthy")
+            from .bootstrap import rebuild_envsuperusers
+            await rebuild_envsuperusers(client, get_driver().config.superusers)
+            await load_messages(PLUGIN_MESSAGE_FILE)
+            if get_resolver() is None:
+                set_resolver(OneBotV11Resolver())
+            if bridge_url:
+                from .editor.bridge import EditorBridgeClient
+                from .editor.sessions import EditorSessionManager
+                bridge = EditorBridgeClient(bridge_url, bridge_key, timeout=plugin_config.oblp_editor_timeout)
+                editor_manager = EditorSessionManager(bridge)
+                await bridge.start()
+                editor_health = await bridge.health()
+                if not isinstance(editor_health, dict) or editor_health.get("healthy") is not True:
+                    raise RuntimeError("Official editor bridge is unhealthy")
+            if not _commands_registered:
+                register_admin_commands()
+                _commands_registered = True
+            # No await between publication and committing the initialized state.
             set_editor_manager(editor_manager)
-        register_admin_commands()
-        set_backend(client)
-    except BaseException:
-        set_backend(None)
-        if editor_manager is not None:
-            from .editor.sessions import set_editor_manager
+            set_backend(client)
+            _service = service
+            _initialized = True
+        except BaseException as primary:
+            set_backend(None)
             set_editor_manager(None)
-            await editor_manager.close()
-        await client.close()
-        raise
-    _initialized = True
-    logger.info("OBLP initialized with official LuckPerms REST backend")
+            _initialized = False
+            # Bridge close is idempotent and independent: manager.close can fail
+            # before reaching bridge.close (or resist cancellation entirely).
+            errors, cancellation = await _close_resources(editor_manager, bridge, client, service)
+            _report_cleanup_errors(errors)
+            if cancellation is not None and not isinstance(primary, asyncio.CancelledError):
+                raise cancellation from primary
+            raise
+        logger.info("OBLP initialized with official LuckPerms REST backend")
 
 
 async def _shutdown():
-    global _initialized
-    client = get_backend()
-    set_backend(None)
-    _initialized = False
-    from .editor.sessions import get_editor_manager, set_editor_manager
-    manager = get_editor_manager()
-    set_editor_manager(None)
-    if manager is not None:
-        await manager.close()
-    if client is not None:
-        await client.close()
+    global _initialized, _service
+    async with _lifecycle_lock:
+        from .editor.sessions import get_editor_manager, set_editor_manager
+        client, manager, service = get_backend(), get_editor_manager(), _service
+        set_backend(None)
+        set_editor_manager(None)
+        _service = None
+        _initialized = False
+        errors, cancellation = await _close_resources(
+            manager, getattr(manager, "bridge", None), client, service,
+        )
+        _report_cleanup_errors(errors)
+        if cancellation is not None:
+            raise cancellation from (errors[0] if errors else None)
+        if errors:
+            # Cancellation from a closer is also control flow on shutdown.
+            cancelled_close = next((e for e in errors if isinstance(e, asyncio.CancelledError)), None)
+            raise cancelled_close if cancelled_close is not None else errors[0]
 
 
 driver = get_driver()

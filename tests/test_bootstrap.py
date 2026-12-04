@@ -9,7 +9,15 @@ from nonebot_plugin_onebot_luckperms.core.registry import NodeRegistry
 
 @pytest.fixture
 def bootstrap(monkeypatch):
+    import asyncio
+    from nonebot_plugin_onebot_luckperms.editor.sessions import set_editor_manager
     monkeypatch.setattr(plugin, "_initialized", False)
+    monkeypatch.setattr(plugin, "_commands_registered", False)
+    monkeypatch.setattr(plugin, "_lifecycle_lock", asyncio.Lock())
+    monkeypatch.setattr(plugin, "_service", None)
+    monkeypatch.setattr(plugin.plugin_config, "oblp_backend_mode", "external")
+    monkeypatch.setattr(plugin.plugin_config, "oblp_editor_bridge_url", "")
+    set_editor_manager(None)
     set_backend(None)
     import nonebot_plugin_onebot_luckperms.bootstrap as env_bootstrap
     monkeypatch.setattr(env_bootstrap, "rebuild_envsuperusers", AsyncMock())

@@ -4,101 +4,146 @@ on:
   workflow_run:
     workflows: ["test"]
     types: [completed]
-    # 仅当 test.yml 由 v* 标签触发时才启动 publish。
-    # 注意：workflow_run 没有 tags 过滤器，但 tag 推送时 head_branch的值就是 tag 名，所以这里 branches: ["v*"] 实际上过滤的是 tag。
-    # 避免每次 push / PR 都产生一个被跳过的 publish run 污染日志。
-    branches: ["v*"]
   workflow_dispatch:
     inputs:
       publish_target:
-        description: "Publish target"
-        required: true
-        default: "none"
+        description: "Publish target (none performs no publishing)"
+        default: none
         type: choice
-        options:
-          - PYPI
-          - test PYPI
-          - none
+        options: [none, PYPI, test PYPI]
+      tested_run_id:
+        description: "Successful same-repository push test run ID"
+        type: string
+        required: false
+      tested_sha:
+        description: "Exact 40-character tested commit SHA"
+        type: string
+        required: false
+      release_tag:
+        description: "Existing release tag at the tested commit"
+        type: string
+        required: false
+
+# The verifier never checks out source and has no secrets or OIDC token.
+permissions:
+  contents: read
+  actions: read
 
 jobs:
-  publish:
-    if: >
-      github.event_name == 'workflow_dispatch'
-      || (github.event.workflow_run.conclusion == 'success')
+  verify:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && inputs.publish_target != 'none') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-      contents: read
-      checks: write
-
+    outputs:
+      sha: ${{ steps.verify.outputs.sha }}
+      tag: ${{ steps.verify.outputs.tag }}
+      target: ${{ steps.verify.outputs.target }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Verify successful run and exact release-tag commit via GitHub API
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RUN_ID: ${{ github.event.workflow_run.id || inputs.tested_run_id }}
+          EXPECTED_SHA: ${{ github.event.workflow_run.head_sha || inputs.tested_sha }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+          REQUESTED_TARGET: ${{ inputs.publish_target }}
+        shell: python
+        run: |
+          import json, os, re, urllib.parse, urllib.request
+          repo = os.environ['REPOSITORY']
+          run_id = os.environ['RUN_ID']
+          expected = os.environ['EXPECTED_SHA']
+          assert re.fullmatch(r'[0-9]+', run_id), 'a tested run ID is required'
+          assert re.fullmatch(r'[0-9a-f]{40}', expected), 'an exact tested SHA is required'
+          manual = os.environ['EVENT_NAME'] == 'workflow_dispatch'
+          target = {'PYPI': 'pypi', 'test PYPI': 'testpypi'}.get(os.environ['REQUESTED_TARGET']) if manual else 'pypi'
+          assert target in ('pypi', 'testpypi')
+          def api(path):
+              request = urllib.request.Request(
+                  'https://api.github.com/repos/' + repo + path,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+                           'Accept': 'application/vnd.github+json'})
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  return json.load(response)
+          run = api('/actions/runs/' + run_id)
+          sha = run['head_sha']
+          assert sha == expected
+          assert run['status'] == 'completed' and run['conclusion'] == 'success'
+          assert run['event'] == 'push'
+          assert run['head_repository']['full_name'] == repo
+          workflow = api('/actions/workflows/test.yml')
+          assert run['workflow_id'] == workflow['id']
+          assert run['path'] == '.github/workflows/test.yml'
+          def resolves(obj):
+              for _ in range(10):
+                  if obj['type'] != 'tag':
+                      break
+                  obj = api('/git/tags/' + obj['sha'])['object']
+              return obj['type'] == 'commit' and obj['sha'] == sha
+          pattern = r'v[0-9]+\.[0-9]+\.[0-9]+(?:[a-zA-Z0-9.+-]*)?'
+          if manual:
+              tag = os.environ['REQUESTED_TAG']
+              assert re.fullmatch(pattern, tag), 'a valid release tag is required'
+              ref = api('/git/ref/tags/' + urllib.parse.quote(tag, safe=''))
+              assert ref['ref'] == 'refs/tags/' + tag and resolves(ref['object'])
+          else:
+              # head_branch is not a trustworthy tag name. Enumerate and resolve
+              # actual refs; only the tested SHA is permitted as checkout input.
+              matches = []
+              for page in range(1, 101):
+                  tags = api('/git/matching-refs/tags/v?per_page=100&page=' + str(page))
+                  for ref in tags:
+                      name = ref['ref'].removeprefix('refs/tags/')
+                      if re.fullmatch(pattern, name) and resolves(ref['object']):
+                          matches.append(name)
+                  if len(tags) < 100:
+                      break
+              else:
+                  raise RuntimeError('release-tag pagination limit exceeded')
+              if not matches:
+                  print('No release tag at tested commit; no publishing')
+                  raise SystemExit(0)
+              assert len(matches) == 1, 'ambiguous release tags at tested commit'
+              tag = matches[0]
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write('sha=' + sha + '\ntag=' + tag + '\ntarget=' + target + '\n')
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+  publish:
+    needs: [verify]
+    if: needs.verify.outputs.target != ''
+    runs-on: ubuntu-latest
+    environment: ${{ needs.verify.outputs.target }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.verify.outputs.sha }}
+          persist-credentials: false
+      - name: Confirm immutable checkout
+        env:
+          VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        run: test "$(git rev-parse HEAD)" = "$VERIFIED_SHA"
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.14"
-
-      - name: Resolve publish target
-        id: resolve
+      - name: Build and validate tested release
+        env:
+          VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          TARGET=""
-
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            INPUT="${{ github.event.inputs.publish_target }}"
-            if [ "$INPUT" = "PYPI" ]; then
-              TARGET="pypi"
-            elif [ "$INPUT" = "test PYPI" ]; then
-              TARGET="testpypi"
-            fi
-          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
-            TARGET="pypi"
-          fi
-
-          echo "target=${TARGET}" >> "$GITHUB_OUTPUT"
-
-          if [ -z "$TARGET" ]; then
-            echo "skip=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "skip=false" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Skip (no target)
-        if: steps.resolve.outputs.skip == 'true'
-        run: echo "No publish target, skipping"
-
-      - name: Install dependencies
-        if: steps.resolve.outputs.skip == 'false'
-        run: |
-          python -m pip install --upgrade pip
-          pip install .[all] build twine
-
-      - name: Run tests
-        if: steps.resolve.outputs.skip == 'false'
-        run: pytest tests/ -v --tb=short --junitxml=report.xml
-
-      - name: Report test results
-        if: steps.resolve.outputs.skip == 'false'
-        uses: dorny/test-reporter@v1
+          python -m pip install '.[test]' 'pydantic>=2,<3' twine
+          python -c 'import os,tomllib; version=tomllib.load(open("pyproject.toml","rb"))["project"]["version"]; assert os.environ["VERIFIED_TAG"] == "v" + version'
+          python -m pytest tests/ -v --tb=short
+          python -m build
+          python -m twine check dist/*
+          python -c 'import pathlib,subprocess,sys; wheels=list(pathlib.Path("dist").glob("*.whl")); assert len(wheels)==1; subprocess.run([sys.executable,"scripts/test-installed.py","--wheel",str(wheels[0])],check=True)'
+      - name: Publish tested wheel and sdist using trusted publishing
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
-          name: publish-test-results
-          path: report.xml
-          reporter: java-junit
-
-      - name: Build
-        if: steps.resolve.outputs.skip == 'false'
-        run: python -m build
-
-      - name: Publish to PyPI
-        if: steps.resolve.outputs.target == 'pypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.PYPI_API_TOKEN }}
-          repository-url: https://upload.pypi.org/legacy/
-
-      - name: Publish to TestPyPI
-        if: steps.resolve.outputs.target == 'testpypi'
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
-          password: ${{ secrets.TESTPYPI_API_TOKEN }}
-          repository-url: https://test.pypi.org/legacy/
+          repository-url: ${{ needs.verify.outputs.target == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/' }}

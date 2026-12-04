@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "profiles": {
+    "5.5.15": {
+      "file": "editor-bridge-lp-5.5.15.jar",
+      "sha256": "4277ed291636c45160fd1c200ab2e37c1a3ae646b58885de8607ee6d35e081d1"
+    },
+    "5.5.93": {
+      "file": "editor-bridge-lp-5.5.93.jar",
+      "sha256": "e451a525b361c33016bad5b26e5418e6e9fac95314b593f2cd76c7327e7f2ab7"
+    }
+  }
+}

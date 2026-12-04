@@ -3,4 +3,4 @@ recursive-include java-editor-bridge/src *.java *.json
 include java-editor-bridge/pom.xml java-editor-bridge/build.ps1 java-editor-bridge/README.md
 include .env.example
 recursive-include tests *.py
-recursive-include scripts *.ps1
+recursive-include scripts *.ps1 *.py

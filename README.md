@@ -8,7 +8,34 @@ NoneBot2 + OneBot v11 的 **官方 LuckPerms REST 适配插件**。权限解析�
 
 English: [README_EN.md](./README_EN.md)
 
-## 连接官方后端
+## 选择后端运行方式
+
+### 插件下载并托管启动
+
+本机需要 **Java 21 或更高版本**。插件不内嵌官方Standalone或REST二进制；托管模式从官方GHCR读取固定版本制品，逐层验哈希后缓存。只使用已验证的版本，未知版本在下载前拒绝，不自动跟踪上游latest。
+
+```dotenv
+OBLP_BACKEND_MODE=managed
+# 可省略：默认使用本插件最新已验证版本，目前为5.5.93。
+OBLP_STANDALONE_VERSION=5.5.93
+OBLP_JAVA_COMMAND=java
+```
+
+`5.5.15`也可选择；`latest-compatible`是本插件清单的离线别名。下载失败、哈希不符或版本错配会阻止初始化，不静默切换版本。插件自己生成私密REST/编辑桥凭据、监听loopback，并只关闭自己启动的JVM。无需Docker或GitHub PAT；首次启动仍需网络取得官方制品及原版运行时依赖。
+
+| 托管配置 | 默认 | 作用 |
+|---|---|---|
+| `OBLP_STANDALONE_CACHE_DIR` | localstore插件缓存 | 经校验的内容寻址缓存 |
+| `OBLP_STANDALONE_DATA_DIR` | localstore插件数据下standalone | 独立运行目录，含版本标记与排他租约 |
+| `OBLP_STANDALONE_DOWNLOAD_TIMEOUT` | 120秒 | 每个制品下载及锁等待截止 |
+| `OBLP_STANDALONE_STARTUP_TIMEOUT` | 60秒 | 排他租约、JVM启动和健康检查截止 |
+| `OBLP_STANDALONE_SHUTDOWN_TIMEOUT` | 10秒 | 前台关闭截止，未确认退出时保留清理观察与租约 |
+
+版本标记表示目录归属，不表示启动成功。不能自动接管已有未标记数据目录或未知扩展；换版本应使用另一个数据目录并按迁移步骤核验，不自动迁移生产数据库。自编匹配编辑桥作为插件资源分发，但没有打包第二个权限引擎。详见托管契约与工程验收进度。
+
+### 连接外部官方后端
+
+`OBLP_BACKEND_MODE=external`为默认值，保留现有外部部署；此模式不下载、不启动、不关闭外部服务。
 
 按[官方 REST 文档](https://github.com/LuckPerms/rest-api)运行 Standalone 与 REST extension。当前核查的 REST 构建要求 Java 21；Docker 只是运行方式，不是 Minecraft 服务依赖。使用持久化的数据目录，固定并验证你实际使用的发行版或镜像。
 
@@ -145,20 +172,21 @@ if ctx:
 
 ### 编辑器与不支持的操作
 
-官方REST本身没有editor接口，本项目通过固定 **LuckPerms5.5.15 Java扩展桥**调用原版编辑数据生成、bytebin会话登记与应用。支持：
+官方REST本身没有editor接口，本项目通过明确版本 **LuckPerms5.5.15／5.5.93 Java扩展桥**调用原版编辑数据生成、bytebin会话登记与应用。支持：
 
 ```text
 /lp editor
 /lp user 123456 editor
 /lp group staff editor
+/lp trusteditor <页面/聊天提示的 xxxx-xxxx 确认码>
 /lp applyedits <官方页面生成的应用码>
 ```
 
-已在真实官网完成添加节点、保存应用码、Java应用和官方REST读回；global/user/group三种聊天入口也已实际验证。第一阶段只编辑会话中已有用户/组的权限、永久继承、组权重/显示名；不支持创建/删除持有者、track编辑、修改meta/prefix/suffix、临时或false继承/权重/显示名。未变的特殊节点原样保留。**不启实时自动应用**，页面保存后把code发回聊天；重新编辑须再开新会话。
+已在真实官网完成添加节点、保存应用码、Java应用和官方REST读回；global/user/group三种聊天入口也已实际验证。第一阶段只编辑会话中已有用户/组的权限、永久继承、组权重/显示名；不支持创建/删除持有者、track编辑、修改meta/prefix/suffix、临时或false继承/权重/显示名。未变的特殊节点原样保留。**支持原版trust与实时应用**：打开页面后，当前聊天会收到信任确认提示；确认这是本人打开的浏览器，再执行 `trusteditor`。连接建立后网页保存自动经同一受控终审应用并生成后续会话，结果回显当前聊天，可连续编辑。手动 `applyedits` 仍可使用；不是打开默认绕过预检的socket处理器。
 
 ### 安装编辑桥
 
-按[Java扩展构建与配置说明](./java-editor-bridge/README.md)构建，将扩展JAR放到官方Standalone的 `data/extensions` 后重启。固定5.5.15，其他版本明确拒绝加载，不自动反射回退。
+按[Java扩展构建与配置说明](./java-editor-bridge/README.md)构建，将扩展JAR放到官方Standalone的 `data/extensions` 后重启。支持已验证5.5.15与5.5.93，分别构建对应 `lp-5.5.15`／`lp-5.5.93` 扩展。每个JAR只接受自己的确切原版版本，不能混装；未知版本或错配拒绝加载，不自动反射回退。
 
 ```dotenv
 OBLP_EDITOR_BRIDGE_URL=http://127.0.0.1:8081
@@ -170,11 +198,11 @@ NoneBot与扩展配置同一私密key。扩展监听默认127.0.0.1、端口8081
 
 ### 会话与应用边界
 
-创建和应用均重新查官方权限，逐项参数/上下文/目标组检查；绑定owner UUID+bot，不锁定旧群上下文，应用用当次可信上下文。15分钟到期、未知/他人会话、重放、scope扩大、快照变化与保留组/继承变更拒绝。混合批次在写前完整预检。失败或超时结果未知，不盲重试；跨实体应用不是事务，部分应用如实提示。
+创建和应用均重新查官方权限，逐项参数/上下文/目标组检查；绑定owner UUID+bot。手动应用使用当次聊天上下文；实时连接没有新聊天event，使用创建时固定可信上下文并每次刷新官方权限，不宣称角色/群状态会自动更新。15分钟到期、未知/他人会话、重放、scope扩大、快照变化与保留组/继承变更拒绝。混合批次在写前完整预检。失败或超时结果未知，不盲重试；跨实体应用不是事务，部分应用如实提示。
 
 链接会回显当前聊天，不保证私聊发送，请不要转发。持服务key可委派身份，key必须保密。官网自有服务首页公告不代表上传API停服，实际POST与页面均已验证。
 
-**单写者边界：**编辑应用期间不要从官方控制台、其他REST客户端或其他实例并发修改同一数据。桥接锁不覆盖这些入口，不承诺全局CAS或外部改写原子隔离。配置开启argument-based与组成员限制时也已进行真实拒绝验收。详见编辑器验收记录。
+**单写者边界：**编辑应用期间不要从官方控制台、其他REST客户端或其他实例并发修改同一数据。桥接锁不覆盖这些入口，不承诺全局CAS或外部改写原子隔离。配置开启argument-based与组成员限制时也已进行真实拒绝验收。详见编辑器验收记录及实时trust验收。
 
 没有安全直接契约的重命名级联、克隆等也不伪装支持。不要依靠旧版文档中的命令存在性推断此版本能力。
 

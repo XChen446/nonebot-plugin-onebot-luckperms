@@ -27,6 +27,17 @@ _CODE = re.compile(r"[A-Za-z0-9]{1,128}\Z", re.ASCII)
 _NONCE = re.compile(r"[0-9a-f]{4}-[0-9a-f]{4}\Z", re.ASCII)
 _MAX_EVENTS = 256
 
+# Legacy health had no profile and was verified only against LP 5.5.15.
+# Profile-aware Java bridges report the actual LP version after their exact
+# constructor/profile guard; Python checks the declaration, not the loaded Jar.
+_HEALTH_CONTRACTS = {
+    ("1", "manual_apply_code", "5.5.15", None),
+    ("2", "trust_realtime", "5.5.15", None),
+    ("1", "manual_apply_code", "5.5.15", "lp-5.5.15"),
+    ("2", "trust_realtime", "5.5.15", "lp-5.5.15"),
+    ("2", "trust_realtime", "5.5.93", "lp-5.5.93"),
+}
+
 
 class TrustResponse(TypedDict):
     sessionId: str
@@ -301,9 +312,11 @@ class EditorBridgeClient:
     async def health(self) -> dict:
         data = await self._request("GET", "/health")
         version, mode = data.get("version"), data.get("mode")
+        lp_version, profile = data.get("luckPermsVersion"), data.get("profile")
         if (type(data.get("healthy")) is not bool or type(version) is not str or type(mode) is not str
-                or (version, mode) not in {("1", "manual_apply_code"), ("2", "trust_realtime")}
-                or data.get("luckPermsVersion") != "5.5.15"):
+                or type(lp_version) is not str
+                or ("profile" in data and type(profile) is not str)
+                or (version, mode, lp_version, profile) not in _HEALTH_CONTRACTS):
             raise BridgeProtocolError("Unsupported or invalid editor bridge health response")
         self._contract = (version, mode)
         return data
@@ -315,13 +328,19 @@ class EditorBridgeClient:
         return {"owner": _uuid(owner), "botId": _text(bot_id, "bot id"), "contexts": contexts.to_pairs()}
 
     async def create_session(self, owner: str, bot_id: str, contexts: ContextSet,
-                             scope: Mapping, known_permissions: Iterable[str] = ()) -> dict:
+                             scope: Mapping, known_permissions: Iterable[str] = (), *,
+                             realtime: bool | None = None) -> dict:
+        """Create a session; None preserves the server's default mode."""
+        if realtime is not None and type(realtime) is not bool:
+            raise ValueError("realtime must be bool or None")
         payload = self._binding(owner, bot_id, contexts)
         expected_scope = _scope(scope)
         if isinstance(known_permissions, (str, bytes, Mapping)):
             raise ValueError("known_permissions must be a collection of strings")
         permissions = [_text(permission, "known permission") for permission in known_permissions]
         payload.update(scope=expected_scope, knownPermissions=permissions)
+        if realtime is not None:
+            payload["realtime"] = realtime
         data = await self._request("POST", "/v1/editor/sessions", payload, statuses=(200, 201))
         try:
             session_id = _text(data["sessionId"], "session id", limit=128)
@@ -335,6 +354,8 @@ class EditorBridgeClient:
             if "snapshot" in data and not isinstance(data["snapshot"], dict):
                 raise ValueError
             if "realtime" in data and type(data["realtime"]) is not bool:
+                raise ValueError
+            if realtime is not None and data.get("realtime") is not realtime:
                 raise ValueError
             if self._contract == ("2", "trust_realtime") and "realtime" not in data:
                 raise ValueError

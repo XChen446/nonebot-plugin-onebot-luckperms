@@ -8,6 +8,7 @@ import json
 import socket
 import time
 from contextlib import asynccontextmanager
+from itertools import product
 
 import pytest
 from aiohttp import web
@@ -61,8 +62,8 @@ async def scripted(value, *, status=200, raw=False, content_type="application/js
         yield client, calls
 
 
-async def create(client, scope=SCOPE):
-    return await client.create_session(OWNER, "bot-123", CONTEXTS, scope, ["lp.editor"])
+async def create(client, scope=SCOPE, **kwargs):
+    return await client.create_session(OWNER, "bot-123", CONTEXTS, scope, ["lp.editor"], **kwargs)
 
 
 async def apply(client, **kwargs):
@@ -78,6 +79,51 @@ async def test_create_wire(scope):
         assert calls == [{"method": "POST", "path": "/api/v1/editor/sessions", "auth": "Bearer test-secret",
                           "cookie": None, "body": {"owner": OWNER, "botId": "bot-123",
                           "contexts": CONTEXTS.to_pairs(), "scope": scope, "knownPermissions": ["lp.editor"]}}]
+
+
+@pytest.mark.parametrize("realtime", [True, False])
+async def test_create_explicit_realtime_wire(realtime):
+    response = dict(SESSION, realtime=realtime)
+    async with scripted(response, status=201) as (client, calls):
+        assert await create(client, realtime=realtime) == response
+        assert calls[0]["body"]["realtime"] is realtime
+        assert len(calls) == 1
+
+
+async def test_create_none_omits_realtime_field():
+    async with scripted(SESSION) as (client, calls):
+        assert await create(client, realtime=None) == SESSION
+        assert "realtime" not in calls[0]["body"]
+
+
+@pytest.mark.parametrize("realtime", [0, 1, "true", "false", [], {}, 0.0, 1.0])
+async def test_create_invalid_realtime_not_sent(realtime):
+    async with scripted(SESSION) as (client, calls):
+        with pytest.raises(ValueError, match="realtime"):
+            await create(client, realtime=realtime)
+        assert calls == []
+
+
+async def test_create_realtime_is_keyword_only():
+    async with scripted(SESSION) as (client, calls):
+        with pytest.raises(TypeError):
+            await client.create_session(OWNER, "bot", CONTEXTS, SCOPE, (), False)
+        assert calls == []
+
+
+@pytest.mark.parametrize("realtime", [True, False])
+@pytest.mark.parametrize("returned", [None, True, False, 0, 1, "false"])
+async def test_create_explicit_realtime_response_must_match(realtime, returned):
+    response = dict(SESSION)
+    if returned is not None:
+        response["realtime"] = returned
+    async with scripted(response) as (client, calls):
+        if type(returned) is bool and returned is realtime:
+            assert await create(client, realtime=realtime) == response
+        else:
+            with pytest.raises(BridgeProtocolError):
+                await create(client, realtime=realtime)
+        assert len(calls) == 1
 
 
 @pytest.mark.parametrize("status", ["applied", "no_changes", "partial", "unknown"])
@@ -201,6 +247,54 @@ async def test_health_incompatible_contract_rejected(update):
             await client.health()
 
 
+# Exact old/new matrix: absent profile is legacy, never a wildcard for new LP.
+HEALTH_MATRIX = [
+    (version, mode, lp_version, profile)
+    for version, mode, lp_version, profile in product(
+        ("1", "2"), ("manual_apply_code", "trust_realtime"),
+        ("5.5.15", "5.5.93", "5.5.94"),
+        ("absent", "lp-5.5.15", "lp-5.5.93", "lp-5.5.x"),
+    )
+]
+VERIFIED_HEALTH = {
+    ("1", "manual_apply_code", "5.5.15", "absent"),
+    ("2", "trust_realtime", "5.5.15", "absent"),
+    ("1", "manual_apply_code", "5.5.15", "lp-5.5.15"),
+    ("2", "trust_realtime", "5.5.15", "lp-5.5.15"),
+    ("2", "trust_realtime", "5.5.93", "lp-5.5.93"),
+}
+
+
+@pytest.mark.parametrize("version,mode,lp_version,profile", HEALTH_MATRIX)
+async def test_health_exact_old_new_profile_matrix(version, mode, lp_version, profile):
+    health = dict(HEALTH, version=version, mode=mode, luckPermsVersion=lp_version)
+    if profile != "absent":
+        health["profile"] = profile
+    async with scripted(health) as (client, calls):
+        if (version, mode, lp_version, profile) in VERIFIED_HEALTH:
+            assert await client.health() == health
+        else:
+            with pytest.raises(BridgeProtocolError):
+                await client.health()
+        assert len(calls) == 1
+        assert calls[0]["method"] == "GET" and calls[0]["path"] == "/api/health"
+        assert calls[0]["body"] is None
+
+
+@pytest.mark.parametrize("update", [
+    {"profile": None}, {"profile": ""}, {"profile": []}, {"profile": {}},
+    {"profile": True}, {"profile": 15}, {"profile": "lp-5.5.15\n"},
+    {"luckPermsVersion": None}, {"luckPermsVersion": []}, {"luckPermsVersion": {}},
+    {"luckPermsVersion": 5.5}, {"luckPermsVersion": "5.5.x"},
+    {"luckPermsVersion": "5.5.93-SNAPSHOT", "profile": "lp-5.5.93"},
+])
+async def test_health_profile_and_actual_version_are_not_coerced(update):
+    health = dict(HEALTH, version="2", mode="trust_realtime", **update)
+    async with scripted(health) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.health()
+
+
 @pytest.mark.parametrize("field", list(HEALTH))
 async def test_health_required_fields(field):
     response = dict(HEALTH)
@@ -307,10 +401,16 @@ async def test_oversized_request_and_invalid_collections_not_sent():
         assert calls == []
 
 
-async def test_v2_health_and_explicit_realtime():
+@pytest.mark.parametrize('lp_version,profile', [
+    ('5.5.15', None), ('5.5.15', 'lp-5.5.15'), ('5.5.93', 'lp-5.5.93'),
+])
+async def test_v2_health_and_explicit_realtime(lp_version, profile):
+    health = dict(HEALTH, version='2', mode='trust_realtime', luckPermsVersion=lp_version)
+    if profile is not None:
+        health['profile'] = profile
     async def handler(request):
         if request.path.endswith('/health'):
-            return web.json_response({**HEALTH, 'version': '2', 'mode': 'trust_realtime'})
+            return web.json_response(health)
         return web.json_response({**SESSION, 'realtime': True})
     async with endpoint(handler) as client:
         assert (await client.health())['version'] == '2'
@@ -325,15 +425,41 @@ async def test_health_exact_tuple(version, mode):
             await client.health()
 
 
-async def test_v2_requires_realtime_and_v1_forbids_true():
-    for health, response in [(dict(HEALTH, version='2', mode='trust_realtime'), SESSION),
-                             (HEALTH, dict(SESSION, realtime=True))]:
-        async def handler(request):
-            return web.json_response(health if request.path.endswith('/health') else response)
-        async with endpoint(handler) as client:
-            await client.health()
+@pytest.mark.parametrize('version,mode,lp_version,profile', sorted(VERIFIED_HEALTH))
+async def test_verified_profiles_preserve_realtime_contract(version, mode, lp_version, profile):
+    health = dict(HEALTH, version=version, mode=mode, luckPermsVersion=lp_version)
+    if profile != 'absent':
+        health['profile'] = profile
+    response = SESSION if version == '2' else dict(SESSION, realtime=True)
+    async def handler(request):
+        return web.json_response(health if request.path.endswith('/health') else response)
+    async with endpoint(handler) as client:
+        await client.health()
+        with pytest.raises(BridgeProtocolError):
+            await create(client)
+
+
+@pytest.mark.parametrize('version,mode,lp_version,profile', sorted(VERIFIED_HEALTH))
+@pytest.mark.parametrize('realtime', [True, False])
+async def test_verified_profiles_explicit_realtime(version, mode, lp_version, profile, realtime):
+    health = dict(HEALTH, version=version, mode=mode, luckPermsVersion=lp_version)
+    if profile != 'absent':
+        health['profile'] = profile
+    response = dict(SESSION, realtime=realtime)
+    calls = []
+    async def handler(request):
+        if request.path.endswith('/health'):
+            return web.json_response(health)
+        calls.append(await request.json())
+        return web.json_response(response)
+    async with endpoint(handler) as client:
+        await client.health()
+        if version == '1' and realtime:
             with pytest.raises(BridgeProtocolError):
-                await create(client)
+                await create(client, realtime=realtime)
+        else:
+            assert await create(client, realtime=realtime) == response
+        assert len(calls) == 1 and calls[0]['realtime'] is realtime
 
 
 @pytest.mark.parametrize('status', ['trusted', 'rejected'])

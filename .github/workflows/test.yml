@@ -4,86 +4,75 @@ on:
   push:
     branches: ["**"]
     tags: ["v*"]
-  pull_request:
-    branches: ["**"]
-  workflow_dispatch:
+  workflow_call:
 
-# 仅持有 artifact 上传与 test-reporter 所需的最小写权限。
-# 不含任何运行时凭证（PYPI_TOKEN 等），恶意依赖无法窃取。
 permissions:
   contents: read
-  actions: write
-  checks: write
 
 jobs:
   test:
+    name: source-and-wheel-py${{ matrix.python }}-pydantic${{ matrix.pydantic-major }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
-
+        include:
+          - python: "3.10"
+            pydantic: "pydantic>=1.10.17,<2"
+            pydantic-major: "1"
+          - python: "3.10"
+            pydantic: "pydantic>=2,<3"
+            pydantic-major: "2"
+          - python: "3.11"
+            pydantic: "pydantic>=2,<3"
+            pydantic-major: "2"
+          - python: "3.12"
+            pydantic: "pydantic>=2,<3"
+            pydantic-major: "2"
+          - python: "3.13"
+            pydantic: "pydantic>=2,<3"
+            pydantic-major: "2"
+          - python: "3.14"
+            pydantic: "pydantic>=2,<3"
+            pydantic-major: "2"
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          python-version: ${{ matrix.python-version }}
-
-      # ── 缓存键防投毒 ──
-      # PR:  绑定 PR number，PR 间隔离
-      # push:绑定分支名，同分支共享
-      # tag: 绑定 tag 名
-      # + pyproject.toml 哈希确保依赖变更时自动失效
-      - name: Compute cache salt
-        id: cache-salt
-        run: |
-          PR_NUMBER="${{ github.event.pull_request.number }}"
-          BRANCH_REF="${{ github.ref_name }}"
-          SALT="${PR_NUMBER:-$BRANCH_REF}"
-          echo "salt=${SALT}" >> "$GITHUB_OUTPUT"
-
-      - name: Cache pip
-        uses: actions/cache@v4
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
-          path: ~/.cache/pip
-          key: >
-            pip-${{ runner.os }}-${{ matrix.python-version }}-
-            ${{ steps.cache-salt.outputs.salt }}-
-            ${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            pip-${{ runner.os }}-${{ matrix.python-version }}-
-
-      - name: Install dependencies
+          python-version: ${{ matrix.python }}
+      - name: Install source-test dependencies
+        env:
+          PYDANTIC_SPEC: ${{ matrix.pydantic }}
         run: |
           python -m pip install --upgrade pip
-          pip install .[all]
-
-      - name: Run tests
-        run: pytest tests/ -v --tb=short --junitxml=report.xml
-
-      - name: Upload test report
+          python -m pip install '.[test]' "$PYDANTIC_SPEC"
+      - name: Confirm resolved Pydantic major
+        env:
+          EXPECTED_MAJOR: ${{ matrix.pydantic-major }}
+        run: python -c 'import os,pydantic; assert pydantic.__version__.split(".")[0] == os.environ["EXPECTED_MAJOR"]'
+      - name: Source tests
+        run: python -m pytest tests/ -v --tb=short --junitxml=source-report.xml
+      - name: Clean installed wheel smoke (no startup or network)
+        env:
+          PYDANTIC_SPEC: ${{ matrix.pydantic }}
+        run: python scripts/test-installed.py --pydantic "$PYDANTIC_SPEC"
+      - name: Upload source test evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: test-report-${{ matrix.python-version }}
-          path: report.xml
+          name: source-report-${{ github.event_name }}-py${{ matrix.python }}-pydantic${{ matrix.pydantic-major }}
+          path: source-report.xml
+          if-no-files-found: error
 
-      - name: Report test results
-        if: always()
-        uses: dorny/test-reporter@v1
-        with:
-          name: test-results-${{ matrix.python-version }}
-          path: report.xml
-          reporter: java-junit
-
-  # publish.yml 通过 workflow_run 监听本工作流的 conclusion。
-  # 无需 artifact 传递——conclusion="success" 即是测试通过信号。
   results:
+    name: source-and-installed-wheel-gate
     if: ${{ always() }}
     needs: [test]
     runs-on: ubuntu-latest
     steps:
-      - run: |
-          echo "test matrix result: ${{ needs.test.result }}"
-          test "${{ needs.test.result }}" = "success" || exit 1
+      - name: Fail closed on every matrix outcome
+        env:
+          MATRIX_RESULT: ${{ needs.test.result }}
+        run: test "$MATRIX_RESULT" = success

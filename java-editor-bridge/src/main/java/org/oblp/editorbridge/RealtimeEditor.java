@@ -27,7 +27,9 @@ final class RealtimeEditor implements AutoCloseable {
     }
     private final Object lock;
     private final Boundary boundary;
-    private final ThreadPoolExecutor queue;
+    private final BridgeServer.WorkQueue queue;
+    private final Runnable socketCleanup;
+    private final java.util.concurrent.atomic.AtomicBoolean closing=new java.util.concurrent.atomic.AtomicBoolean();
     private volatile boolean closed;
     private WebEditorSocketListener listener;
     private final WebEditorSocket socket;
@@ -38,13 +40,18 @@ final class RealtimeEditor implements AutoCloseable {
     private boolean candidateMessage;
     RealtimeEditor(LuckPermsPlugin plugin,Sender sender,WebEditorRequest request,Object lock,Boundary boundary) {
         this.lock=lock;this.boundary=boundary;
-        queue=new ThreadPoolExecutor(1,1,0,TimeUnit.SECONDS,new ArrayBlockingQueue<>(64),r->{Thread t=new Thread(r,"oblp-editor-socket");t.setDaemon(true);return t;},new ThreadPoolExecutor.AbortPolicy());
+        queue=new BridgeServer.WorkQueue(1,64,"oblp-editor-socket");
         socket=new WebEditorSocket(plugin,sender,new WebEditorSession(request,plugin,sender,"lp"));
+        socketCleanup=()->closeInitialized(socket.getSocket()!=null,socket::close,boundary::closed);
+    }
+    // Local queue/cleanup fixture only, not a socket or permission engine substitute.
+    RealtimeEditor(Object lock,Boundary boundary,Runnable cleanup){
+        this.lock=lock;this.boundary=boundary;socket=null;queue=new BridgeServer.WorkQueue(1,64,"oblp-editor-socket");
+        socketCleanup=()->closeInitialized(true,cleanup,boundary::closed);
     }
     void initialize(LuckPermsPlugin plugin) throws IOException,UnsuccessfulRequestException {
         // This unused superclass client supplies no alternate network path or synthetic types.
-        socket.initialize(new BytesocksClient(new OkHttpClient(),"https://unused.invalid",false,"oblp-bridge") {
-            @Override public BytesocksClient.Socket createSocket(WebSocketListener original) throws IOException,UnsuccessfulRequestException {
+        socket.initialize(LpProfile.transport(original -> {
                 if(!(original instanceof WebEditorSocketListener official))throw new IllegalStateException("Unexpected official listener");
                 listener=official;
                 return plugin.getBytesocks().createSocket(new WebSocketListener() {
@@ -54,14 +61,13 @@ final class RealtimeEditor implements AutoCloseable {
                     @Override public void onClosing(WebSocket ws,int code,String reason){System.err.println("OBLP socket transport closing code="+code);enqueue(()->close());}
                     @Override public void onClosed(WebSocket ws,int code,String reason){System.err.println("OBLP socket transport closed code="+code);enqueue(()->close());}
                 });
-            }
-        });
+        }));
         socket.waitForConnect(5,TimeUnit.SECONDS);
     }
-    private void enqueue(Runnable work) {
+    void enqueue(Runnable work) {
         if(closed)return;
-        try{queue.execute(()->{synchronized(lock){if(closed)return;if(!boundary.valid()){System.err.println("OBLP socket boundary closed reason=inactive_generation");close();return;}try{work.run();}catch(RuntimeException|LinkageError e){System.err.println("OBLP socket rejected exception="+e.getClass().getSimpleName()+" code="+(e instanceof BridgeError b?b.code:"internal"));boundary.rejected();close();}}});}
-        catch(RejectedExecutionException e){synchronized(lock){close();}}
+        try{queue.submit(()->{synchronized(lock){if(closed)return null;if(!boundary.valid()){System.err.println("OBLP socket boundary closed reason=inactive_generation");close();return null;}try{work.run();}catch(RuntimeException|LinkageError e){System.err.println("OBLP socket rejected exception="+e.getClass().getSimpleName()+" code="+(e instanceof BridgeError b?b.code:"internal"));try{boundary.rejected();}finally{close();}}}return null;});}
+        catch(RejectedExecutionException e){close();}
     }
     static String text(JsonObject o,String key,int max) {
         if(!o.has(key)||!o.get(key).isJsonPrimitive()||!o.get(key).getAsJsonPrimitive().isString())throw new BridgeError(400,"socket_field_type_"+key,"Invalid socket field");
@@ -122,7 +128,14 @@ final class RealtimeEditor implements AutoCloseable {
     PublicKey remoteKey(){return socket.getRemotePublicKey();}
     void append(WebEditorRequest request){socket.appendDetailToRequest(request);}
     void applied(String newCode){socket.send(SocketMessageType.CHANGE_RESPONSE.builder().add("state","applied").add("newSessionCode",newCode).toJson());}
-    boolean isClosed(){return closed||socket.isClosed();}
-    static void closeInitialized(boolean initialized,Runnable closeSocket,Runnable notifyClosed){try{if(initialized)closeSocket.run();}catch(RuntimeException|LinkageError failure){System.err.println("OBLP socket cleanup failure exception="+failure.getClass().getSimpleName());}finally{notifyClosed.run();}}
-    @Override public void close(){synchronized(lock){if(closed)return;closed=true;queue.getQueue().clear();queue.shutdown();closeInitialized(socket.getSocket()!=null,socket::close,boundary::closed);}}
+    boolean isClosed(){return closed||(socket!=null&&socket.isClosed());}
+    boolean awaitClosed(long millis){return queue.await(millis);}
+    boolean queueTerminated(){return queue.terminated();}
+    static void closeInitialized(boolean initialized,Runnable closeSocket,Runnable notifyClosed){try{if(initialized)closeSocket.run();}catch(RuntimeException|LinkageError failure){System.err.println("OBLP socket cleanup failure exception="+failure.getClass().getSimpleName());}finally{try{notifyClosed.run();}catch(RuntimeException|LinkageError failure){System.err.println("OBLP socket close observer failure exception="+failure.getClass().getSimpleName());}}}
+    void stopAdmission(){if(closing.compareAndSet(false,true)){closed=true;queue.stop(()->{synchronized(lock){attemptPins.clear();socketCleanup.run();}});}}
+    @Override public void close(){
+        stopAdmission();
+        // Cleanup follows the active frame. Never join ourselves or a worker waiting for our lock.
+        if(!Thread.holdsLock(lock))queue.await(1000);
+    }
 }
