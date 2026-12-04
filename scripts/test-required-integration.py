@@ -182,7 +182,15 @@ class ExactGate:
         self.failed = False
         self.infrastructure_failure = False
         self.failure_evidence = []
-        self.managed_cleanup = []
+        self.managed_results = {}
+        self.managed_helper = helper()
+
+    def owned_cleanup(self, collect=False):
+        if collect:
+            return "NOT_RUN"
+        required = self.nodes.intersection(MANAGED[1:])
+        return "PASS" if required and all(self.managed_results.get(node, {}).get(
+            "finally_all_owned_resources_closed") == "PASS" for node in required) else "UNCONFIRMED"
 
     def pytest_collection_finish(self, session):
         self.collected = {item.nodeid for item in session.items}
@@ -198,19 +206,43 @@ class ExactGate:
                 old = _module.SCRIPT
                 try:
                     _module.SCRIPT = SCRIPT
-                    result = _original(*args, **kwargs)
-                    if result.get("mode") != "unknown":
-                        self.managed_cleanup.append(result.get("finally_all_owned_resources_closed") == "PASS")
-                    return result
+                    return _original(*args, **kwargs)
                 finally:
                     _module.SCRIPT = old
             module.run_worker = run_worker
 
     def pytest_runtest_logreport(self, report):
+        managed = None
+        if report.nodeid in self.nodes.intersection(MANAGED):
+            properties = [value for key, value in getattr(report, "user_properties", ()) if key == "managed_result"]
+            if properties:
+                managed = (self.managed_helper.parse_managed_result(properties[0]) if len(properties) == 1
+                           else self.managed_helper.sanitize_managed_result(None))
+                expected_mode = ("unknown", "lifecycle", "editor")[MANAGED.index(report.nodeid)]
+                if managed.get("mode") != expected_mode:
+                    managed = self.managed_helper.sanitize_managed_result(None)
+                previous = self.managed_results.get(report.nodeid)
+                if previous is not None and previous != managed:
+                    managed = self.managed_helper.sanitize_managed_result(None)
+                self.managed_results[report.nodeid] = managed
+                if managed["status"] != "PASS":
+                    self.failed = True
         if report.failed or report.skipped or hasattr(report, "wasxfail"):
             self.failed = True
-        if report.failed:
-            # Inspect locally for classification only; never publish longrepr.
+        if report.failed and report.nodeid in MANAGED:
+            managed = self.managed_results.get(report.nodeid, {})
+            stage = managed.get("stage")
+            reason = "MANAGED_" + stage.upper() + "_FAILURE" if stage in self.managed_helper.STAGES else "MANAGED_EVIDENCE_MISSING_OR_INVALID"
+            if managed.get("reasons") == ["DIAGNOSTIC_INVALID"]:
+                reason = "DIAGNOSTIC_INVALID"
+            selected = {"nodeid": report.nodeid, "phase": report.when, "reason": reason}
+            if "error_type" in managed:
+                selected["error_type"] = managed["error_type"]
+            self.failure_evidence.append(selected)
+            if stage in {"provision", "startup", "restart", "shutdown", "cleanup"} or managed.get("status") == "actualBlocked":
+                self.infrastructure_failure = True
+        elif report.failed:
+            # Existing non-managed marker classification only; never publish longrepr.
             text = str(getattr(report, "longrepr", ""))
             reason = "ASSERTION_OR_PROTOCOL_FAILURE"
             for marker, label in (("Builtin reset requires explicit isolated DB", "MISSING_ISOLATED_EXCLUSIVE_FLAGS"),
@@ -229,7 +261,9 @@ class ExactGate:
             self.passed.add(report.nodeid)
 
     def pytest_sessionfinish(self, session, exitstatus):
-        if self.failed or self.passed != self.nodes or self.collected != self.nodes:
+        evidence_missing = any(self.managed_results.get(node, {}).get("status") != "PASS"
+            for node in self.nodes.intersection(MANAGED))
+        if (self.failed or self.passed != self.nodes or self.collected != self.nodes or evidence_missing) and exitstatus == 0:
             session.exitstatus = 1
 
 
@@ -250,8 +284,8 @@ def pytest_worker(nodes, collect=False):
     result = {"status": "PASS" if code == 0 else "INFRA_FAILURE" if gate.infrastructure_failure else "FAIL", "collected": sorted(gate.collected),
               "passed": sorted(gate.passed), "failures": gate.failure_evidence,
               "observed_python_only": observed, "collection_only": collect,
-              "owned_cleanup": "NOT_RUN" if collect else "PASS" if
-                  gate.managed_cleanup and all(gate.managed_cleanup) and code == 0 else "UNCONFIRMED"}
+              "managed_results": gate.managed_results,
+              "owned_cleanup": gate.owned_cleanup(collect)}
     print(PREFIX + json.dumps(result))
     return int(code)
 
@@ -263,12 +297,17 @@ async def phase(directory, kind, nodes, collect=False):
     marker_client = None
     marker_ledger = None
     result = None
+    primary = None
+    evidence = {}
+    current_stage = "provision"
+    original_ports = None
     try:
         if kind != "managed" and not collect:
             from nonebot_plugin_onebot_luckperms.config import OBLPConfig
             from nonebot_plugin_onebot_luckperms.standalone import runtime
             from nonebot_plugin_onebot_luckperms.backend import LuckPermsClient
-            runtime._ports = fixed_ports  # test owner only; no production file edits
+            original_ports = runtime._ports
+            runtime._ports = fixed_ports  # test owner only; restored after all cleanup
             # Exact official ConfigKeys environment names. Other calculation
             # settings remain official defaults in a fresh H2 database.
             strict = kind == "safety"
@@ -288,11 +327,14 @@ async def phase(directory, kind, nodes, collect=False):
                     jar = source / (pin.sha256 + ".jar")
                     assert await verify_cached_artifact(jar, pin), "Warm cache pin invalid; no fallback"
                     shutil.copyfile(jar, cache / jar.name)
-            service = runtime.ManagedStandalone(OBLPConfig(oblp_standalone_version=VERSION,
+            observed_class = h.diagnostics_helper().observed_standalone_class(runtime, evidence)
+            service = observed_class(OBLPConfig(oblp_standalone_version=VERSION,
                 oblp_java_command=os.environ.get("OBLP_MANAGED_TEST_JAVA", "java"),
                 oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=3),
                 data_dir=directory / "owned", cache_dir=directory / "artifacts")
+            current_stage = "startup"
             await asyncio.wait_for(service.start(), 450)
+            current_stage = "behavior"
             assert service.rest_url == "http://127.0.0.1:18080"
             assert service.bridge_url == "http://127.0.0.1:18081"
             from uuid import uuid4
@@ -342,10 +384,18 @@ async def phase(directory, kind, nodes, collect=False):
         # Never forward raw pytest/subprocess output: it may include HTTP secrets.
         lines = [line[len(PREFIX):] for line in stdout.decode("utf-8", "replace").splitlines() if line.startswith(PREFIX)]
         if len(lines) != 1:
-            return {"status": "INFRA_FAILURE", "error_type": "MissingStructuredWorkerEvidence", "passed": []}
+            result = {"status": "INFRA_FAILURE", "error_type": "MissingStructuredWorkerEvidence", "passed": []}
+            return result
         result = json.loads(lines[0])
         if process.returncode != 0 and result["status"] == "PASS":
             result["status"] = "INFRA_FAILURE"
+        return result
+    except BaseException as error:
+        primary = error
+        if isinstance(error, asyncio.CancelledError):
+            raise
+        result = {"status": "INFRA_FAILURE", "error_type": h.safe_error_type(error), "passed": [],
+                  "stage": h.safe_stage(evidence.get("failure_stage", current_stage)), "owned_cleanup": "UNCONFIRMED"}
         return result
     finally:
         cleanup_errors = []
@@ -355,22 +405,34 @@ async def phase(directory, kind, nodes, collect=False):
             elif marker_client is not None:
                 await marker_client.close()
         except BaseException as error:
-            cleanup_errors.append(type(error).__name__)
+            cleanup_errors.append(h.safe_error_type(error))
         try:
             if service is not None:
                 urls = (service._rest_url, service._bridge_url)
                 await service.close()
-                if all(urls):
-                    await h.assert_closed(service, urls)
-                    if result is not None and not cleanup_errors:
-                        result["owned_cleanup"] = "PASS"
+                await h.assert_closed(service, tuple(url for url in urls if url))
+                if result is not None and not cleanup_errors:
+                    result["owned_cleanup"] = "PASS" if service._process is not None else "NOT_STARTED"
         except BaseException as error:
-            cleanup_errors.append(type(error).__name__)
-        if cleanup_errors:
-            if result is not None:
+            cleanup_errors.append(h.safe_error_type(error))
+        try:
+            cleanup_errors.extend(h.safe_error_type(error) for error in evidence.get("cleanup_errors", [])[:32])
+            if result is not None and service is not None:
+                try:
+                    result["startup_diagnostic"] = h.safe_diagnostic(h.diagnostics_helper().snapshot(evidence))
+                except BaseException as error:
+                    cleanup_errors.append(h.safe_error_type(error))
+                    result["reasons"] = ["DIAGNOSTIC_INVALID"]
+            if cleanup_errors and result is not None:
                 result.update(status="INFRA_FAILURE", owned_cleanup="UNCONFIRMED", cleanup_errors=cleanup_errors)
-            else:
+                if primary is None:
+                    result["stage"] = "cleanup"
+                    result["error_type"] = "RuntimeError"
+            elif cleanup_errors and primary is None:
                 raise RuntimeError("Owned cleanup unconfirmed")
+        finally:
+            if original_ports is not None:
+                runtime._ports = original_ports
 
 
 async def execute(scope, budget, collect=False):

@@ -58,7 +58,7 @@ def run_worker(helper, mode, record_property):
         lines = [line.removeprefix(helper.RESULT_PREFIX) for line in completed.stdout.splitlines()
                  if line.startswith(helper.RESULT_PREFIX)]
         assert len(lines) == 1, "Isolated worker did not produce a safe structured result"
-        result = json.loads(lines[0])
+        result = helper.parse_managed_result(lines[0])
         print(helper.RESULT_PREFIX + json.dumps(result, ensure_ascii=True))
         record_property("managed_result", json.dumps(result, ensure_ascii=True))
         assert completed.returncode == 0 and result["status"] == "PASS", (

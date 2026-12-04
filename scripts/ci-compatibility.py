@@ -299,37 +299,8 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
     shutil.copytree(cache / 'artifacts', private_artifacts)
     diagnostics = startup_diagnostics_helper()
     process_evidence = {}
-    class ObservedStandalone(ManagedStandalone):
-        async def _start(self, spec):
-            original_process = runtime_module.ManagedJavaProcess
-            runtime_module.ManagedJavaProcess = diagnostics.observed_process_class(original_process, process_evidence)
-            try:
-                return await super()._start(spec)
-            finally:
-                runtime_module.ManagedJavaProcess = original_process
-
-        async def _health(self, session, url, key):
-            # Observe real response status without an extra request, payload log,
-            # authentication bypass or changing production acceptance decisions.
-            owner_report = report
-            label = "rest" if url == self._rest_url else "bridge"
-            class ObservedSession:
-                def get(self, *args, **kwargs):
-                    started = time.monotonic()
-                    request = session.get(*args, **kwargs)
-                    class Context:
-                        async def __aenter__(self):
-                            response = await request.__aenter__()
-                            observed = owner_report.setdefault("health_observations", [])
-                            if len(observed) < 200:
-                                observed.append({"endpoint": label, "status": response.status,
-                                                 "elapsed_ms": round((time.monotonic() - started) * 1000),
-                                                 "observed_at_ms": round(time.monotonic() * 1000)})
-                            return response
-                        async def __aexit__(self, *exc):
-                            return await request.__aexit__(*exc)
-                    return Context()
-            return await super()._health(ObservedSession(), url, key)
+    process_evidence['health_observations'] = report.setdefault('health_observations', [])
+    ObservedStandalone = diagnostics.observed_standalone_class(runtime_module, process_evidence)
     service = ObservedStandalone(OBLPConfig(oblp_standalone_version=version,
         oblp_standalone_cache_dir=str(private_artifacts), oblp_standalone_data_dir=str(data),
         oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=8))

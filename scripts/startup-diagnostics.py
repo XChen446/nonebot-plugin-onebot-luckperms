@@ -6,6 +6,7 @@ fills: every chunk is parsed then discarded, including errors after the first
 """
 from collections import deque
 import re
+import time
 
 LINE_LIMIT = 2048
 CLASS_LIMIT = 40
@@ -13,7 +14,9 @@ FRAME_LIMIT = 80
 _IDENTIFIER = r"[A-Za-z_$][A-Za-z0-9_$]{0,63}"
 _CLASS = rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})+"
 _EXCEPTION = re.compile(rf'^(?:Caused by: |Suppressed: |Exception in thread "main" )?({_CLASS}(?:Exception|Error))(?::.*)?$')
-_FRAME = re.compile(rf'^\s+at ({_CLASS})\.({_IDENTIFIER})\(({_IDENTIFIER}\.java):([1-9][0-9]{{0,5}})\)$')
+_FRAME = re.compile(rf'^\s+at (?:(?:{_CLASS})(?:@[0-9.]+)?/)?({_CLASS})\.({_IDENTIFIER})\(({_IDENTIFIER}\.java):([1-9][0-9]{{0,5}})\)$')
+_ANSI_COLOR = re.compile(r'\x1b\[[0-9;]*m')
+_LOG_PREFIX = re.compile(r'^(?:\[[0-9:., -]{5,30}\] (?:ERROR|WARN) |\[[A-Za-z0-9_. -]{1,64}\] (?:ERROR|WARN) (?:me\.lucko\.[A-Za-z0-9_.$]+|io\.javalin\.[A-Za-z0-9_.$]+) - )')
 # Syntax is not a universal scrubber. Reject unfamiliar namespaces/opaque names;
 # messages, JSON, URLs, paths, hashes, arguments and environment are never emitted.
 _PREFIXES = ('java.', 'javax.', 'me.lucko.', 'net.luckperms.', 'org.h2.',
@@ -32,6 +35,7 @@ class StreamEvidence:
         self.oversized = False
         self.bytes_received = self.events = self.truncated_lines = self.evicted = 0
         self.failure_class = None
+        self.logging_signals = set()
 
     def __len__(self):
         return 0  # Preserve continuous production drain, not its first-8-KiB cache.
@@ -62,10 +66,18 @@ class StreamEvidence:
             self.pending.clear()
 
     def _line(self, line):
+        line = _ANSI_COLOR.sub('', line)
+        if line == 'SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder".':
+            self.logging_signals.add('SLF4J_BINDER_MISSING')
+        elif line == 'SLF4J: Defaulting to no-operation (NOP) logger implementation':
+            self.logging_signals.add('NOP_LOGGER_ACTIVE')
+        elif line == 'SLF4J: No SLF4J providers were found.':
+            self.logging_signals.add('SLF4J_PROVIDER_MISSING')
+        line = _LOG_PREFIX.sub('', line, count=1)
         match = _EXCEPTION.fullmatch(line)
         if match:
             name = match.group(1)  # Never inspect/export the arbitrary message.
-            if (name.startswith(_PREFIXES) and not _OPAQUE.search(name)
+            if (name.startswith(_PREFIXES) and not any(_OPAQUE.search(part) for part in name.split('.'))
                     and not _SENSITIVE.search(name)
                     and not any(secret in name for secret in self.secrets)):
                 self._append(self.classes, name)
@@ -86,7 +98,15 @@ class StreamEvidence:
         queue.append(value)
 
     def snapshot(self):
+        # Observe a bounded final line without newline; messages remain discarded.
+        if self.pending and not self.oversized and not self.failure_class:
+            try:
+                self._line(self.pending.decode('utf-8', errors='replace').rstrip('\r\n'))
+            except Exception:
+                self.failure_class = 'ObserverError'
+            self.pending.clear()
         return {'recognized_classes': list(self.classes), 'frames': list(self.frames),
+                'logging_signals': sorted(self.logging_signals),
                 'event_count': self.events, 'bytes_received': self.bytes_received,
                 'bytes_dropped': self.bytes_received, 'truncated_lines': self.truncated_lines,
                 'events_evicted': self.evicted, 'partial_line_discarded': bool(self.pending),
@@ -115,9 +135,77 @@ def observed_process_class(base, evidence):
     return ObservedProcess
 
 
+def safe_error_class(error):
+    name = type(error).__name__
+    allowed = {'ManagedStandaloneError', 'ManagedProcessError', 'JavaVersionError',
+               'ArtifactError', 'ReadRetryExhausted', 'AssertionError', 'ValueError',
+               'TypeError', 'RuntimeError', 'TimeoutError', 'CancelledError',
+               'OSError', 'PermissionError', 'FileNotFoundError', 'ClientConnectorError'}
+    return name if name in allowed else 'UnexpectedError'
+
+
+def observed_standalone_class(runtime, evidence):
+    """Test-owner observation only. No readiness decision or response-body changes."""
+    class ObservedStandalone(runtime.ManagedStandalone):
+        async def _start(self, spec):
+            original = runtime.ManagedJavaProcess
+            runtime.ManagedJavaProcess = observed_process_class(original, evidence)
+            evidence['phase'] = 'PROVISIONING'
+            try:
+                return await super()._start(spec)
+            except BaseException as error:
+                evidence['failure_class'] = safe_error_class(error)
+                evidence['failure_stage'] = evidence['phase']
+                raise
+            finally:
+                runtime.ManagedJavaProcess = original
+
+        async def _wait_ready(self, version):
+            evidence['phase'] = 'STARTUP'
+            return await super()._wait_ready(version)
+
+        async def _health(self, session, url, key):
+            label = 'rest' if url == self._rest_url else 'bridge'
+            class Session:
+                def get(self, *args, **kwargs):
+                    started = time.monotonic()
+                    request = session.get(*args, **kwargs)
+                    class Context:
+                        async def __aenter__(self):
+                            response = await request.__aenter__()
+                            observations = evidence.setdefault('health_observations', [])
+                            if len(observations) < 200:
+                                observations.append({'endpoint': label, 'status': response.status,
+                                    'elapsed_ms': round((time.monotonic() - started) * 1000),
+                                    'observed_at_ms': round(time.monotonic() * 1000)})
+                            return response
+                        async def __aexit__(self, *exc):
+                            return await request.__aexit__(*exc)
+                    return Context()
+            return await super()._health(Session(), url, key)
+
+        async def _cleanup(self, timeout=None):
+            try:
+                return await super()._cleanup(timeout=timeout)
+            except BaseException as error:
+                failures = evidence.setdefault('cleanup_errors', [])
+                if len(failures) < 10:
+                    failures.append(safe_error_class(error))
+                raise
+    return ObservedStandalone
+
+
 def snapshot(evidence):
     streams = evidence.get('streams', [])
-    return {'source': 'JVM stream observation', 'pid': evidence.get('pid'),
-            'stdout': streams[0].snapshot() if streams else None,
-            'stderr': streams[1].snapshot() if streams else None,
-            'policy': 'structural allowlist only; all raw bytes/messages discarded'}
+    out = {'source': 'JVM stream observation', 'pid': evidence.get('pid'),
+           'stdout': streams[0].snapshot() if streams else None,
+           'stderr': streams[1].snapshot() if streams else None,
+           'health_observations': evidence.get('health_observations', []),
+           'failure_class': evidence.get('failure_class'),
+           'failure_stage': evidence.get('failure_stage'),
+           'cleanup_errors': evidence.get('cleanup_errors', []),
+           'policy': 'structural allowlist only; all raw bytes/messages discarded'}
+    out['coverage'] = ('NO_PROCESS_OBSERVED' if not streams else
+                       'DIAGNOSTIC_EVENTS_CAPTURED' if any(
+                           out[k]['event_count'] for k in ('stdout', 'stderr')) else 'NO_MATCHING_TRACE')
+    return out

@@ -152,6 +152,34 @@ def test_managed_parent_marker_survives_rehomed_posix_cache(monkeypatch, tmp_pat
         h.worker("unknown")
 
 
+def test_managed_report_property_reaches_required_worker_result_on_failure(monkeypatch, capsys):
+    import json
+    h = gate.helper()
+    monkeypatch.setattr(h, "bootstrap", lambda directory: None)
+    monkeypatch.setattr(gate, "helper", lambda: h)
+    monkeypatch.setattr(gate, "install_public_pacing", lambda: {"retry_attempts": 0})
+    node = gate.MANAGED[1]
+    result = {"mode": "lifecycle", "status": "FAIL", "stage": "startup", "error_type": "ManagedStandaloneError",
+              "finally_all_owned_resources_closed": "PASS", "isolated_root": "private-root",
+              "cycles": [{"diagnostic": {"stdout": None, "stderr": None,
+                  "health_observations": [{"endpoint": "rest", "status": 500}]}}]}
+    def main(arguments, plugins):
+        checker = plugins[0]
+        checker.collected = {node}
+        checker.pytest_runtest_logreport(SimpleNamespace(nodeid=node, when="call", failed=True, passed=False,
+            skipped=False, user_properties=[("managed_result", json.dumps(result))]))
+        return 1
+    monkeypatch.setattr(pytest, "main", main)
+    assert gate.pytest_worker([node]) == 1
+    output = capsys.readouterr().out
+    structured = json.loads(output.split(gate.PREFIX)[1])
+    assert structured["status"] == "INFRA_FAILURE" and structured["passed"] == []
+    assert structured["owned_cleanup"] == "PASS"
+    assert structured["managed_results"][node]["stage"] == "startup"
+    assert structured["managed_results"][node]["cycles"][0]["diagnostic"]["health_observations"][0]["status"] == 500
+    assert "private-root" not in output
+
+
 def test_collision_refuses_external_listener_without_touching_it():
     with socket.socket() as listener:
         try:

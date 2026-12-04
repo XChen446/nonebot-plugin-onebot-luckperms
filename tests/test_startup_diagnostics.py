@@ -186,3 +186,45 @@ async def test_late_spawn_retains_sink_after_constructor_seam_restored(monkeypat
     await asyncio.wait_for(owner.wait_closed(), 1)
     assert owner.state == 'closed' and evidence['pid'] == child.pid
     assert all(task.done() for task in owner._drainers)
+
+
+@pytest.mark.parametrize('prefix', ['[12:34:56] ERROR ',
+    '[pool-1-thread-1] ERROR me.lucko.luckperms.extension.rest.RestServer - ',
+    '\x1b[31m[12:34:56] ERROR \x1b[0m'])
+def test_known_logger_prefixes_keep_structure_only(prefix):
+    sink = diag.StreamEvidence()
+    sink.extend((prefix + 'java.lang.NullPointerException: private-body\n'
+                 '\tat java.base/java.lang.Thread.run(Thread.java:840)\n').encode())
+    result = sink.snapshot()
+    assert result['recognized_classes'] == ['java.lang.NullPointerException']
+    assert result['frames'][0]['class'] == 'java.lang.Thread'
+    assert 'private-body' not in json.dumps(result)
+
+
+def test_bounded_final_line_and_nop_logging_are_explicit():
+    sink = diag.StreamEvidence()
+    sink.extend(b'SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder".\n'
+                b'SLF4J: Defaulting to no-operation (NOP) logger implementation')
+    result = sink.snapshot()
+    assert result['logging_signals'] == ['NOP_LOGGER_ACTIVE', 'SLF4J_BINDER_MISSING']
+    assert not result['recognized_classes'] and not result['frames']
+    evidence = {'streams': [sink, diag.StreamEvidence()]}
+    assert diag.snapshot(evidence)['coverage'] == 'NO_MATCHING_TRACE'
+    assert diag.snapshot({})['coverage'] == 'NO_PROCESS_OBSERVED'
+    assert sink.snapshot()['event_count'] == result['event_count']
+
+
+async def test_observed_cleanup_accepts_production_keyword_and_preserves_error():
+    from types import SimpleNamespace
+    calls, evidence = [], {}
+    class Base:
+        async def _cleanup(self, timeout=None):
+            calls.append(timeout)
+            if timeout == 0:
+                raise RuntimeError('private cleanup message')
+    owner = diag.observed_standalone_class(SimpleNamespace(ManagedStandalone=Base), evidence)()
+    await owner._cleanup(timeout=3)
+    with pytest.raises(RuntimeError):
+        await owner._cleanup(timeout=0)
+    assert calls == [3, 0] and evidence['cleanup_errors'] == ['RuntimeError']
+    assert 'private' not in json.dumps(diag.snapshot(evidence))

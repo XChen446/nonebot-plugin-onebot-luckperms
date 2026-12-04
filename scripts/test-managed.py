@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import gzip
+import importlib.util
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -27,6 +29,181 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 RESULT_PREFIX = "OBLP_MANAGED_RESULT="
+MAX_RESULT_BYTES = 65536
+STAGES = ("provision", "startup", "behavior", "shutdown", "restart", "cleanup")
+ERROR_TYPES = frozenset({"AssertionError", "RuntimeError", "ValueError", "TypeError", "OSError",
+    "PermissionError", "FileNotFoundError", "TimeoutError", "CancelledError", "UnicodeError",
+    "RecursionError", "ManagedStandaloneError", "_ManagedNotReady", "ManagedProcessError",
+    "JavaVersionError", "ArtifactError", "BridgeResourceError", "BackendError", "BackendHTTPError",
+    "BackendProtocolError", "BridgeError", "BridgeHTTPError", "BridgeProtocolError",
+    "ClientError", "ClientConnectionError", "ClientConnectorError", "ClientPayloadError",
+    "ServerDisconnectedError", "ServerTimeoutError", "CooldownStop", "ReadRetryExhausted",
+    "UnexpectedError", "InvalidManagedResult", "ObserverError"})
+PASS_FIELDS = frozenset({"unknown_version_before_download_java_directory_io", "official_rest_bridge_profile",
+    "permission_set_revoke_context_inheritance_raw_readback", "repeated_start_no_extra_process",
+    "second_owned_cycle_no_extra_process", "shutdown_publication_clear_pid_reaped_ports_closed",
+    "manual_apply_readback_replay"})
+CLEANUP_REASONS = frozenset({"retained_root_cleanup_not_settled", "retained_root_cleanup_failed"})
+
+
+def diagnostics_helper():
+    name = "_oblp_ci_startup_diagnostics"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts/startup-diagnostics.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+def safe_error_type(value):
+    # Class syntax alone is unsafe: an attacker can encode a secret in a name.
+    name = value if isinstance(value, str) else type(value).__name__
+    return name if name in ERROR_TYPES else "UnexpectedError"
+
+
+def safe_stage(value):
+    return {"PROVISIONING": "provision", "STARTUP": "startup"}.get(value, value) if isinstance(value, str) else None
+
+
+def _count(value, maximum=10**12):
+    return type(value) is int and 0 <= value <= maximum
+
+
+def safe_diagnostic(value):
+    if not isinstance(value, dict):
+        raise ValueError("Invalid diagnostic structure")
+    diag = diagnostics_helper()
+    result = {"source": "JVM stream observation"}
+    if _count(value.get("pid")):
+        result["pid"] = value["pid"]
+    for key in ("stdout", "stderr"):
+        stream = value.get(key)
+        if stream is None:
+            result[key] = None
+            continue
+        if not isinstance(stream, dict):
+            raise ValueError("Invalid diagnostic stream")
+        sink = diag.StreamEvidence()
+        for name in stream.get("recognized_classes", [])[:diag.CLASS_LIMIT]:
+            if isinstance(name, str) and len(name) <= diag.LINE_LIMIT:
+                sink.extend((name + "\n").encode())
+        for frame in stream.get("frames", [])[:diag.FRAME_LIMIT]:
+            if isinstance(frame, dict) and all(isinstance(frame.get(k), str) and len(frame[k]) <= 256
+                    for k in ("class", "method", "file")) and _count(frame.get("line"), 999999):
+                sink.extend((f'\tat {frame["class"]}.{frame["method"]}({frame["file"]}:{frame["line"]})\n').encode())
+        selected = sink.snapshot()
+        result[key] = {"recognized_classes": selected["recognized_classes"], "frames": selected["frames"]}
+        for field in ("event_count", "bytes_received", "bytes_dropped", "truncated_lines", "events_evicted"):
+            if _count(stream.get(field)):
+                result[key][field] = stream[field]
+        if type(stream.get("partial_line_discarded")) is bool:
+            result[key]["partial_line_discarded"] = stream["partial_line_discarded"]
+        if stream.get("observer_failure_class") is not None:
+            result[key]["observer_failure_class"] = safe_error_type(stream["observer_failure_class"])
+        if isinstance(stream.get("logging_signals"), list):
+            result[key]["logging_signals"] = [signal for signal in stream["logging_signals"][:3]
+                if signal in {"SLF4J_BINDER_MISSING", "NOP_LOGGER_ACTIVE", "SLF4J_PROVIDER_MISSING"}]
+    observations = value.get("health_observations", [])
+    if not isinstance(observations, list):
+        raise ValueError("Invalid health observation structure")
+    result["health_observations"] = []
+    for observation in observations[:200]:
+        if isinstance(observation, dict) and observation.get("endpoint") in {"rest", "bridge"}:
+            selected = {"endpoint": observation["endpoint"]}
+            for field in ("status", "elapsed_ms", "observed_at_ms"):
+                limit = 599 if field == "status" else 10**12
+                if _count(observation.get(field), limit):
+                    selected[field] = observation[field]
+            result["health_observations"].append(selected)
+    if safe_stage(value.get("failure_stage")) in STAGES:
+        result["failure_stage"] = safe_stage(value["failure_stage"])
+    if isinstance(value.get("cleanup_errors"), list):
+        result["cleanup_errors"] = [safe_error_type(error) for error in value["cleanup_errors"][:32]]
+    if value.get("failure_class") is not None:
+        result["failure_class"] = safe_error_type(value["failure_class"])
+    if value.get("coverage") in {"DIAGNOSTIC_EVENTS_CAPTURED", "NO_MATCHING_TRACE", "NO_PROCESS_OBSERVED"}:
+        result["coverage"] = value["coverage"]
+    return result
+
+
+def sanitize_managed_result(value):
+    try:
+        return _sanitize_managed_result(value)
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
+        return {"status": "FAIL", "error_type": "InvalidManagedResult", "reasons": ["DIAGNOSTIC_INVALID"]}
+
+
+def _sanitize_managed_result(value):
+    """Strict transport projection, preserving the original acceptance fields."""
+    invalid = {"status": "FAIL", "error_type": "InvalidManagedResult", "reasons": ["DIAGNOSTIC_INVALID"]}
+    if not isinstance(value, dict) or value.get("mode") not in {"unknown", "lifecycle", "editor"} or value.get("status") not in {"PASS", "FAIL", "actualBlocked"}:
+        return invalid
+    result = {"mode": value["mode"], "status": value["status"]}
+    if value.get("reasons") == ["DIAGNOSTIC_INVALID"]:
+        result["reasons"] = ["DIAGNOSTIC_INVALID"]
+    for field in PASS_FIELDS:
+        if value.get(field) == "PASS":
+            result[field] = "PASS"
+    for field in ("java_major", "managed_jvm_launches", "retained_root_cleanup_pending", "warm_library_count"):
+        if _count(value.get(field), 100000):
+            result[field] = value[field]
+    if type(value.get("startup_seconds")) in (int, float) and 0 <= value["startup_seconds"] <= 1000 and math.isfinite(value["startup_seconds"]):
+        result["startup_seconds"] = value["startup_seconds"]
+    for field in ("stage", "blocked_stage"):
+        if value.get(field) in (*STAGES, "create_session_snapshot_upload", "proposal_upload", "apply", "replay"):
+            result[field] = value[field]
+    if "error_type" in value:
+        if not isinstance(value["error_type"], str):
+            return invalid
+        result["error_type"] = safe_error_type(value["error_type"])
+    if _count(value.get("http_status"), 599):
+        result["http_status"] = value["http_status"]
+    if value.get("finally_all_owned_resources_closed") in {"PASS", "UNCONFIRMED", "NOT_RUN"}:
+        result["finally_all_owned_resources_closed"] = value["finally_all_owned_resources_closed"]
+    errors = value.get("cleanup_errors", [])
+    if isinstance(errors, list):
+        result["cleanup_errors"] = [e if isinstance(e, str) and e in CLEANUP_REASONS else safe_error_type(e) for e in errors[:32]]
+    try:
+        cycles = value.get("cycles", [])
+        if not isinstance(cycles, list):
+            return invalid
+        result["cycles"] = []
+        for cycle in cycles[:2]:
+            if not isinstance(cycle, dict):
+                return invalid
+            selected = {"cycle": len(result["cycles"]) + 1}
+            if cycle.get("stage") in STAGES:
+                selected["stage"] = cycle["stage"]
+            if cycle.get("status") in {"PASS", "FAIL", "actualBlocked"}:
+                selected["status"] = cycle["status"]
+            if cycle.get("cleanup") in {"PASS", "NOT_STARTED", "UNCONFIRMED"}:
+                selected["cleanup"] = cycle["cleanup"]
+            selected["stages"] = {stage: cycle.get("stages", {}).get(stage, "NOT_RUN")
+                if cycle.get("stages", {}).get(stage) in {"PASS", "FAIL", "NOT_RUN"} else "NOT_RUN" for stage in STAGES}
+            if "diagnostic" in cycle:
+                selected["diagnostic"] = safe_diagnostic(cycle["diagnostic"])
+            result["cycles"].append(selected)
+    except (ValueError, TypeError, KeyError, AttributeError):
+        return invalid
+    return result
+
+
+def parse_managed_result(raw):
+    def unique_pairs(pairs):
+        selected = {}
+        for key, value in pairs:
+            if key in selected:
+                raise ValueError("Duplicate structured field")
+            selected[key] = value
+        return selected
+    if not isinstance(raw, str) or len(raw) > MAX_RESULT_BYTES or len(raw.encode("utf-8", "replace")) > MAX_RESULT_BYTES:
+        return sanitize_managed_result(None)
+    try:
+        return sanitize_managed_result(json.loads(raw, object_pairs_hook=unique_pairs,
+            parse_constant=lambda _: (_ for _ in ()).throw(ValueError())))
+    except (ValueError, RecursionError):
+        return sanitize_managed_result(None)
 
 
 def cache_home():
@@ -116,9 +293,11 @@ def warm_dependencies(data_root, report):
 async def assert_closed(service, urls):
     from urllib.parse import urlsplit
     process = service._process
-    assert service.state == "closed" and not process.alive
-    assert process.returncode is not None and process.state == "closed"
-    assert service._lease.file is None
+    assert service.state == "closed"
+    if process is not None:
+        assert not process.alive
+        assert process.returncode is not None and process.state == "closed"
+    assert service._lease is None or service._lease.file is None
     for url in urls:
         port = urlsplit(url).port
         try:
@@ -246,6 +425,8 @@ async def real_cycle(root, directory, mode, report, spawns):
     from nonebot_plugin_onebot_luckperms.standalone.process import check_java_version
     from nonebot_plugin_onebot_luckperms.editor.sessions import get_editor_manager
 
+    report["stage"] = "provision"
+    report["cycles"] = []
     java = os.environ.get("OBLP_MANAGED_TEST_JAVA", "java")
     report["java_major"] = await check_java_version(java)
     data = directory / "managed"
@@ -268,7 +449,35 @@ async def real_cycle(root, directory, mode, report, spawns):
                                    oblp_standalone_cache_dir=str(cache), oblp_standalone_data_dir=str(data),
                                    oblp_java_command=java, oblp_standalone_startup_timeout=180,
                                    oblp_standalone_shutdown_timeout=3, oblp_editor_timeout=45)
+    from nonebot_plugin_onebot_luckperms.standalone import runtime
+    diagnostics = diagnostics_helper()
     services = []
+    original_factory = root._create_startup_service
+    current = None
+    primary = None
+
+    def capture_owner():
+        nonlocal current
+        service = original_factory()  # Real pure constructor; no production replacement.
+        if service is not None:
+            evidence = {}
+            current = {"cycle": len(services) + 1, "stage": "provision", "status": "FAIL",
+                       "stages": dict.fromkeys(STAGES, "NOT_RUN"), "cleanup": "UNCONFIRMED"}
+            services.append((service, evidence, current))  # Capture BEFORE start/publication/class swap.
+            report["cycles"].append(current)
+            service.__class__ = diagnostics.observed_standalone_class(runtime, evidence)
+        return service
+
+    def stage(name):
+        report["stage"] = name
+        if current is not None:
+            current["stage"] = name
+
+    def passed(name):
+        if current is not None:
+            current["stages"][name] = "PASS"
+
+    root._create_startup_service = capture_owner
     try:
         before = len(spawns)
         started = time.monotonic()
@@ -276,7 +485,8 @@ async def real_cycle(root, directory, mode, report, spawns):
         # 180s JVM readiness budget. Cleanup is awaited separately, not killed.
         await asyncio.wait_for(root._init(), 450)
         service = root._service
-        services.append(service)
+        passed("provision")
+        stage("startup")
         assert root._initialized and root.get_backend() is not None
         manager = get_editor_manager()
         assert manager is not None
@@ -294,64 +504,102 @@ async def real_cycle(root, directory, mode, report, spawns):
         await service.start()
         assert root._service is service and service._process is process and len(spawns) == before + 2
         report["repeated_start_no_extra_process"] = "PASS"
+        passed("startup")
+        stage("behavior")
         if mode == "editor":
             await manual_editor(root.get_backend(), manager.bridge, report)
         else:
             await permission_cycle(root.get_backend(), service, report)
+        passed("behavior")
+        stage("shutdown")
         await root._shutdown()
         await root._shutdown()
         assert root.get_backend() is None and get_editor_manager() is None
         assert root._service is None and not root._initialized
         await assert_closed(service, urls)
         report["shutdown_publication_clear_pid_reaped_ports_closed"] = "PASS"
+        passed("shutdown")
+        current["status"] = "PASS"
         if mode == "lifecycle":
             # Provisioning and readiness have independent budgets.
+            stage("restart")
             await asyncio.wait_for(root._init(), 450)
             restarted = root._service
-            services.append(restarted)
+            passed("provision")
+            passed("startup")
+            stage("restart")
             assert restarted is not service and restarted._process.pid != process.pid
             assert len(spawns) == before + 4
             restart_urls = (restarted.rest_url, restarted.bridge_url)
+            passed("restart")
+            stage("shutdown")
             await root._shutdown()
             await root._shutdown()
             await assert_closed(restarted, restart_urls)
             assert len(spawns) == before + 4
             report["second_owned_cycle_no_extra_process"] = "PASS"
-        report["managed_jvm_launches"] = sum("-jar" in argv for argv in spawns)
+            passed("shutdown")
+            current["status"] = "PASS"
+    except BaseException as error:
+        primary = error
+        if current is not None:
+            evidence = services[-1][1]
+            fallback = evidence.get("phase", report["stage"]) if report["stage"] in {"provision", "restart"} else report["stage"]
+            failed_stage = safe_stage(evidence.get("failure_stage", fallback))
+            stage(failed_stage if failed_stage in STAGES else report["stage"])
+            if current["stage"] == "startup":
+                passed("provision")
+            current["stages"][current["stage"]] = "FAIL"
+            current["status"] = report.get("status", "FAIL") if report.get("status") == "actualBlocked" else "FAIL"
+        raise
     finally:
-        # Shutdown root even when init fails; then independently close every
-        # captured owner. A failing closer must not bypass the other closers.
+        # Preserve the primary error/cancel while attempting EVERY allocated owner,
+        # even when root never publishes it. Cleanup evidence is independent.
         errors = []
         try:
-            await root._shutdown()
-        except BaseException as error:
-            errors.append(type(error).__name__)
-        for service in services:
             try:
-                captured_urls = (service._rest_url, service._bridge_url)
-                await service.close()
-                assert not service._process.alive and service._process.returncode is not None
-                if all(captured_urls):
-                    await assert_closed(service, captured_urls)
+                await root._shutdown()
             except BaseException as error:
-                errors.append(type(error).__name__)
-        retained = {task for task in root._cleanup_tasks if not task.done()}
-        if retained:
-            _, pending = await asyncio.wait(retained, timeout=10)
-            if pending:
-                errors.append("retained_root_cleanup_not_settled")
-        failed_cleanup = [task for task in root._cleanup_tasks
-                          if task.done() and (task.cancelled() or task.exception() is not None)]
-        if failed_cleanup:
-            errors.append("retained_root_cleanup_failed")
-        report["retained_root_cleanup_pending"] = sum(not task.done() for task in root._cleanup_tasks)
-        if not errors:
-            assert root.get_backend() is None and get_editor_manager() is None and root._service is None
-            report["finally_all_owned_resources_closed"] = ("PASS" if services else
-                "NOT_VERIFIED: startup failed before owner publication; root cleanup settled only")
-        if errors:
-            report["cleanup_errors"] = errors
-            raise RuntimeError("Owned managed resource cleanup failed")
+                errors.append(safe_error_type(error))
+            for service, evidence, cycle in services:
+                try:
+                    captured_urls = (service._rest_url, service._bridge_url)
+                    await service.close()
+                    await assert_closed(service, tuple(url for url in captured_urls if url))
+                    cycle["cleanup"] = "NOT_STARTED" if service._process is None else "PASS"
+                    cycle["stages"]["cleanup"] = "PASS"
+                except BaseException as error:
+                    errors.append(safe_error_type(error))
+                    cycle["stages"]["cleanup"] = "FAIL"
+                    cycle["cleanup"] = "UNCONFIRMED"
+                errors.extend(safe_error_type(error) for error in evidence.get("cleanup_errors", [])[:32])
+                try:
+                    cycle["diagnostic"] = diagnostics.snapshot(evidence)
+                except BaseException as error:
+                    errors.append(safe_error_type(error))
+                    cycle["diagnostic"] = {"failure_class": safe_error_type(error), "coverage": "NO_PROCESS_OBSERVED"}
+                    report["reasons"] = ["DIAGNOSTIC_INVALID"]
+            retained = {task for task in root._cleanup_tasks if not task.done()}
+            if retained:
+                _, pending = await asyncio.wait(retained, timeout=10)
+                if pending:
+                    errors.append("retained_root_cleanup_not_settled")
+            if any(task.done() and (task.cancelled() or task.exception() is not None) for task in root._cleanup_tasks):
+                errors.append("retained_root_cleanup_failed")
+            report["retained_root_cleanup_pending"] = sum(not task.done() for task in root._cleanup_tasks)
+            try:
+                assert root.get_backend() is None and get_editor_manager() is None and root._service is None
+            except BaseException as error:
+                errors.append(safe_error_type(error))
+            report["managed_jvm_launches"] = sum("-jar" in argv for argv in spawns)
+            report["finally_all_owned_resources_closed"] = "UNCONFIRMED" if errors else "PASS" if services else "NOT_RUN"
+            if errors:
+                report["cleanup_errors"] = errors
+                if primary is None:
+                    stage("cleanup")
+                    raise RuntimeError("Owned managed resource cleanup failed")
+        finally:
+            root._create_startup_service = original_factory
 
 
 async def unknown_version(root, directory, report, spawns):
@@ -393,7 +641,7 @@ def worker(mode):
     assert len(token) == 32 and all(c in "0123456789abcdef" for c in token)
     assert marker.is_file() and marker.stat().st_size == 32 and marker.read_text("ascii") == token, "worker requires exact private parent marker"
     root = bootstrap(directory)
-    report = {"mode": mode, "status": "PASS", "isolated_root": str(directory)}
+    report = {"mode": mode, "status": "PASS", "stage": "provision"}
     spawns = []
     def audit(event, arguments):
         if event == "subprocess.Popen":
@@ -413,8 +661,9 @@ def worker(mode):
     except BaseException as error:
         if report["status"] != "actualBlocked":
             report["status"] = "FAIL"
-        report["error_type"] = type(error).__name__
+        report["error_type"] = safe_error_type(error)
         # Never dump exceptions/tracebacks containing HTTP payloads or credentials.
+    report = sanitize_managed_result(report)
     print(RESULT_PREFIX + json.dumps(report, ensure_ascii=True))
     return 0 if report["status"] == "PASS" else 1
 
