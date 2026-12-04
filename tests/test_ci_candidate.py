@@ -73,6 +73,15 @@ def test_discovery_fail_never_reads_old_stage(tmp_path, monkeypatch):
     assert not (tmp_path/'cache').exists()
 
 
+def test_phase_latest_discovery_failure_is_actual_stage(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci.compatibility(), 'candidate_helper', lambda: ci)
+    monkeypatch.setattr(ci, 'discover_latest', lambda: (_ for _ in ()).throw(ValueError('discovery failure')))
+    assert ci.main(['--phase', 'prepare', '--cache', str(tmp_path / 'cache'), '--output', str(tmp_path / 'out')]) == 1
+    report = json.loads((tmp_path / 'out/results.json').read_text())
+    assert report['stage'] == 'DISCOVERY' and report['stages']['DISCOVERY'] == 'FAIL'
+    assert report['stages']['PREPARE'] == 'NOT_RUN'
+
+
 def test_unknown_reaches_compile_and_reports_abi_error(tmp_path, monkeypatch):
     monkeypatch.setattr(ci,'discover_latest',lambda:snapshot())
     calls=[]
@@ -104,6 +113,55 @@ def test_health_real_transport_strict_candidate():
     assert asyncio.run(ci.candidate_health(client,'5.5.94'))['healthy']
     assert client._contract==('2','trust_realtime')
     with pytest.raises(ValueError): asyncio.run(ci.candidate_health(client,'5.5.93'))
+
+
+def test_latest_phase_handoff_one_discovery_one_build_and_raw_runtime(tmp_path, monkeypatch):
+    c = ci.compatibility()
+    monkeypatch.setattr(c, 'candidate_helper', lambda: ci)
+    calls = []
+    def discovery():
+        calls.append('discovery')
+        return snapshot()
+    monkeypatch.setattr(ci, 'discover_latest', discovery)
+    def prepare(cache, snap):
+        calls.append('prepare')
+        path = cache / 'ci-candidate-offline'
+        path.mkdir(parents=True)
+        (path / 'official.jar').write_bytes(b'fixed official')
+        (path / 'candidate.json').write_text(json.dumps({'snapshot': asdict(snap), 'spec': {'version': snap.version}}))
+        return path, type('Spec', (), {'version': snap.version})(), {}
+    monkeypatch.setattr(ci, 'prepare_candidate', prepare)
+    monkeypatch.setattr(ci, 'read_candidate', lambda path, cache, **k: type('Spec', (), {'version': '5.5.94'})())
+    def build(prepared, output, version):
+        calls.append('build')
+        fresh = output / ('editor-bridge-1.0.0-lp-' + version + '.jar')
+        fresh.write_bytes(b'fresh')
+        items = [dict(suite=s, checks=2, exit_code=0, result='PASS', stdout=['PASS 2 checks']) for s in c.SUITES]
+        (output / 'java-suites.json').write_text(json.dumps(items))
+        for name in ('official-abi-refs.txt', 'test-results.txt', 'production-javap.txt'):
+            (output / name).write_text('nonempty raw fixture')
+        data = json.loads((prepared / 'candidate.json').read_text())
+        data['bridge_sha256'] = c.digest(fresh)
+        (prepared / 'candidate.json').write_text(json.dumps(data))
+        return fresh, {'sha256': c.digest(fresh)}
+    monkeypatch.setattr(ci, 'build_candidate', build)
+    def runtime(version, prepared, output, fresh, candidate=None):
+        calls.append('runtime')
+        assert version == '5.5.94' and candidate == prepared / 'candidate.json'
+        report = dict(status='PASS', stages={s: 'PASS' for s in ('STARTUP', 'BEHAVIOR', 'CLEANUP')},
+                      owned_pid_reaped_ports_closed='PASS', expiry_and_context_raw_readback='PASS',
+                      tested_bridge={'sha256': c.digest(fresh)})
+        (output / 'fresh-runtime.json').write_text(json.dumps(report))
+        return report
+    monkeypatch.setattr(c, 'run_runtime', runtime)
+    base = ['--version', 'latest', '--cache', str(tmp_path / 'cache'), '--output', str(tmp_path / 'out')]
+    for phase in ('prepare', 'build', 'runtimefresh', 'finalize'):
+        assert ci.main(base + ['--phase', phase]) == 0
+    report = json.loads((tmp_path / 'out/results.json').read_text())
+    assert calls == ['discovery', 'prepare', 'build', 'runtime']
+    assert report['status'] == 'PASS' and report['version'] == '5.5.94'
+    assert report['bundled_smoke']['status'] == 'NOT_APPLICABLE'
+    assert all(report['stages'][s] == 'PASS' for s in ci.STAGES)
 
 
 def test_manifest_pin_mismatch(tmp_path):

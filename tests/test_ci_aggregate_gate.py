@@ -12,19 +12,20 @@ def workflow(name):
 
 @pytest.mark.parametrize('source', ['success', 'failure', 'cancelled', 'skipped'])
 @pytest.mark.parametrize('compatibility', ['success', 'failure', 'cancelled', 'skipped'])
-def test_aggregate_accepts_only_both_success(source, compatibility):
+@pytest.mark.parametrize('integration', ['success', 'failure', 'cancelled', 'skipped'])
+def test_aggregate_accepts_only_all_success(source, compatibility, integration):
     config = workflow('test.yml')
     aggregate = config['jobs']['results']
-    assert aggregate['needs'] == ['test', 'compatibility']
+    assert aggregate['needs'] == ['test', 'compatibility', 'integration']
     assert aggregate['if'] == '${{ always() }}'
     command = aggregate['steps'][0]['run']
     # Interpret the actual simple shell gate portably, not a source substring
     # asserting that some unrelated mention of success exists.
     lines = [line.strip() for line in command.splitlines() if line.strip()]
-    assert lines == ['test "$MATRIX_RESULT" = success', 'test "$COMPATIBILITY_RESULT" = success']
-    values = {'$MATRIX_RESULT': source, '$COMPATIBILITY_RESULT': compatibility}
+    assert lines == ['test "$MATRIX_RESULT" = success', 'test "$COMPATIBILITY_RESULT" = success', 'test "$INTEGRATION_RESULT" = success']
+    values = {'$MATRIX_RESULT': source, '$COMPATIBILITY_RESULT': compatibility, '$INTEGRATION_RESULT': integration}
     accepted = all(values[line.split('"')[1]] == line.rsplit(' ', 1)[1] for line in lines)
-    assert accepted is (source == compatibility == 'success')
+    assert accepted is (source == compatibility == integration == 'success')
 
 
 def test_supported_matrix_is_part_of_same_test_workflow():
@@ -38,9 +39,11 @@ def test_supported_matrix_is_part_of_same_test_workflow():
     assert compat['strategy']['max-parallel'] == 2
     assert not compat.get('continue-on-error', False)
     assert compat['strategy']['fail-fast'] is False
-    execution = next(step for step in compat['steps'] if 'scripts/ci-compatibility.py --version' in step.get('run', ''))
-    assert "--version '${{ matrix.lp }}'" in execution['run']
-    assert 'latest-compatible' not in execution['run']
+    executions = [step for step in compat['steps'] if 'scripts/ci-compatibility.py --phase' in step.get('run', '')]
+    assert [step['run'].split('--phase ', 1)[1].split()[0] for step in executions] == ['prepare', 'build', 'runtimefresh', 'runtimebundled', 'finalize']
+    assert all("--version '${{ matrix.lp }}'" in step['run'] for step in executions)
+    assert all('latest-compatible' not in step['run'] for step in executions)
+    assert executions[3]['if'] == "matrix.lp != 'latest'"
     aggregate = workflow('compatibility.yml')['jobs']['results']
     assert aggregate['if'] == '${{ always() }}'
     assert aggregate['needs'] == ['compatibility']

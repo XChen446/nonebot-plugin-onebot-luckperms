@@ -2,7 +2,7 @@
 
 Only the index, selected manifest and selected gzip layer are requested. All
 three raw digests and the selected regular-file digest are independently checked.
-HTTP failures (including 429) stop immediately: there is no implicit retry.
+Transient GET failures use a shared, bounded read retry budget.
 """
 from __future__ import annotations
 
@@ -17,6 +17,8 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
+
+from .retry import ReadRetryBudgetAsync, ReadRetryExhausted, RETRY_STATUSES
 
 from .versions import (
     ArtifactPin, ALLOWED_BLOB_HOSTS, MAX_LAYER_BYTES, MAX_ARTIFACT_BYTES, MAX_TAR_BYTES,
@@ -118,15 +120,26 @@ def _url(url: str, *, blob: bool) -> str:
         raise ArtifactError("unapproved artifact URL") from None
 
 
-async def _response(session, url, *, token=None, blob=False):
+async def _response(session, url, *, token=None, blob=False, operation=None):
+    operation = operation or ReadRetryBudgetAsync().operation()
     # No automatic redirects: do not rely on library authorization stripping.
-    authorization = token
+    authorization = None if operation.authorization_stripped else token
     for hop in range(4):
         host = _url(url, blob=blob)
         headers = {"Accept-Encoding": "identity", "Accept": ", ".join(sorted(_INDEX_TYPES | _MANIFEST_TYPES))}
         if authorization is not None and host == "ghcr.io":
             headers["Authorization"] = "Bearer " + authorization
-        response = await session.get(url, headers=headers, allow_redirects=False, ssl=True)
+        while True:
+            operation.budget.request()
+            response = await session.get(url, headers=headers, allow_redirects=False, ssl=True)
+            if response.status not in RETRY_STATUSES:
+                break
+            status, after = response.status, response.headers.get("Retry-After")
+            response.close()
+            try:
+                await operation.retry(status=status, retry_after=after)
+            except ReadRetryExhausted as exc:
+                raise ArtifactError(f"artifact HTTP status {status}; {exc}") from None
         if response.status in (301, 302, 303, 307, 308):
             location = response.headers.get("Location")
             response.close()
@@ -135,6 +148,7 @@ async def _response(session, url, *, token=None, blob=False):
             target = urljoin(url, location)
             if _url(target, blob=True) != host:
                 authorization = None  # Never restore after any host crossing.
+                operation.authorization_stripped = True
             url = target
             continue
         if response.status != 200:
@@ -148,19 +162,45 @@ async def _response(session, url, *, token=None, blob=False):
     raise ArtifactError("artifact redirect limit")
 
 
-async def _bytes(session, url, *, token=None, limit=_MAX_METADATA):
-    response = await _response(session, url, token=token)
-    try:
-        if response.content_length is not None and response.content_length > limit:
-            raise ArtifactError("metadata size limit exceeded")
-        result = bytearray()
-        async for chunk in response.content.iter_chunked(_CHUNK):
-            if len(result) + len(chunk) > limit:
+async def _bytes(session, url, *, token=None, limit=_MAX_METADATA, budget=None):
+    budget = budget or ReadRetryBudgetAsync()
+    async def read(operation):
+        response = await _response(session, url, token=token, operation=operation)
+        try:
+            if response.content_length is not None and response.content_length > limit:
                 raise ArtifactError("metadata size limit exceeded")
-            result.extend(chunk)
-        return bytes(result)
-    finally:
-        response.close()
+            result = bytearray()
+            async for chunk in response.content.iter_chunked(_CHUNK):
+                if len(result) + len(chunk) > limit:
+                    raise ArtifactError("metadata size limit exceeded")
+                result.extend(chunk)
+            return bytes(result)
+        finally:
+            response.close()
+    return await budget.run(read)
+
+
+async def _blob(session, url, pin, layer, *, token, budget):
+    async def read(operation):
+        response = await _response(session, url, token=token, blob=True, operation=operation)
+        try:
+            if response.content_length is not None and response.content_length != pin.compressed_size:
+                raise ArtifactError("layer content size mismatch")
+            count, digest = 0, hashlib.sha256()
+            # Every full-body retry truncates the invocation-owned unique temp;
+            # never append/resume or reuse the partial digest state.
+            with layer.open("wb") as output:
+                async for chunk in response.content.iter_chunked(_CHUNK):
+                    count += len(chunk)
+                    if count > pin.compressed_size:
+                        raise ArtifactError("layer size limit exceeded")
+                    output.write(chunk)
+                    digest.update(chunk)
+            if count != pin.compressed_size or "sha256:" + digest.hexdigest() != pin.layer_digest:
+                raise ArtifactError("layer digest or size mismatch")
+        finally:
+            response.close()
+    await budget.run(read)
 
 
 class _Tar:
@@ -280,7 +320,7 @@ async def _extract(layer, pin, destination):
             raise ArtifactError("invalid gzip layer") from None
 
 
-async def _download(pin, destination):
+async def _download(pin, destination, budget):
     # Same-volume unique attempts, removed only by this invocation.
     layer_fd = jar_fd = -1
     layer = jar = None
@@ -288,13 +328,16 @@ async def _download(pin, destination):
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         layer_fd, layer_name = tempfile.mkstemp(prefix=".layer-", dir=destination.parent)
         layer = Path(layer_name)
+        os.close(layer_fd)
+        layer_fd = -1
         jar_fd, jar_name = tempfile.mkstemp(prefix=".jar-", dir=destination.parent)
         jar = Path(jar_name)
         os.close(jar_fd)
         jar_fd = -1
         async with aiohttp.ClientSession(auto_decompress=False, trust_env=False,
                                          timeout=aiohttp.ClientTimeout(total=None)) as session:
-            raw = await _bytes(session, "https://ghcr.io/token?service=ghcr.io&scope=repository:" + pin.repository + ":pull", limit=64 * 1024)
+            session._retry_connection = False
+            raw = await _bytes(session, "https://ghcr.io/token?service=ghcr.io&scope=repository:" + pin.repository + ":pull", limit=64 * 1024, budget=budget)
             try:
                 obj = json.loads(raw, object_pairs_hook=_pairs)
                 token = obj.get("token", obj.get("access_token"))
@@ -303,7 +346,7 @@ async def _download(pin, destination):
             except (ValueError, AttributeError, UnicodeError):
                 raise ArtifactError("invalid anonymous registry token") from None
             base = "https://ghcr.io/v2/" + pin.repository
-            index_raw = await _bytes(session, base + "/manifests/" + pin.index_digest, token=token)
+            index_raw = await _bytes(session, base + "/manifests/" + pin.index_digest, token=token, budget=budget)
             _digest(index_raw, pin.index_digest)
             index = _object(index_raw)
             if index.get("mediaType") not in _INDEX_TYPES:
@@ -311,7 +354,7 @@ async def _download(pin, destination):
             child = _descriptor(index.get("manifests"), pin.manifest_digest, _MANIFEST_TYPES)
             if child["size"] > _MAX_METADATA:
                 raise ArtifactError("manifest size limit exceeded")
-            manifest_raw = await _bytes(session, base + "/manifests/" + pin.manifest_digest, token=token, limit=child["size"])
+            manifest_raw = await _bytes(session, base + "/manifests/" + pin.manifest_digest, token=token, limit=child["size"], budget=budget)
             if len(manifest_raw) != child["size"]:
                 raise ArtifactError("manifest descriptor size mismatch")
             _digest(manifest_raw, pin.manifest_digest)
@@ -321,25 +364,12 @@ async def _download(pin, destination):
             descriptor = _descriptor(manifest.get("layers"), pin.layer_digest, _LAYER_TYPES)
             if descriptor["size"] != pin.compressed_size:
                 raise ArtifactError("layer descriptor size mismatch")
-            response = await _response(session, base + "/blobs/" + pin.layer_digest, token=token, blob=True)
-            try:
-                if response.content_length is not None and response.content_length != pin.compressed_size:
-                    raise ArtifactError("layer content size mismatch")
-                count, digest = 0, hashlib.sha256()
-                with os.fdopen(layer_fd, "wb") as output:
-                    layer_fd = -1
-                    async for chunk in response.content.iter_chunked(_CHUNK):
-                        count += len(chunk)
-                        if count > pin.compressed_size:
-                            raise ArtifactError("layer size limit exceeded")
-                        output.write(chunk)
-                        digest.update(chunk)
-                if count != pin.compressed_size or "sha256:" + digest.hexdigest() != pin.layer_digest:
-                    raise ArtifactError("layer digest or size mismatch")
-            finally:
-                response.close()
+            await _blob(session, base + "/blobs/" + pin.layer_digest, pin, layer,
+                        token=token, budget=budget)
             await _extract(layer, pin, jar)
             os.replace(jar, destination)
+    except ReadRetryExhausted as exc:
+        raise ArtifactError(str(exc)) from None
     except (aiohttp.ClientError, OSError) as exc:
         raise ArtifactError("artifact transport or filesystem failure") from exc
     finally:
@@ -365,5 +395,6 @@ async def download_artifact(pin: ArtifactPin, destination: Path, *, timeout: flo
     if not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
         raise ValueError("artifact timeout must be within (0, 3600]")
     destination = Path(destination)
-    await asyncio.wait_for(_download(pin, destination), timeout=timeout)
+    budget = ReadRetryBudgetAsync(timeout=timeout)
+    await asyncio.wait_for(_download(pin, destination, budget), timeout=budget.remaining)
     return destination

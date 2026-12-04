@@ -147,6 +147,10 @@ See validation status for executed checks and the outstanding real-server accept
 
 See implementation contract and [official OpenAPI](https://github.com/LuckPerms/rest-api/blob/main/src/main/resources/luckperms-openapi.yml).
 
+## 有界退避与共享冷却
+
+只读 metadata/OCI GET 使用最多4次尝试、32次链请求、120秒内的有界退避，遵守 Retry-After。功能集成共享预算与冷却；未知上传、apply、trust 和权限写入不重放，压力测试仍遇429停止。当前不证明公共部署的POST429拒绝语义，详见退避验收及上游证据。
+
 ## License
 
 MIT

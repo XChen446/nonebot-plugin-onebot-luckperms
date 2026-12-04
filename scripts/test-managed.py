@@ -45,8 +45,14 @@ def child_environment(directory):
         "PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "JAVA_HOME",
         "OBLP_MANAGED_INTEGRATION_ALLOW_WRITES", "OBLP_REQUIRE_REAL_TESTS",
         "OBLP_MANAGED_TEST_CACHE", "OBLP_MANAGED_TEST_LIBS", "OBLP_MANAGED_TEST_JAVA",
+        "OBLP_PUBLIC_RUN_ROOT", "OBLP_PUBLIC_RUN_TOKEN", "OBLP_PUBLIC_RUN_STATE",
     }}
-    env.update({"HOME": str(directory), "USERPROFILE": str(directory),
+    token = uuid4().hex
+    marker = directory / ".managed-test-owner"
+    marker.write_text(token, encoding="ascii")
+    env.update({"OBLP_MANAGED_WORKER_ROOT": str(directory.resolve()),
+                "OBLP_MANAGED_WORKER_TOKEN": token,
+                "HOME": str(directory), "USERPROFILE": str(directory),
                 "TEMP": str(directory), "TMP": str(directory),
                 "XDG_DATA_HOME": str(directory / "localstore-data"),
                 "XDG_CONFIG_HOME": str(directory / "localstore-config"),
@@ -376,7 +382,16 @@ async def unknown_version(root, directory, report, spawns):
 def worker(mode):
     authorized()
     directory = Path.cwd().resolve()
-    assert directory.is_relative_to(cache_home().resolve()), "worker cwd must be an isolated test-cache root"
+    expected = os.environ.get("OBLP_MANAGED_WORKER_ROOT")
+    assert expected and directory == Path(expected).resolve(), "worker cwd must equal its explicit parent-owned private root"
+    assert directory.name.startswith("managed-"), "worker root must be a freshly allocated managed test directory"
+    assert all(not p.is_symlink() and not getattr(p, "is_junction", lambda: False)()
+               for p in (directory, *directory.parents)), "worker root must not traverse links"
+    marker = directory / ".managed-test-owner"
+    assert not marker.is_symlink(), "worker marker must not be a link"
+    token = os.environ.get("OBLP_MANAGED_WORKER_TOKEN", "")
+    assert len(token) == 32 and all(c in "0123456789abcdef" for c in token)
+    assert marker.is_file() and marker.stat().st_size == 32 and marker.read_text("ascii") == token, "worker requires exact private parent marker"
     root = bootstrap(directory)
     report = {"mode": mode, "status": "PASS", "isolated_root": str(directory)}
     spawns = []

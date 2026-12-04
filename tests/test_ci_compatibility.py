@@ -119,6 +119,14 @@ def test_worker_rejects_arbitrary_cwd_before_bootstrap(tmp_path, monkeypatch):
     assert not (tmp_path / "result.json").exists() and not (tmp_path / "managed").exists()
 
 
+def test_runtime_uses_private_copy_for_persistent_cache_locks():
+    source = (ROOT / 'scripts/ci-compatibility.py').read_text()
+    assert "private_artifacts = directory / 'artifacts'" in source
+    assert 'shutil.copytree(cache / \'artifacts\', private_artifacts)' in source
+    assert 'oblp_standalone_cache_dir=str(private_artifacts)' in source
+    assert 'oblp_standalone_cache_dir=str(cache / "artifacts")' not in source
+
+
 def test_posix_child_home_does_not_recompute_owner_root(tmp_path, monkeypatch):
     directory = tmp_path / "ci-runtime-test"
     directory.mkdir()
@@ -143,6 +151,127 @@ def test_all_closers_attempted_after_first_failure():
                 raise RuntimeError("injected")
     errors = asyncio.run(ci.close_all([Closer("bridge", True), Closer("client", True), Closer("owner")]))
     assert called == ["bridge", "client", "owner"] and errors == ["RuntimeError", "RuntimeError"]
+
+
+def fake_suites(output):
+    output.mkdir(parents=True, exist_ok=True)
+    items = [dict(suite=s, checks=2, exit_code=0, result='PASS', stdout=['PASS 2 checks']) for s in ci.SUITES]
+    (output / 'java-suites.json').write_text(json.dumps(items))
+    (output / 'official-abi-refs.txt').write_text('Method|official|exact|()V')
+    return items
+
+
+@pytest.mark.parametrize('fault', ['missing', 'zero', 'nonzero', 'raw_missing', 'duplicate'])
+def test_six_suite_evidence_fail_closed(tmp_path, fault):
+    items = fake_suites(tmp_path)
+    if fault == 'missing': items.pop()
+    elif fault == 'zero': items[0].update(checks=0, stdout=['PASS 0 checks'])
+    elif fault == 'nonzero': items[0]['exit_code'] = 1
+    elif fault == 'raw_missing': items[0]['stdout'] = ['not actually executed']
+    else: items[0]['stdout'].append('PASS 2 replay')
+    (tmp_path / 'java-suites.json').write_text(json.dumps(items))
+    with pytest.raises(ValueError): ci.suite_summary(tmp_path)
+
+
+def test_six_suite_abi_adds_actual_method_and_field_counts(tmp_path):
+    items = fake_suites(tmp_path)
+    items[3].update(checks=7, stdout=['PASS 5 exact official method/constructor refs + 2 field refs lp-5.5.93'])
+    (tmp_path / 'java-suites.json').write_text(json.dumps(items))
+    assert ci.suite_summary(tmp_path)[3]['checks'] == 7
+
+
+def phase_args(tmp_path, phase, version='5.5.93'):
+    return ['--phase', phase, '--version', version, '--cache', str(tmp_path / 'cache'), '--output', str(tmp_path / 'out')]
+
+
+def fake_phase_prepare(tmp_path, monkeypatch):
+    prepared = tmp_path / 'cache/lp-5.5.93'
+    def prepare(*args):
+        prepared.mkdir(parents=True)
+        (prepared / 'official.jar').write_bytes(b'official fixed bytes')
+        return prepared, {'offline': True}
+    monkeypatch.setattr(ci, 'prepare', prepare)
+    assert ci.main(phase_args(tmp_path, 'prepare')) == 0
+    return prepared
+
+
+def test_prepare_only_is_not_final_pass_and_no_build(tmp_path, monkeypatch):
+    fake_phase_prepare(tmp_path, monkeypatch)
+    report = json.loads((tmp_path / 'out/results.json').read_text())
+    assert report['status'] == 'INCOMPLETE' and report['stages']['COMPILE'] == 'NOT_RUN'
+    monkeypatch.setattr(ci, 'build', lambda *a: pytest.fail('premature build'))
+    assert ci.main(phase_args(tmp_path, 'finalize')) == 1
+
+
+@pytest.mark.parametrize('fault', ['input', 'state_sha', 'source', 'channel'])
+def test_phase_handoff_rejects_tampered_hash_before_execution(tmp_path, monkeypatch, fault):
+    prepared = fake_phase_prepare(tmp_path, monkeypatch)
+    path = tmp_path / 'out/phase-state.json'
+    env = json.loads(path.read_text())
+    if fault == 'input': (prepared / 'official.jar').write_bytes(b'wrong input')
+    elif fault == 'state_sha':
+        env['state']['report']['version'] = '5.5.15'
+        path.write_text(json.dumps(env))
+    elif fault == 'source': monkeypatch.setattr(ci, 'source_hashes', lambda: {'wrong': True})
+    monkeypatch.setattr(ci, 'build', lambda *a: pytest.fail('tampered phase executed'))
+    args = phase_args(tmp_path, 'build', '5.5.15' if fault == 'channel' else '5.5.93')
+    assert ci.main(args) == 1
+    assert json.loads((tmp_path / 'out/results.json').read_text())['status'] == 'FAIL'
+
+
+def test_phase_build_once_and_forged_runtime_pass_rejected(tmp_path, monkeypatch):
+    fake_phase_prepare(tmp_path, monkeypatch)
+    calls = []
+    def build(version, prepared, output):
+        calls.append('build')
+        fake_suites(output)
+        (output / ('editor-bridge-1.0.0-lp-' + version + '.jar')).write_bytes(b'fresh')
+        for name in ('test-results.txt', 'production-javap.txt'): (output / name).write_text('raw evidence')
+        return {'sha256': ci.digest(output / ('editor-bridge-1.0.0-lp-' + version + '.jar'))}
+    monkeypatch.setattr(ci, 'build', build)
+    assert ci.main(phase_args(tmp_path, 'build')) == 0
+    monkeypatch.setattr(ci, 'prepare', lambda *a: pytest.fail('rediscovery/prepare'))
+    monkeypatch.setattr(ci, 'run_runtime', lambda *a, **k: {'status': 'PASS', 'tested_bridge': {'sha256': 'fake'}})
+    assert ci.main(phase_args(tmp_path, 'runtimefresh')) == 1
+    assert calls == ['build']
+    assert json.loads((tmp_path / 'out/results.json').read_text())['status'] == 'FAIL'
+
+
+def test_mixed_native_log_and_legacy_console_do_not_mask_failure(tmp_path, monkeypatch):
+    import io
+    log = tmp_path / 'build.log'
+    log.write_bytes(b'OBLP_CI_STAGE=ABI\n' + 'javac 中文'.encode('gbk') + b'\n\xff')
+    text = ci.log_text(log)
+    assert 'OBLP_CI_STAGE=ABI' in text and '\ufffd' in text
+    raw = io.BytesIO()
+    legacy = io.TextIOWrapper(raw, encoding='gbk', errors='strict')
+    monkeypatch.setattr(ci.sys, 'stdout', legacy)
+    ci.safe_print(text + '\u05e2')
+    legacy.flush()
+    assert b'OBLP_CI_STAGE=ABI' in raw.getvalue() and b'\\u05e2' in raw.getvalue()
+
+
+@pytest.mark.parametrize('evidence', ['invalid_suites', 'mixed_log', 'unreadable_log'])
+def test_malformed_failure_evidence_preserves_original_failure_json(tmp_path, monkeypatch, evidence):
+    fake_phase_prepare(tmp_path, monkeypatch)
+    def fail(version, prepared, output):
+        (output / 'build.log').write_bytes(b'OBLP_CI_STAGE=ABI\n\xd3\xff')
+        if evidence == 'invalid_suites': (output / 'java-suites.json').write_bytes(b'\xff')
+        elif evidence == 'unreadable_log':
+            (output / 'build.log').unlink()
+            (output / 'build.log').mkdir()
+        raise RuntimeError('actual leaf exit=9')
+    monkeypatch.setattr(ci, 'build', fail)
+    assert ci.main(phase_args(tmp_path, 'build')) == 1
+    report = json.loads((tmp_path / 'out/results.json').read_text())
+    assert report['status'] == 'FAIL' and report['error_type'] == 'RuntimeError'
+    assert report['stages']['ABI' if evidence != 'unreadable_log' else 'COMPILE'] == 'FAIL'
+
+
+def test_build_environment_utf8_is_child_only(monkeypatch):
+    monkeypatch.delenv('PYTHONIOENCODING', raising=False)
+    assert ci.build_environment()['PYTHONIOENCODING'] == 'utf-8'
+    assert 'PYTHONIOENCODING' not in ci.os.environ
 
 
 def test_workflow_has_six_channels_and_always_evidence():

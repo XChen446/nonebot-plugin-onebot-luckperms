@@ -265,7 +265,9 @@ async def local_case(mode):
     try:
         async with aiohttp.ClientSession(trust_env=False, auto_decompress=False) as session:
             local = LocalSession(session, f"http://127.0.0.1:{port}")
-            wire = probe.Transport(local)
+            async def no_wait(_):
+                pass
+            wire = probe.Transport(local, budget=probe.ReadRetryBudgetAsync(sleep=no_wait, rng=lambda: 0))
             if mode == "redirect":
                 payload, _ = await wire.get("https://ghcr.io/start", token="test-token", blob=True)
                 assert payload == b"{}"
@@ -275,7 +277,7 @@ async def local_case(mode):
                 with pytest.raises(probe.ProbeError):
                     await wire.get("https://ghcr.io/start" if mode == "evil" else "https://ghcr.io/final",
                                    token="test-token", blob=True, limit=16)
-                assert len(seen) == 1
+                assert len(seen) == (4 if mode == "status" else 1)
     finally:
         await runner.cleanup()
 

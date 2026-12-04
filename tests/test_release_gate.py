@@ -25,12 +25,13 @@ PYTHON_JOBS = [f"python-matrix / source-and-wheel-py{python}-pydantic{major}" fo
 COMPAT_JOBS = [f"verified-luckperms-java-matrix / lp-{lp}-java-{java}"
                for lp in ("5.5.15", "5.5.93", "latest") for java in ("21", "25")]
 GATE = "source-wheel-and-verified-backend-gate"
+LOCAL_INTEGRATION = "required-owned-integration / owned-local-integration"
 
 
 def successful_jobs():
     return [{"id": index, "run_id": 123, "run_attempt": 1, "name": name,
              "status": "completed", "conclusion": "success"}
-            for index, name in enumerate(PYTHON_JOBS + COMPAT_JOBS + [GATE], 1)]
+            for index, name in enumerate(PYTHON_JOBS + COMPAT_JOBS + [GATE, LOCAL_INTEGRATION], 1)]
 
 
 def verify(monkeypatch, tmp_path, *, manual=False, change=None, tags=None, env_change=None,
@@ -200,7 +201,7 @@ def test_compatibility_matrix_and_wheel_gate():
         for java in compat["strategy"]["matrix"]["java"]
     }
     assert root_jobs["results"]["name"] == GATE
-    assert set(root_jobs["results"]["needs"]) == {"test", "compatibility"}
+    assert set(root_jobs["results"]["needs"]) == {"test", "compatibility", "integration"}
     assert 'test "$COMPATIBILITY_RESULT" = success' in root_jobs["results"]["steps"][0]["run"]
 
 
@@ -214,7 +215,7 @@ def test_manual_old_python_only_run_or_absent_gate_is_denied(monkeypatch, tmp_pa
 @pytest.mark.parametrize("manual", [False, True])
 def test_old_four_lp_cells_cannot_authorize_six_cell_gate(monkeypatch, tmp_path, manual):
     old_green = [job for job in successful_jobs() if '/ lp-latest-' not in job['name']]
-    assert len(old_green) == 7 + 4 + 1  # retain Python seven and root gate
+    assert len(old_green) == 7 + 4 + 2  # retain Python seven, root gate and required live gate
     with pytest.raises(AssertionError, match='missing or ambiguous required job'):
         verify(monkeypatch, tmp_path, manual=manual, jobs=old_green)
     assert not (tmp_path / 'output').exists()
@@ -229,7 +230,7 @@ def test_resolved_candidate_name_does_not_replace_literal_latest(monkeypatch, tm
         verify(monkeypatch, tmp_path, jobs=jobs)
 
 
-@pytest.mark.parametrize("name", PYTHON_JOBS + COMPAT_JOBS + [GATE])
+@pytest.mark.parametrize("name", PYTHON_JOBS + COMPAT_JOBS + [GATE, LOCAL_INTEGRATION])
 def test_every_required_job_must_exist(monkeypatch, tmp_path, name):
     with pytest.raises(AssertionError):
         verify(monkeypatch, tmp_path, jobs=[j for j in successful_jobs() if j["name"] != name])

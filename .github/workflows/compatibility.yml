@@ -42,10 +42,19 @@ jobs:
           python -m pip install --no-deps --no-build-isolation '.[test]'
       - name: Orchestrator failure and offline tests
         run: python -m pytest tests/test_ci_compatibility.py -q --junitxml=test-results/orchestrator.xml
-      - name: Prepare exact official channel snapshot, fresh build and private runtime
+      - name: Resolve and verify official artifacts
+        run: python scripts/ci-compatibility.py --phase prepare --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
+      - name: Compile exact profile and run six Java suites + ABI
         env:
           JAVA_TOOL_OPTIONS: '-Xmx256m -XX:ActiveProcessorCount=2'
-        run: python scripts/ci-compatibility.py --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
+        run: python scripts/ci-compatibility.py --phase build --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
+      - name: Real private runtime with fresh source bridge
+        run: python scripts/ci-compatibility.py --phase runtimefresh --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
+      - name: Independent approved bundled bridge runtime
+        if: matrix.lp != 'latest'
+        run: python scripts/ci-compatibility.py --phase runtimebundled --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
+      - name: Finalize all required phases from the same snapshot
+        run: python scripts/ci-compatibility.py --phase finalize --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
       # Job identity stays literal latest; results.json separately records the
       # resolved official snapshot, version, Java toolchain and artifact hashes.
       - name: Upload exact inputs, hashes, ABI and runtime evidence

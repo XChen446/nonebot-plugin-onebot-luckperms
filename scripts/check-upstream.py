@@ -148,43 +148,80 @@ def _url_host(value, allowed):
         raise ProbeError("unapproved_url") from None
 
 
-class Transport:
-    """Bounded, TLS-verified transport; no proxy/netrc credentials or retry."""
+def load_read_retry():
+    # Fixed trusted local module, bypass package __init__ and NoneBot entirely.
+    name = "_oblp_upstream_read_retry"
+    spec = importlib.util.spec_from_file_location(name, ROOT / "nonebot_plugin_onebot_luckperms/standalone/retry.py")
+    if spec is None or spec.loader is None:
+        raise ProbeError("local_retry_unavailable")
+    module = importlib.util.module_from_spec(spec)
+    previous = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = previous
+    return module
 
-    def __init__(self, session):
+
+_read_retry = load_read_retry()
+ReadRetryBudgetAsync = _read_retry.ReadRetryBudgetAsync
+
+
+class Transport:
+    """TLS-verified GET transport with one shared chain retry budget."""
+
+    def __init__(self, session, *, budget=None):
         self.session = session
+        self.budget = budget or ReadRetryBudgetAsync()
+        # aiohttp's implicit persistent-connection retry would evade accounting.
+        self.session._retry_connection = False
 
     async def get(self, url, *, token=None, blob=False, limit=MAX_METADATA):
-        allowed = {"ghcr.io", STORAGE_HOST} if blob else {"metadata.luckperms.net", "ghcr.io"}
         authorization = token
-        for hop in range(3):
-            host = _url_host(url, allowed)
-            headers = {"Accept-Encoding": "identity", "Accept": ", ".join(sorted(INDEX_TYPES | MANIFEST_TYPES | CONFIG_TYPES))}
-            if authorization is not None and host == "ghcr.io":
-                headers["Authorization"] = "Bearer " + authorization
-            async with self.session.get(url, headers=headers, ssl=True, allow_redirects=False) as response:
-                if response.status in {301, 302, 303, 307, 308}:
-                    location = response.headers.get("Location")
-                    if not blob or not location or hop == 2:
-                        raise ProbeError("redirect_rejected")
-                    target = urljoin(url, location)
-                    if _url_host(target, allowed) != host:
-                        authorization = None  # Never restore, including return-to-GHCR.
-                    url = target
-                    continue
-                if response.status != 200:
-                    raise ProbeError("http_failure")
-                if response.headers.get("Content-Encoding", "identity").lower() != "identity":
-                    raise ProbeError("unexpected_encoding")
-                if response.content_length is not None and response.content_length > limit:
-                    raise ProbeError("metadata_limit")
-                raw = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    if len(raw) + len(chunk) > limit:
-                        raise ProbeError("metadata_limit")
-                    raw.extend(chunk)
-                return bytes(raw), response.headers.get("Docker-Content-Digest")
-        raise ProbeError("redirect_rejected")
+        async def read(operation):
+            nonlocal authorization
+            allowed = {"ghcr.io", STORAGE_HOST} if blob else {"metadata.luckperms.net", "ghcr.io"}
+            target_url = url
+            for hop in range(3):
+                host = _url_host(target_url, allowed)
+                headers = {"Accept-Encoding": "identity", "Accept": ", ".join(sorted(INDEX_TYPES | MANIFEST_TYPES | CONFIG_TYPES))}
+                if authorization is not None and host == "ghcr.io":
+                    headers["Authorization"] = "Bearer " + authorization
+                while True:
+                    operation.budget.request()
+                    async with self.session.get(target_url, headers=headers, ssl=True, allow_redirects=False) as response:
+                        if response.status in _read_retry.RETRY_STATUSES:
+                            status, after = response.status, response.headers.get("Retry-After")
+                        elif response.status in {301, 302, 303, 307, 308}:
+                            location = response.headers.get("Location")
+                            if not blob or not location or hop == 2:
+                                raise ProbeError("redirect_rejected")
+                            target = urljoin(target_url, location)
+                            if _url_host(target, allowed) != host:
+                                authorization = None
+                            target_url = target
+                            break
+                        else:
+                            if response.status != 200:
+                                raise ProbeError("http_failure")
+                            if response.headers.get("Content-Encoding", "identity").lower() != "identity":
+                                raise ProbeError("unexpected_encoding")
+                            if response.content_length is not None and response.content_length > limit:
+                                raise ProbeError("metadata_limit")
+                            raw = bytearray()
+                            async for chunk in response.content.iter_chunked(65536):
+                                if len(raw) + len(chunk) > limit:
+                                    raise ProbeError("metadata_limit")
+                                raw.extend(chunk)
+                            return bytes(raw), response.headers.get("Docker-Content-Digest")
+                    # Context exit closes/releases response before backoff.
+                    await operation.retry(status=status, retry_after=after)
+            raise ProbeError("redirect_rejected")
+        try:
+            return await self.budget.run(read)
+        except _read_retry.ReadRetryExhausted as exc:
+            raise ProbeError(str(exc)) from None
 
 
 def verify_raw(raw, expected, size=None):
@@ -288,10 +325,10 @@ async def official_probe(latest, versions):
     async with aiohttp.ClientSession(trust_env=False, auto_decompress=False,
                                     timeout=aiohttp.ClientTimeout(total=30, connect=10),
                                     cookie_jar=aiohttp.DummyCookieJar()) as session:
-        # Five metadata requests, at most two config redirects; also cap the
-        # entire sequential probe, not merely each HTTP request. No retry.
+        # One absolute deadline, shared by token/metadata/config and redirects.
         try:
-            return await asyncio.wait_for(probe(Transport(session), latest, versions), timeout=120)
+            budget = ReadRetryBudgetAsync(timeout=120)
+            return await asyncio.wait_for(probe(Transport(session, budget=budget), latest, versions), timeout=budget.remaining)
         except asyncio.TimeoutError:
             return result(latest_compatible=latest, reason="probe_deadline")
 

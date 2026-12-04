@@ -231,7 +231,7 @@ def candidate_source_copy(directory, version):
     tests.write_text(text, encoding="utf-8")
     build = (source / "build.ps1").read_text("utf-8")
     build = build.replace("[ValidateSet('5.5.15','5.5.93')]", "[ValidateSet('" + version + "')]")
-    build = build.replace("$tests=Join-Path $target 'test-classes'", "Write-Host 'OBLP_CI_STAGE=ABI'\n$tests=Join-Path $target 'test-classes'")
+    # ABI marker is emitted by the real build script, not injected/guessed here.
     (target / "build.ps1").write_text(build, encoding="utf-8")
     return target
 
@@ -248,7 +248,7 @@ def build_candidate(cache, output, version=None, executor=None):
     cache, output = Path(cache), Path(output)
     version = version or read_candidate(cache / "candidate.json", cache).version
     executor = executor or c.cli
-    env = dict(os.environ, JAVA_TOOL_OPTIONS="-Xmx256m -XX:ActiveProcessorCount=2")
+    env = c.build_environment()
     toolchain = {name: executor([name, "-version"], env=env, timeout=10).strip() for name in ("java", "javac")}
     with tempfile.TemporaryDirectory(prefix="ci-source-", dir=output) as directory:
         source = candidate_source_copy(directory, version)
@@ -259,13 +259,19 @@ def build_candidate(cache, output, version=None, executor=None):
                       "-LpCache", str(cache), "-OfficialLibs", str(cache / "libs")], cwd=source,
                      env=env, timeout=None, log=log)
         except RuntimeError as error:
-            stage = "ABI" if "OBLP_CI_STAGE=ABI" in log.read_text("utf-8-sig") else "COMPILE"
+            stage = "ABI" if "OBLP_CI_STAGE=ABI" in c.log_text(log) else "COMPILE"
             raise CandidateBuildError(stage) from error
+        finally:
+            for name in ('java-suites.json', 'test-results.txt', 'official-abi-refs.txt', 'production-javap.txt'):
+                path = source / 'target' / ('lp-' + version) / name
+                if path.is_file():
+                    shutil.copyfile(path, output / name)
+            c.safe_print(c.log_text(log))
         artifacts = source / "target" / ("lp-" + version)
         jar = artifacts / ("editor-bridge-1.0.0-lp-" + version + ".jar")
         fresh = output / jar.name
         shutil.copyfile(jar, fresh)
-        for name in ("test-results.txt", "official-abi-refs.txt", "production-javap.txt"):
+        for name in ("test-results.txt", "official-abi-refs.txt", "production-javap.txt", "java-suites.json"):
             shutil.copyfile(artifacts / name, output / name)
     evidence = c.bridge_summary(fresh.read_bytes())
     evidence.update(toolchain=toolchain, profile="lp-" + version,
@@ -353,7 +359,12 @@ def main(argv=None):
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--phase", choices=compatibility().PHASES)
     args = parser.parse_args(argv)
+    if args.phase:
+        if args.prepare_only:
+            raise ValueError('Phase CLI cannot combine prepare-only')
+        return compatibility().phase_main(args)
     root_output = args.output.absolute()
     root_output.mkdir(parents=True, exist_ok=True)
     output = root_output / ("attempt-" + uuid4().hex)
@@ -374,19 +385,21 @@ def main(argv=None):
             report["stage"] = "ABI"
             # Same build flow ran exact ProfileTests and AbiLinkageTests; do not
             # infer ABI acceptance merely from a successfully packaged Jar.
-            results = (output / "test-results.txt").read_text("utf-8-sig")
-            if "PASS" not in results or not (output / "official-abi-refs.txt").stat().st_size:
-                raise ValueError("Missing actual ABI/test evidence")
+            report['java_suites'] = compatibility().suite_summary(output)
             report["stages"]["ABI"] = "PASS"
             report["stage"] = "STARTUP"
             report["runtime"] = compatibility().run_runtime(spec.version, prepared, output, fresh,
                                                             candidate=prepared / "candidate.json")
-            report["stages"].update({stage: "PASS" for stage in ("STARTUP", "BEHAVIOR", "CLEANUP")})
+            compatibility().require_runtime(report['runtime'], report['build']['sha256'])
+            report['stages'].update(report['runtime']['stages'])
             report["stage"] = "CLEANUP"
             if report["runtime"]["tested_bridge"]["sha256"] != report["build"]["sha256"]:
                 raise ValueError("Runtime did not test fresh candidate Jar")
-        report["status"] = "PASS"
+        report['status'] = 'INCOMPLETE' if args.prepare_only else 'PASS'
+        if not args.prepare_only and any(report['stages'][s] != 'PASS' for s in STAGES):
+            raise ValueError('Required candidate stages did not all pass')
     except BaseException as error:
+        report['status'] = 'FAIL'
         report["error_type"] = type(error).__name__
         if isinstance(error, CandidateBuildError) and error.stage == "ABI":
             report["stages"]["COMPILE"] = "PASS"
@@ -394,13 +407,16 @@ def main(argv=None):
         report["stages"][report["stage"]] = "FAIL"
         runtime_path = output / "fresh-runtime.json"
         if runtime_path.exists():
-            report["runtime"] = json.loads(runtime_path.read_text("utf-8"))
-            report["stage"] = report["runtime"].get("stage", report["stage"])
-            report["stages"].update(report["runtime"].get("stages", {}))
+            try:
+                report["runtime"] = json.loads(runtime_path.read_text("utf-8"))
+                report["stage"] = report["runtime"].get("stage", report["stage"])
+                report["stages"].update(report["runtime"].get("stages", {}))
+            except (OSError, ValueError) as evidence_error:
+                report['runtime_evidence_error'] = type(evidence_error).__name__
     (output / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
     (root_output / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(compatibility().RESULT_PREFIX + json.dumps(report))
-    return 0 if report["status"] == "PASS" else 1
+    compatibility().safe_print(compatibility().RESULT_PREFIX + json.dumps(report))
+    return 0 if report['status'] in ('PASS', 'INCOMPLETE') else 1
 
 
 if __name__ == "__main__":

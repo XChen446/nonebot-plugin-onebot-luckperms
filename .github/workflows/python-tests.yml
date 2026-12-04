@@ -47,8 +47,21 @@ jobs:
         env:
           EXPECTED_MAJOR: ${{ matrix.pydantic-major }}
         run: python -c 'import os,pydantic; assert pydantic.__version__.split(".")[0] == os.environ["EXPECTED_MAJOR"]'
-      - name: Source tests
+      - name: Full Python source suite
+        id: source_tests
         run: python -m pytest tests/ -v --tb=short --junitxml=source-report.xml
+      - name: Summarize all source tests, skips, and execution environment
+        if: always()
+        env:
+          TEST_OUTCOME: ${{ steps.source_tests.outcome }}
+        run: |
+          python scripts/summarize-tests.py \
+            --junit source-report.xml \
+            --json source-summary.json \
+            --markdown source-summary.md \
+            --github-step-summary "$GITHUB_STEP_SUMMARY" \
+            --test-outcome "$TEST_OUTCOME" \
+            --role 'source suite excludes authorized E2E'
       - name: Clean installed wheel smoke (no startup or network)
         env:
           CI_LOCK: requirements/ci-pydantic${{ matrix.pydantic-major }}.txt
@@ -58,7 +71,10 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: source-report-${{ github.event_name }}-py${{ matrix.python }}-pydantic${{ matrix.pydantic-major }}
-          path: source-report.xml
+          path: |
+            source-report.xml
+            source-summary.json
+            source-summary.md
           if-no-files-found: error
 
   results:

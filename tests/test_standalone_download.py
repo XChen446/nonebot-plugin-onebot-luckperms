@@ -119,7 +119,7 @@ async def test_chain_hash_not_just_jar(monkeypatch, tmp_path, part):
     assert sorted(p.name for p in tmp_path.iterdir()) == ["old.jar"]
 
 
-@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 503])
+@pytest.mark.parametrize("status", [401, 403, 404, 500])
 async def test_http_failure_no_retry(monkeypatch, tmp_path, status):
     pin, *objects = artifact()
     async with registry(monkeypatch, pin, *objects, status=status) as calls:

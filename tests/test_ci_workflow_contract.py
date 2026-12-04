@@ -44,6 +44,17 @@ def test_compatibility_limits_total_jvm_matrix_parallelism():
     assert artifact['with']['if-no-files-found'] == 'error'
 
 
+def test_compatibility_visible_phases_are_real_nonrepeating_cli_steps():
+    job = yaml.safe_load((ROOT / '.github/workflows/compatibility.yml').read_text())['jobs']['compatibility']
+    steps = [s for s in job['steps'] if 'scripts/ci-compatibility.py --phase' in s.get('run', '')]
+    assert steps[0]['name'] == 'Resolve and verify official artifacts'
+    assert steps[1]['name'] == 'Compile exact profile and run six Java suites + ABI'
+    assert len(steps) == 5 and sum('--phase build ' in s['run'] for s in steps) == 1
+    assert len({s['run'].split('--cache ', 1)[1] for s in steps}) == 1
+    assert steps[3]['if'] == "matrix.lp != 'latest'"
+    assert all('continue-on-error' not in s for s in steps)
+
+
 def test_stress_is_not_attached_to_public_editor_or_release():
     document = yaml.safe_load((ROOT / '.github/workflows/stress.yml').read_text())
     assert document['concurrency']['cancel-in-progress'] is False

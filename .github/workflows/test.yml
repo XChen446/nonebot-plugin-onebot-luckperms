@@ -22,16 +22,24 @@ jobs:
     permissions:
       contents: read
 
+  integration:
+    name: required-owned-integration
+    uses: ./.github/workflows/integration.yml
+    permissions:
+      contents: read
+
   results:
     name: source-wheel-and-verified-backend-gate
     if: ${{ always() }}
-    needs: [test, compatibility]
+    needs: [test, compatibility, integration]
     runs-on: ubuntu-latest
     steps:
       - name: Fail closed on every matrix outcome
         env:
           MATRIX_RESULT: ${{ needs.test.result }}
           COMPATIBILITY_RESULT: ${{ needs.compatibility.result }}
+          INTEGRATION_RESULT: ${{ needs.integration.result }}
         run: |
           test "$MATRIX_RESULT" = success
           test "$COMPATIBILITY_RESULT" = success
+          test "$INTEGRATION_RESULT" = success

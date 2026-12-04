@@ -16,6 +16,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -54,6 +55,30 @@ def digest(path):
 def verify_pin(path, pin):
     if path.stat().st_size != pin.size or digest(path) != pin.sha256:
         raise ValueError("Official Jar does not match version pin")
+
+
+def safe_print(text):
+    """Diagnostic output must never mask an actual leaf result on legacy consoles."""
+    try:
+        print(text)
+    except UnicodeError:
+        encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
+        escaped = str(text).encode(encoding, errors='backslashreplace').decode(encoding)
+        sys.stdout.write(escaped + '\n')
+
+
+def log_text(path):
+    # Native javac can emit local-codepage stderr even beside UTF-8 pwsh output.
+    # Retain raw bytes on disk; replacement is only for diagnostic display/markers.
+    try:
+        return Path(path).read_text('utf-8-sig', errors='replace')
+    except OSError as error:
+        return '[log unavailable: ' + type(error).__name__ + ']'
+
+
+def build_environment():
+    return dict(os.environ, JAVA_TOOL_OPTIONS='-Xmx256m -XX:ActiveProcessorCount=2',
+                PYTHONIOENCODING='utf-8')
 
 
 def cli(argv, *, cwd=None, env=None, timeout=180, log=None):
@@ -170,17 +195,28 @@ def bridge_summary(raw):
 
 
 def build(version, cache, output, executor=cli):
-    env = dict(os.environ, JAVA_TOOL_OPTIONS="-Xmx256m -XX:ActiveProcessorCount=2")
+    env = build_environment()
     toolchain = {name: executor([name, "-version"], env=env, timeout=10).strip()
                  for name in ("java", "javac")}
-    executor(["pwsh", "-NoProfile", "-File", str(ROOT / "java-editor-bridge/build.ps1"),
-              "-LpVersion", version, "-LpCache", str(cache), "-OfficialLibs", str(cache / "libs")],
-             cwd=ROOT, env=env, timeout=None, log=output / "build.log")
-    artifact = ROOT / f"java-editor-bridge/target/lp-{version}/editor-bridge-1.0.0-lp-{version}.jar"
+    artifacts = ROOT / f'java-editor-bridge/target/lp-{version}'
+    # Never collect an old suite report if the real build fails before reaching mains.
+    for name in ('java-suites.json', 'test-results.txt', 'official-abi-refs.txt', 'production-javap.txt'):
+        (artifacts / name).unlink(missing_ok=True)
+    try:
+        executor(["pwsh", "-NoProfile", "-File", str(ROOT / "java-editor-bridge/build.ps1"),
+                  "-LpVersion", version, "-LpCache", str(cache), "-OfficialLibs", str(cache / "libs")],
+                 cwd=ROOT, env=env, timeout=None, log=output / "build.log")
+    finally:
+        for name in ('java-suites.json', 'test-results.txt', 'official-abi-refs.txt', 'production-javap.txt'):
+            if (artifacts / name).is_file():
+                shutil.copyfile(artifacts / name, output / name)
+        if (output / 'build.log').exists():
+            safe_print(log_text(output / 'build.log'))
+    artifact = artifacts / f'editor-bridge-1.0.0-lp-{version}.jar'
     evidence = bridge_summary(artifact.read_bytes())
     evidence["toolchain"] = toolchain
     shutil.copyfile(artifact, output / artifact.name)
-    for name in ("test-results.txt", "official-abi-refs.txt", "production-javap.txt"):
+    for name in ("test-results.txt", "official-abi-refs.txt", "production-javap.txt", "java-suites.json"):
         shutil.copyfile(artifact.parent / name, output / name)
     return evidence
 
@@ -247,6 +283,10 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
     (data / "data").mkdir(parents=True)
     shutil.copytree(cache / "libs", data / "data/libs")
     (data / ".managed-version").write_text(version, encoding="ascii")
+    # Cache OS locks persist by design. Keep those writes inside the private owner
+    # root, never mutate the parent phase's hash-bound official input directory.
+    private_artifacts = directory / 'artifacts'
+    shutil.copytree(cache / 'artifacts', private_artifacts)
     class ObservedStandalone(ManagedStandalone):
         async def _health(self, session, url, key):
             # Observe real response status without an extra request, payload log,
@@ -268,7 +308,7 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
                     return Context()
             return await super()._health(ObservedSession(), url, key)
     service = ObservedStandalone(OBLPConfig(oblp_standalone_version=version,
-        oblp_standalone_cache_dir=str(cache / "artifacts"), oblp_standalone_data_dir=str(data),
+        oblp_standalone_cache_dir=str(private_artifacts), oblp_standalone_data_dir=str(data),
         oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=8))
     client = bridge = None
     urls = ()
@@ -359,7 +399,7 @@ def worker(version, cache, result_path, fresh_bridge=None, candidate=None):
         if type(error).__name__ in {"ManagedStandaloneError", "ManagedProcessError"}:
             report["lifecycle_error"] = str(error)  # these production errors are payload-free
     result_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(RESULT_PREFIX + json.dumps(report))
+    safe_print(RESULT_PREFIX + json.dumps(report))
     return 0 if report["status"] == "PASS" else 1
 
 
@@ -374,6 +414,7 @@ def run_runtime(version, prepared, output, fresh_bridge=None, candidate=None):
         env["OBLP_CI_WORKER_TOKEN"] = token
         env["OBLP_CI_WORKER_ROOT"] = str(Path(directory).resolve())
         env["JAVA_TOOL_OPTIONS"] = "-Xmx256m -XX:ActiveProcessorCount=2"
+        env['PYTHONIOENCODING'] = 'utf-8'
         result_path = output / (mode + ".json")
         command = [sys.executable, str(Path(__file__).resolve()), "--runtime-worker", "--version", version,
                    "--cache", str(prepared), "--output", str(result_path)]
@@ -391,16 +432,254 @@ def run_runtime(version, prepared, output, fresh_bridge=None, candidate=None):
         return result
 
 
+SUITES = ('BridgeTests', 'RealtimeSafetyTests', 'ProfileTests', 'AbiLinkageTests', 'LifecycleTests', 'StorageOutcomeTests')
+PHASES = ('prepare', 'build', 'runtimefresh', 'runtimebundled', 'finalize')
+
+
+def suite_summary(output):
+    """Require every real main's positive stdout count and zero exit, not any PASS substring."""
+    items = json.loads((output / 'java-suites.json').read_text('utf-8-sig'))
+    if not isinstance(items, list) or [x.get('suite') for x in items] != list(SUITES):
+        raise ValueError('Missing or duplicate Java suites')
+    for item in items:
+        lines = item.get('stdout', [])
+        passes = [re.match(r'^PASS (\d+)(?: exact official method/constructor refs \+ (\d+) field refs)?(?:\s|$)', line) for line in lines]
+        passes = [m for m in passes if m]
+        count = sum(int(n or 0) for n in passes[0].groups()) if len(passes) == 1 else 0
+        if (count <= 0 or type(item.get('checks')) is not int or item['checks'] != count
+                or item.get('exit_code') != 0 or item.get('result') != 'PASS'):
+            raise ValueError('Java suite failed or missing positive raw PASS evidence')
+    if not (output / 'official-abi-refs.txt').read_text('utf-8-sig').strip():
+        raise ValueError('Missing official ABI references')
+    return items
+
+
+def tree_hashes(root):
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError('Invalid phase input directory')
+    result = {}
+    for path in sorted(root.rglob('*')):
+        if path.is_symlink():
+            raise ValueError('Phase input symlink')
+        if path.is_file():
+            result[str(path.relative_to(root))] = digest(path)
+    if not result:
+        raise ValueError('Empty phase inputs')
+    return result
+
+
+def source_hashes():
+    return {'src': tree_hashes(ROOT / 'java-editor-bridge/src'),
+            'build': digest(ROOT / 'java-editor-bridge/build.ps1'),
+            'orchestrators': {name: digest(ROOT / 'scripts' / name) for name in ('ci-compatibility.py', 'ci-candidate.py')}}
+
+
+def save_state(output, state):
+    raw = json.dumps(state, sort_keys=True, separators=(',', ':')).encode()
+    envelope = {'sha256': hashlib.sha256(raw).hexdigest(), 'state': state}
+    (output / 'phase-state.json').write_text(json.dumps(envelope, indent=2), encoding='utf-8')
+    report = state['report']
+    (Path(state['attempt']) / 'results.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+    (output / 'results.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+
+
+def load_state(output, channel, cache):
+    path = output / 'phase-state.json'
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError('Missing bounded parent phase state')
+    env = json.loads(path.read_text('utf-8'))
+    state = env['state']
+    raw = json.dumps(state, sort_keys=True, separators=(',', ':')).encode()
+    if hashlib.sha256(raw).hexdigest() != env['sha256']:
+        raise ValueError('Parent phase state SHA mismatch')
+    if state['channel'] != channel or state['cache'] != str(cache):
+        raise ValueError('Phase channel/cache mismatch')
+    attempt = Path(state['attempt'])
+    if attempt.parent != output or not attempt.name.startswith('attempt-') or attempt.is_symlink():
+        raise ValueError('Invalid parent attempt root')
+    prepared = Path(state['prepared'])
+    if not prepared.is_relative_to(cache) or prepared.resolve() != prepared.absolute():
+        raise ValueError('Prepared inputs are outside parent cache')
+    if state['inputs'] != tree_hashes(prepared) or state['source'] != source_hashes():
+        raise ValueError('Phase input/source SHA mismatch')
+    for name, sha in state.get('outputs', {}).items():
+        if digest(attempt / name) != sha:
+            raise ValueError('Phase compiled/evidence SHA mismatch')
+    if channel == 'latest':
+        manifest = Path(state['prepared']) / 'candidate.json'
+        spec = candidate_helper().read_candidate(manifest, Path(state['prepared']))
+        data = json.loads(manifest.read_text('utf-8'))
+        if (spec.version != state['report']['version'] or data['snapshot'] != state['report']['snapshot']
+                or state.get('outputs') and data.get('bridge_sha256') != state['report']['build']['sha256']):
+            raise ValueError('Phase candidate snapshot/version/bridge mismatch')
+    elif state['report']['version'] != channel:
+        raise ValueError('Phase exact version mismatch')
+    return state
+
+
+def require_runtime(result, sha=None):
+    if (result.get('status') != 'PASS' or any(result.get('stages', {}).get(s) != 'PASS'
+            for s in ('STARTUP', 'BEHAVIOR', 'CLEANUP'))
+            or result.get('owned_pid_reaped_ports_closed') != 'PASS'
+            or result.get('expiry_and_context_raw_readback') != 'PASS'):
+        raise ValueError('Missing real runtime stages or cleanup evidence')
+    if sha is not None and result.get('tested_bridge', {}).get('sha256') != sha:
+        raise ValueError('Runtime bridge SHA mismatch')
+
+
+def phase_main(args):
+    channel = args.version
+    cache, output = args.cache.absolute(), args.output.absolute()
+    if channel != 'latest':
+        versions_module().resolve_version(channel)  # reject before filesystem IO
+    output.mkdir(parents=True, exist_ok=True)
+    state = None
+    try:
+        if args.phase == 'prepare':
+            if (output / 'phase-state.json').exists():
+                raise ValueError('Preparation already exists; new run needs new output root')
+            attempt = output / ('attempt-' + uuid4().hex)
+            attempt.mkdir()
+            report = {'channel': channel, 'status': 'INCOMPLETE', 'stage': 'PREPARE',
+                      'stages': {s: 'NOT_RUN' for s in candidate_helper().STAGES},
+                      'production_support_expanded': False, 'attempt_directory': str(attempt)}
+            if channel == 'latest':
+                report['stage'] = 'DISCOVERY'
+                snapshot = candidate_helper().discover_latest()
+                report['stages']['DISCOVERY'] = 'PASS'
+                report['stage'] = 'PREPARE'
+                prepared, spec, evidence = candidate_helper().prepare_candidate(cache, snapshot)
+                report['snapshot'] = candidate_helper().asdict(snapshot)
+                version = spec.version
+            else:
+                version = channel
+                prepared, evidence = prepare(version, cache)
+            report.update(version=version, preparation=evidence)
+            report['stages'].update(DISCOVERY='PASS', PREPARE='PASS')
+            state = {'channel': channel, 'cache': str(cache), 'prepared': str(prepared),
+                     'attempt': str(attempt), 'source': source_hashes(), 'inputs': tree_hashes(prepared),
+                     'completed': ['prepare'], 'report': report}
+        else:
+            state = load_state(output, channel, cache)
+            report, attempt, prepared = state['report'], Path(state['attempt']), Path(state['prepared'])
+            version = report['version']
+            if report['status'] == 'FAIL' or args.phase in state['completed']:
+                raise ValueError('Failed or already executed phase cannot replay')
+            prerequisites = {'build': 'prepare', 'runtimefresh': 'build', 'runtimebundled': 'runtimefresh', 'finalize': 'runtimefresh'}
+            if prerequisites[args.phase] not in state['completed']:
+                raise ValueError('Missing required prior phase')
+            if args.phase == 'build':
+                report['stage'] = 'COMPILE'
+                if channel == 'latest':
+                    _, evidence = candidate_helper().build_candidate(prepared, attempt, version)
+                else:
+                    evidence = build(version, prepared, attempt)
+                if state['source'] != source_hashes():
+                    raise ValueError('Sources changed during build')
+                current_inputs = tree_hashes(prepared)
+                for name, sha in state['inputs'].items():
+                    if name != 'candidate.json' and current_inputs.get(name) != sha:
+                        raise ValueError('Official inputs changed during build')
+                if channel == 'latest':
+                    data = json.loads((prepared / 'candidate.json').read_text('utf-8'))
+                    if data['snapshot'] != report['snapshot'] or data['spec']['version'] != version or data.get('bridge_sha256') != evidence['sha256']:
+                        raise ValueError('Candidate snapshot/version/bridge changed during build')
+                fresh = attempt / f'editor-bridge-1.0.0-lp-{version}.jar'
+                if digest(fresh) != evidence['sha256']:
+                    raise ValueError('Fresh packaged output SHA mismatch')
+                report['java_suites'] = suite_summary(attempt)
+                report['build'] = evidence
+                report['stages'].update(COMPILE='PASS', ABI='PASS')
+                state['inputs'] = tree_hashes(prepared)  # candidate gains fresh bridge attestation
+                names = [f'editor-bridge-1.0.0-lp-{version}.jar', 'java-suites.json', 'test-results.txt', 'official-abi-refs.txt', 'production-javap.txt']
+                state['outputs'] = {name: digest(attempt / name) for name in names}
+            elif args.phase in ('runtimefresh', 'runtimebundled'):
+                report['stage'] = 'STARTUP'
+                if args.phase == 'runtimebundled' and channel == 'latest':
+                    report['bundled_smoke'] = {'status': 'NOT_APPLICABLE', 'reason': 'CI-only candidate is not an approved packaged profile'}
+                else:
+                    fresh = attempt / f'editor-bridge-1.0.0-lp-{version}.jar' if args.phase == 'runtimefresh' else None
+                    manifest = prepared / 'candidate.json' if channel == 'latest' else None
+                    result = run_runtime(version, prepared, attempt, fresh, candidate=manifest)
+                    require_runtime(result, report['build']['sha256'] if fresh else None)
+                    report['runtime' if fresh else 'bundled_smoke'] = result
+                    name = 'fresh-runtime.json' if fresh else 'bundled-runtime.json'
+                    raw_result = json.loads((attempt / name).read_text('utf-8'))
+                    if raw_result != result:
+                        raise ValueError('Runtime raw result differs from returned evidence')
+                    state['outputs'][name] = digest(attempt / name)
+                    if fresh:
+                        report['stages'].update(result['stages'])
+            elif args.phase == 'finalize':
+                required = {'prepare', 'build', 'runtimefresh'}
+                if channel != 'latest':
+                    required.add('runtimebundled')
+                if not required.issubset(state['completed']) or any(report['stages'][s] != 'PASS' for s in candidate_helper().STAGES):
+                    raise ValueError('Required phases did not all pass')
+                suite_summary(attempt)
+                require_runtime(report['runtime'], report['build']['sha256'])
+                if channel != 'latest':
+                    require_runtime(report['bundled_smoke'])
+                else:
+                    report.setdefault('bundled_smoke', {'status': 'NOT_APPLICABLE', 'reason': 'CI-only candidate is not an approved packaged profile'})
+                report['status'] = 'PASS'
+            state['completed'].append(args.phase)
+        save_state(output, state)
+        safe_print(RESULT_PREFIX + json.dumps(state['report']))
+        return 0
+    except BaseException as error:
+        if state is None:
+            if 'report' not in locals():
+                report = {'channel': channel, 'stage': args.phase.upper(),
+                          'stages': {s: 'NOT_RUN' for s in candidate_helper().STAGES}}
+            report.update(status='FAIL', error_type=type(error).__name__)
+            if report['stage'] in report['stages']:
+                report['stages'][report['stage']] = 'FAIL'
+            (output / 'results.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
+        else:
+            report = state['report']
+            report.update(status='FAIL', error_type=type(error).__name__)
+            build_log = Path(state['attempt']) / 'build.log'
+            abi_entered = args.phase == 'build' and build_log.is_file() and 'OBLP_CI_STAGE=ABI' in log_text(build_log)
+            if abi_entered or isinstance(error, candidate_helper().CandidateBuildError) and error.stage == 'ABI':
+                report['stages']['COMPILE'] = 'PASS'
+                report['stage'] = 'ABI'
+            suite_path = Path(state['attempt']) / 'java-suites.json'
+            if args.phase == 'build' and suite_path.is_file():
+                try:
+                    report['java_suites'] = json.loads(suite_path.read_text('utf-8-sig'))
+                except (OSError, ValueError) as evidence_error:
+                    report['suite_evidence_error'] = type(evidence_error).__name__
+            if report.get('stage') in report['stages']:
+                report['stages'][report['stage']] = 'FAIL'
+            runtime_path = Path(state['attempt']) / 'fresh-runtime.json'
+            if runtime_path.exists() and args.phase == 'runtimefresh':
+                try:
+                    report['runtime'] = json.loads(runtime_path.read_text('utf-8'))
+                    report['stages'].update(report['runtime'].get('stages', {}))
+                except (OSError, ValueError) as evidence_error:
+                    report['runtime_evidence_error'] = type(evidence_error).__name__
+            save_state(output, state)
+        safe_print(RESULT_PREFIX + json.dumps(report))
+        return 1
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", required=True)
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--phase", choices=PHASES)
     parser.add_argument("--runtime-worker", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--fresh-bridge", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--candidate", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.phase:
+        if args.runtime_worker or args.candidate or args.fresh_bridge or args.prepare_only:
+            raise ValueError('Phase CLI cannot be combined with worker or prepare-only flags')
+        return phase_main(args)
     if args.version == "latest" and not args.runtime_worker:
         return candidate_helper().main(argv)
     cache, output = args.cache.absolute(), args.output.absolute()
@@ -426,20 +705,26 @@ def main(argv=None):
         if not args.prepare_only:
             report["stage"] = "COMPILE"
             report["build"] = build(version, prepared, output)
+            report['java_suites'] = suite_summary(output)
             report["stages"].update(COMPILE="PASS", ABI="PASS")
             report["stage"] = "STARTUP"
             report["runtime"] = run_runtime(version, prepared, output, output / f"editor-bridge-1.0.0-lp-{version}.jar")
+            require_runtime(report['runtime'], report['build']['sha256'])
             report["stages"].update(report["runtime"].get("stages", {}))
             report["bundled_smoke"] = run_runtime(version, prepared, output)
+            require_runtime(report['bundled_smoke'])
             assert report["runtime"]["tested_bridge"]["sha256"] == report["build"]["sha256"]
             report["resource_comparison"] = "fresh source Jar actually run + independent bundled smoke; no semantic equivalence inferred from entries/hashes"
-        report["status"] = "PASS"
+        report['status'] = 'INCOMPLETE' if args.prepare_only else 'PASS'
+        if not args.prepare_only and any(report['stages'][s] != 'PASS' for s in candidate_helper().STAGES):
+            raise ValueError('Required stages did not all pass')
     except BaseException as error:
+        report['status'] = 'FAIL'
         report["error_type"] = type(error).__name__
         report["stages"][report["stage"]] = "FAIL"
     (output / "results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(RESULT_PREFIX + json.dumps(report))
-    return 0 if report["status"] == "PASS" else 1
+    safe_print(RESULT_PREFIX + json.dumps(report))
+    return 0 if report['status'] in ('PASS', 'INCOMPLETE') else 1
 
 
 if __name__ == "__main__":

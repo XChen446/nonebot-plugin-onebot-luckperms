@@ -1,0 +1,167 @@
+"""Offline governance tests; no JVM, owned service or public traffic."""
+import importlib.util
+from pathlib import Path
+from types import SimpleNamespace
+import socket
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location("required_gate", Path(__file__).resolve().parents[1] / "scripts/test-required-integration.py")
+gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gate)
+
+
+def test_exact_scope_and_reviewed_public_reservations():
+    local, cost = gate.plan("local", 0)
+    assert sum(len(nodes) for _, nodes in local) == 9 and cost == 0
+    full, cost = gate.plan("full")
+    assert sum(len(nodes) for _, nodes in full) == 28 and cost == 38
+    assert gate.plan("editor-core")[1] == 12
+    assert gate.plan("editor-safety")[1] == 21
+    assert gate.plan("editor-security")[1] == 5
+
+
+@pytest.mark.parametrize("budget", [-1, 49, 37])
+def test_budget_refuses_before_runtime(budget):
+    with pytest.raises(ValueError):
+        gate.plan("full", budget)
+
+
+def test_no_implicit_authorization_or_public_permission():
+    with pytest.raises(ValueError):
+        gate.authorize("local", {})
+    gate.authorize("local", {"OBLP_REQUIRED_LOCAL_ALLOW_WRITES": "1"})
+    with pytest.raises(ValueError):
+        gate.authorize("full", {"OBLP_REQUIRED_LOCAL_ALLOW_WRITES": "1"})
+    gate.authorize("full", {"OBLP_REQUIRED_LOCAL_ALLOW_WRITES": "1", "OBLP_REQUIRED_PUBLIC_ALLOW_WRITES": "1"})
+
+
+@pytest.mark.parametrize("status", ["skipped", "failed", "xfail", "missing"])
+def test_skip_failure_xfail_and_missing_call_are_never_green(status):
+    checker = gate.ExactGate(["test_a"])
+    checker.collected = {"test_a"}
+    report = SimpleNamespace(nodeid="test_a", when="call", passed=status == "xfail",
+                             failed=status == "failed", skipped=status == "skipped")
+    if status == "xfail":
+        report.wasxfail = "reason"
+    if status != "missing":
+        checker.pytest_runtest_logreport(report)
+    session = SimpleNamespace(exitstatus=0)
+    checker.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1
+
+
+def test_exact_pass_and_teardown_failure():
+    checker = gate.ExactGate(["test_a"])
+    checker.collected = {"test_a"}
+    checker.pytest_runtest_logreport(SimpleNamespace(nodeid="test_a", when="call", passed=True, failed=False, skipped=False))
+    session = SimpleNamespace(exitstatus=0)
+    checker.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 0
+    checker.pytest_runtest_logreport(SimpleNamespace(nodeid="test_a", when="teardown", passed=False, failed=True, skipped=False))
+    checker.pytest_sessionfinish(session, 0)
+    assert session.exitstatus == 1
+
+
+@pytest.mark.parametrize("marker", ["HTTP 429", "HTTP 503", "HTTP 401", "actualBlocked"])
+def test_infrastructure_failure_is_failure_not_skip(marker):
+    checker = gate.ExactGate(["test_a"])
+    checker.pytest_runtest_logreport(SimpleNamespace(nodeid="test_a", when="call", passed=False,
+        failed=True, skipped=False, longrepr=marker))
+    assert checker.failed and checker.infrastructure_failure
+
+
+def test_collection_empty_duplicate_or_wrong_selector_fails():
+    for nodes in ([], ["wrong"], ["test_a", "test_a"]):
+        checker = gate.ExactGate(["test_a"])
+        with pytest.raises(pytest.exit.Exception):
+            checker.pytest_collection_finish(SimpleNamespace(items=[SimpleNamespace(nodeid=n) for n in nodes]))
+
+
+def test_private_cwd_is_restored_and_call_evidence_retained(monkeypatch, tmp_path):
+    import asyncio
+    import os
+    previous = Path.cwd()
+    original_env = dict(os.environ)
+    h = gate.helper()
+    monkeypatch.setattr(h, "cache_home", lambda: tmp_path)
+    monkeypatch.setattr(h, "bootstrap", lambda directory: None)
+    monkeypatch.setattr(gate, "helper", lambda: h)
+    async def phase(directory, kind, nodes, collect):
+        assert Path.cwd().is_relative_to(tmp_path)
+        return {"status": "PASS", "passed": list(nodes), "owned_cleanup": "PASS"}
+    monkeypatch.setattr(gate, "phase", phase)
+    try:
+        report = asyncio.run(gate.execute("local", 0))
+        assert report["status"] == "PASS" and len(report["passed"]) == 9
+        assert Path.cwd() == previous
+    finally:
+        os.environ.clear()
+        os.environ.update(original_env)
+        os.chdir(previous)
+
+
+def test_directory_cleanup_failure_preserves_passed_calls(monkeypatch, tmp_path):
+    import asyncio
+    import tempfile
+    previous_env = dict(__import__("os").environ)
+    h = gate.helper()
+    monkeypatch.setattr(h, "cache_home", lambda: tmp_path)
+    monkeypatch.setattr(h, "bootstrap", lambda directory: None)
+    monkeypatch.setattr(gate, "helper", lambda: h)
+    async def phase(directory, kind, nodes, collect):
+        return {"status": "PASS", "passed": list(nodes), "owned_cleanup": "PASS"}
+    monkeypatch.setattr(gate, "phase", phase)
+    def denied(self):
+        raise PermissionError("injected cleanup denial")
+    monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", denied)
+    report = asyncio.run(gate.execute("local", 0))
+    assert report["status"] == "INFRA_FAILURE"
+    assert len(report["passed"]) == 9
+    assert report["private_directory_cleanup"] == "UNCONFIRMED"
+    assert dict(__import__("os").environ) == previous_env
+
+
+def test_managed_worker_rejects_unowned_root_before_bootstrap(monkeypatch, tmp_path):
+    h = gate.helper()
+    monkeypatch.setenv("OBLP_MANAGED_INTEGRATION_ALLOW_WRITES", "1")
+    monkeypatch.delenv("OBLP_MANAGED_WORKER_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(h, "bootstrap", lambda directory: pytest.fail("bootstrap must not run"))
+    with pytest.raises(AssertionError, match="explicit parent-owned"):
+        h.worker("unknown")
+
+
+def test_managed_parent_marker_survives_rehomed_posix_cache(monkeypatch, tmp_path):
+    h = gate.helper()
+    directory = tmp_path / "managed-worker-example"
+    directory.mkdir()
+    env = h.child_environment(directory)
+    assert env["OBLP_MANAGED_WORKER_ROOT"] == str(directory.resolve())
+    assert (directory / ".managed-test-owner").read_text("ascii") == env["OBLP_MANAGED_WORKER_TOKEN"]
+    monkeypatch.chdir(directory)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("OBLP_MANAGED_INTEGRATION_ALLOW_WRITES", "1")
+    # Proof of validation independent of platform cache_home and before any JVM.
+    def reached_bootstrap(directory):
+        raise LookupError("validated private root")
+    monkeypatch.setattr(h, "bootstrap", reached_bootstrap)
+    monkeypatch.setattr(h, "cache_home", lambda: directory / ".cache" / "oblp-tests")
+    with pytest.raises(LookupError, match="validated private root"):
+        h.worker("unknown")
+
+
+def test_collision_refuses_external_listener_without_touching_it():
+    with socket.socket() as listener:
+        try:
+            listener.bind(("127.0.0.1", 18080))
+        except OSError:
+            # An existing external socket is also sufficient collision evidence.
+            with pytest.raises(OSError):
+                gate.fixed_ports()
+            return
+        listener.listen()
+        with pytest.raises(OSError):
+            gate.fixed_ports()
+        assert listener.fileno() >= 0

@@ -9,7 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def test_seven_python_combinations_grouped():
     root = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())
-    assert set(root['jobs']) == {'test', 'compatibility', 'results'}
+    assert set(root['jobs']) == {'test', 'compatibility', 'integration', 'results'}
+    assert root['jobs']['integration']['uses'] == './.github/workflows/integration.yml'
     assert root['jobs']['test']['uses'] == './.github/workflows/python-tests.yml'
     config = yaml.safe_load((ROOT / '.github/workflows/python-tests.yml').read_text())
     job = config['jobs']['test']
