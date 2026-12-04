@@ -26,3 +26,51 @@ async def test_missing_bridge_explains_configuration(monkeypatch):
     matcher=SimpleNamespace(send=AsyncMock())
     await admin._dispatch('bot','event',matcher,['editor'])
     assert 'OBLP_EDITOR_BRIDGE_URL' in matcher.send.await_args.args[0]
+
+
+async def test_handle_trust_typed_delegate_and_unconfigured():
+    from nonebot_plugin_onebot_luckperms.commands.editor import handle_trust
+    manager = SimpleNamespace(trust=AsyncMock(return_value='官方已确认'))
+    matcher = SimpleNamespace(send=AsyncMock())
+    await handle_trust('bot', 'event', matcher, manager, 'abcd-0123')
+    manager.trust.assert_awaited_once_with('bot', 'event', 'abcd-0123')
+    matcher.send.assert_awaited_once_with('官方已确认')
+    await handle_trust('bot', 'event', matcher, None, 'abcd-0123')
+    assert '未启用' in matcher.send.await_args.args[0]
+
+
+async def test_trust_send_failure_not_reinvoked():
+    from nonebot_plugin_onebot_luckperms.commands.editor import handle_trust
+    manager = SimpleNamespace(trust=AsyncMock(return_value='官方已确认'))
+    matcher = SimpleNamespace(send=AsyncMock(side_effect=RuntimeError('chat failed')))
+    with pytest.raises(RuntimeError):
+        await handle_trust('bot', 'event', matcher, manager, 'abcd-0123')
+    assert manager.trust.await_count == 1
+
+
+async def test_admin_trust_route_passes_only_nonce(monkeypatch):
+    manager = SimpleNamespace(trust=AsyncMock(return_value='官方已确认'))
+    monkeypatch.setattr(sessions, 'get_editor_manager', lambda: manager)
+    matcher = SimpleNamespace(send=AsyncMock())
+    await admin._dispatch('bot', 'event', matcher, ['trusteditor', 'abcd-0123'])
+    manager.trust.assert_awaited_once_with('bot', 'event', 'abcd-0123')
+    matcher.send.assert_awaited_once_with('官方已确认')
+
+
+@pytest.mark.parametrize('nonce', ['https://evil/key', 'permission.set', '/lp apply', 'A' * 129, '汉字', 'a\n', 'Nonce123', 'ABCD-0123', 'abcd-012g', 'abcd0123', 'abcd-0123\n'])
+async def test_admin_trust_route_rejects_arbitrary_text(monkeypatch, nonce):
+    manager = SimpleNamespace(trust=AsyncMock())
+    monkeypatch.setattr(sessions, 'get_editor_manager', lambda: manager)
+    matcher = SimpleNamespace(send=AsyncMock())
+    await admin._dispatch('bot', 'event', matcher, ['trusteditor', nonce])
+    manager.trust.assert_not_awaited()
+    assert '验证码' in matcher.send.await_args.args[0]
+
+
+async def test_admin_trust_route_rejects_extra_arguments(monkeypatch):
+    manager = SimpleNamespace(trust=AsyncMock())
+    monkeypatch.setattr(sessions, 'get_editor_manager', lambda: manager)
+    matcher = SimpleNamespace(send=AsyncMock())
+    with pytest.raises(admin.CommandUsageError):
+        await admin._dispatch('bot', 'event', matcher, ['trusteditor', 'Nonce', 'command'])
+    manager.trust.assert_not_awaited()

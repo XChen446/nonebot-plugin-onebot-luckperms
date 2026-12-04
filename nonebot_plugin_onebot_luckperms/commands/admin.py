@@ -65,7 +65,7 @@ permission写仅权限/regex权限；不允许group/weight/displayname/meta/pref
 parent操作仅永久继承节点；set不影响临时节点。写操作非原子，失败不自动重试/回滚。
 sync仅推送官方messaging更新，不代表本地重载；可能不支持。
 编辑器（需官方Java桥）：/lp editor | user <id> editor | group <name> editor | applyedits <code>。
-首阶段编辑器采用手动应用码，只编辑既有用户/组节点；不启实时自动应用。
+编辑器只编辑既有用户/组节点；实时连接需 /lp trusteditor <确认码>，手动应用码仍可使用。
 不支持：rename/clone/primarygroup/meta/跨实体事务。"""
 
 
@@ -184,9 +184,9 @@ async def _handler(bot: Bot, event: Event, matcher: Matcher, arg=CommandArg()):
 async def _dispatch(bot, event, matcher, parts):
     cmd = parts[0].lower()
     args = parts[1:]
-    if cmd in {'editor', 'apply', 'applyedits'}:
+    if cmd in {'editor', 'apply', 'applyedits', 'trusteditor'}:
         from ..editor.sessions import get_editor_manager
-        from .editor import handle_editor, handle_apply
+        from .editor import handle_editor, handle_apply, handle_trust
         manager = get_editor_manager()
         if manager is None:
             await matcher.send('编辑器桥未配置或不可用；请管理员安装官方Java编辑扩展并配置 OBLP_EDITOR_BRIDGE_URL/KEY')
@@ -194,6 +194,9 @@ async def _dispatch(bot, event, matcher, parts):
         if cmd == 'editor':
             _need(args, 0, 'editor 不接受额外参数', 0)
             await handle_editor(bot, event, matcher, manager, {'type': 'global'})
+        elif cmd == 'trusteditor':
+            _need(args, 1, 'trusteditor <信任确认码>', 1)
+            await handle_trust(bot, event, matcher, manager, args[0])
         else:
             _need(args, 1, 'applyedits <应用码>', 1)
             await handle_apply(bot, event, matcher, manager, args[0])

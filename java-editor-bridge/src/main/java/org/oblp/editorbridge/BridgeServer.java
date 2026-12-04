@@ -9,7 +9,7 @@ import java.util.concurrent.*;
 import java.io.*;
 
 final class BridgeServer implements AutoCloseable {
-    interface Engine { JsonObject create(JsonObject body); JsonObject apply(JsonObject body); default boolean healthy(){return true;} }
+    interface Engine { JsonObject create(JsonObject body); JsonObject apply(JsonObject body); default JsonObject trust(JsonObject body){throw new BridgeError(503,"unsupported","Trust unavailable");} default JsonObject events(JsonObject body){throw new BridgeError(503,"unsupported","Events unavailable");} default boolean healthy(){return true;} default void close(){} }
     record Config(String listen, int port, String key, int timeoutSeconds) {
         Config { if (key == null || key.isBlank()) throw new IllegalArgumentException("OBLP_EDITOR_BRIDGE_KEY is required"); if(port < 0 || port > 65535 || timeoutSeconds < 1 || timeoutSeconds > 120) throw new IllegalArgumentException("Invalid bridge bounds"); }
         static Config environment() { return new Config(env("OBLP_EDITOR_BRIDGE_LISTEN", "127.0.0.1"), Integer.parseInt(env("OBLP_EDITOR_BRIDGE_PORT", "8081")), System.getenv("OBLP_EDITOR_BRIDGE_KEY"), Integer.parseInt(env("OBLP_EDITOR_BRIDGE_TIMEOUT", "30"))); }
@@ -41,15 +41,15 @@ final class BridgeServer implements AutoCloseable {
             String path=x.getRequestURI().getRawPath();
             if(x.getRequestURI().getRawQuery()!=null) throw BridgeError.bad("Query parameters are not supported");
             if(path.equals("/health") && x.getRequestMethod().equals("GET")) {
-                JsonObject o=new JsonObject();o.addProperty("healthy",engine.healthy());o.addProperty("version","1");o.addProperty("luckPermsVersion","5.5.15");o.addProperty("mode","manual_apply_code");send(x,200,o);return;
+                JsonObject o=new JsonObject();o.addProperty("healthy",engine.healthy());o.addProperty("version","2");o.addProperty("luckPermsVersion","5.5.15");o.addProperty("mode","trust_realtime");send(x,200,o);return;
             }
-            if(!path.equals("/v1/editor/sessions")&&!path.equals("/v1/editor/apply")) throw new BridgeError(404,"not_found","Unknown endpoint");
+            if(!path.equals("/v1/editor/sessions")&&!path.equals("/v1/editor/apply")&&!path.equals("/v1/editor/trust")&&!path.equals("/v1/editor/events")) throw new BridgeError(404,"not_found","Unknown endpoint");
             if(!x.getRequestMethod().equals("POST")) throw new BridgeError(405,"method_not_allowed","POST required");
             String ct=x.getRequestHeaders().getFirst("Content-Type"); if(ct==null || !ct.split(";",2)[0].trim().equalsIgnoreCase("application/json")) throw new BridgeError(415,"unsupported_media_type","JSON required");
             byte[] bytes=x.getRequestBody().readNBytes(1048577); if(bytes.length>1048576) throw new BridgeError(413,"body_too_large","Body exceeds 1 MiB");
             JsonObject body;
             try { body=StrictJson.parse(new String(bytes,StandardCharsets.UTF_8)).getAsJsonObject(); } catch(RuntimeException e) { throw BridgeError.bad("Invalid JSON object"); }
-            Future<JsonObject> f=operations.submit(()->path.endsWith("sessions")?engine.create(body):engine.apply(body));
+            Future<JsonObject> f=operations.submit(()->switch(path){case "/v1/editor/sessions"->engine.create(body);case "/v1/editor/apply"->engine.apply(body);case "/v1/editor/trust"->engine.trust(body);default->engine.events(body);});
             try { send(x,200,f.get(config.timeoutSeconds(),TimeUnit.SECONDS)); }
             catch(TimeoutException e) {
                 // Do not cancel a running official apply or mark it retryable: persistence may continue.
@@ -64,5 +64,5 @@ final class BridgeServer implements AutoCloseable {
         finally { closer.cancel(false);x.close(); }
     }
     private static void send(HttpExchange x,int status,JsonObject body) throws IOException {byte[] data=body.toString().getBytes(StandardCharsets.UTF_8);x.getResponseHeaders().set("Content-Type","application/json; charset=utf-8");x.getResponseHeaders().set("Cache-Control","no-store");x.sendResponseHeaders(status,data.length);x.getResponseBody().write(data);}
-    public void close() {server.stop(1);requests.shutdownNow();operations.shutdown();deadlines.shutdownNow();}
+    public void close() {server.stop(1);requests.shutdownNow();operations.shutdown();deadlines.shutdownNow();engine.close();}
 }

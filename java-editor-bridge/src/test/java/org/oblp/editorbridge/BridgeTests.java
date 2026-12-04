@@ -17,12 +17,50 @@ public final class BridgeTests {
  static void check(boolean b){checks++;if(!b)throw new AssertionError("check "+checks);}
  static JsonObject json(String s){return JsonParser.parseString(s).getAsJsonObject();}
  static void rejects(Runnable f,int http){try{f.run();throw new AssertionError("expected rejection");}catch(BridgeError e){check(e.http==http);}}
+ static String frame(String raw,String signature){JsonObject o=new JsonObject();o.addProperty("msg",raw);o.addProperty("signature",signature);return o.toString();}
  static class TestSender implements Sender {
   Set<String> grants=new HashSet<>();String checked;
   public LuckPermsPlugin getPlugin(){return null;}public String getName(){return "test";}public UUID getUniqueId(){return UUID.fromString("12345678-1234-1234-1234-123456789012");}
   public void sendMessage(Component c){}public Tristate getPermissionValue(String p){checked=p;return grants.contains(p)?Tristate.TRUE:Tristate.FALSE;}public boolean hasPermission(String p){return getPermissionValue(p)==Tristate.TRUE;}public boolean hasPermission(CommandPermission p){return hasPermission(p.getPermission());}public void performCommand(String c){throw new UnsupportedOperationException();}public boolean isConsole(){return false;}
  }
  public static void main(String[] args)throws Exception {
+  int[] lifecycle={0,0};
+  RealtimeEditor.closeInitialized(false,()->{throw new AssertionError("Half-initialized socket must not close");},()->lifecycle[1]++);check(lifecycle[1]==1);
+  RealtimeEditor.closeInitialized(true,()->lifecycle[0]++,()->lifecycle[1]++);check(lifecycle[0]==1&&lifecycle[1]==2);
+  RealtimeEditor.closeInitialized(true,()->{throw new IllegalStateException("fixture close failure");},()->lifecycle[1]++);check(lifecycle[1]==3);
+  check(OfficialEditorEngine.trustNonce(json("{\"nonce\":\"a1b2-c3d4\"}")).equals("a1b2-c3d4"));
+  for(String invalid:List.of("abcdef12","A1B2-C3D4","a1b2-c3d4;cmd","a1b2-c3d4\n","../nonce","a1b2-c3d")) {JsonObject n=new JsonObject();n.addProperty("nonce",invalid);rejects(()->OfficialEditorEngine.trustNonce(n),400);}
+  rejects(()->OfficialEditorEngine.opaque(json("{\"code\":\"a1b2-c3d4\"}"),"code"),400);
+  var algorithm=me.lucko.luckperms.common.webeditor.socket.SignatureAlgorithm.INSTANCE;var keys=algorithm.generateKeyPair();
+  Map<String,RealtimeEditor.AttemptPin> pins=new HashMap<>();Map<String,java.security.PublicKey> officialPending=new HashMap<>();
+  Runnable originalHello=()->officialPending.put("a1b2-c3d4",keys.getPublic());
+  RealtimeEditor.pinAttempt(pins,"a1b2-c3d4","Gen1",keys.getPublic());originalHello.run();check(officialPending.get("a1b2-c3d4").equals(keys.getPublic()));
+  RealtimeEditor.pinAttempt(pins,"a1b2-c3d4","Gen1",algorithm.parsePublicKey(Base64.getEncoder().encodeToString(keys.getPublic().getEncoded())));originalHello.run();check(pins.size()==1);
+  var otherKey=algorithm.generateKeyPair().getPublic();rejects(()->{RealtimeEditor.pinAttempt(pins,"a1b2-c3d4","Gen1",otherKey);officialPending.put("a1b2-c3d4",otherKey);},403);check(officialPending.get("a1b2-c3d4").equals(keys.getPublic()));
+  rejects(()->RealtimeEditor.pinAttempt(pins,"a1b2-c3d4","Gen2",keys.getPublic()),403);check(pins.get("a1b2-c3d4").generation().equals("Gen1"));
+  String ping="{\"type\":\"ping\",\"time\":1}";String signed=algorithm.sign(keys.getPrivate(),ping);
+  check(RealtimeEditor.verifiedFrame(frame(ping,signed),keys.getPublic(),"Current1").get("type").getAsString().equals("ping"));
+  rejects(()->RealtimeEditor.verifiedFrame(frame(ping,signed),null,"Current1"),403);
+  rejects(()->RealtimeEditor.verifiedFrame(frame(ping.replace("1","2"),signed),keys.getPublic(),"Current1"),403);
+  rejects(()->RealtimeEditor.verifiedFrame(frame(ping,signed),algorithm.generateKeyPair().getPublic(),"Current1"),403);
+  String hello="{\"type\":\"hello\",\"sessionId\":\"Current1\"}";
+  check(RealtimeEditor.verifiedFrame(frame(hello,"unsigned"),null,"Current1").has("sessionId"));
+  rejects(()->RealtimeEditor.verifiedFrame(frame(hello,"unsigned"),null,"Old1"),403);
+  rejects(()->RealtimeEditor.verifiedFrame("{\"msg\":\"x\",\"msg\":\"y\",\"signature\":\"s\"}",null,"Current1"),400);
+  check(RealtimeEditor.cleanBrowser("browser\n\u0000x").equals("browserx"));
+  String hash=Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-1").digest(keys.getPublic().getEncoded()));
+  Node trust=me.lucko.luckperms.common.node.types.Meta.builder("lp-editor-key",hash).build();Node ordinary=NodeJsonSerializer.deserializeNode(json("{\"key\":\"test.safe\",\"value\":true}"));
+  Set<Node> before=Set.of(ordinary),after=Set.of(ordinary,trust);
+  OfficialEditorEngine.validateTrustDelta(before,after,keys.getPublic());check(true);
+  rejects(()->OfficialEditorEngine.validateTrustDelta(before,Set.of(trust),keys.getPublic()),409);
+  rejects(()->OfficialEditorEngine.validateTrustDelta(before,after,algorithm.generateKeyPair().getPublic()),409);
+  check(OfficialEditorEngine.rebaseTarget(before,before,after).equals(after));
+  rejects(()->OfficialEditorEngine.rebaseTarget(after,before,after),403);
+  Node unrelated=me.lucko.luckperms.common.node.types.Meta.builder("other","value").build();
+  rejects(()->OfficialEditorEngine.validateTrustDelta(before,Set.of(ordinary,trust,unrelated),keys.getPublic()),409);
+  Node contextual=me.lucko.luckperms.common.node.types.Meta.builder("lp-editor-key","contextual").withContext("server","alpha").build();
+  rejects(()->OfficialEditorEngine.validateTrustDelta(Set.of(contextual),after,keys.getPublic()),409);
+  check(RealtimeEditor.containsText(Component.text("nonceabc").clickEvent(net.kyori.adventure.text.event.ClickEvent.runCommand("/forbidden")),"nonceabc"));
   // Actual official serializer is used in these tests, not custom permission/node algorithms.
   Node protectedNode=NodeJsonSerializer.deserializeNode(json("{\"type\":\"permission\",\"key\":\"group._oblp_builtin_envsuperusers\",\"value\":true}"));
   TestSender sender=new TestSender();var user=new PermissionHolderIdentifier("user",sender.getUniqueId().toString());
@@ -48,12 +86,16 @@ public final class BridgeTests {
   rejects(()->OfficialEditorEngine.decodeNodes(JsonParser.parseString("[{\"key\":\"a\",\"value\":true,\"expiry\":-1}]").getAsJsonArray()),400);
   rejects(()->OfficialEditorEngine.decodeNodes(JsonParser.parseString("[{\"key\":\"a\",\"value\":true,\"context\":{\"a\":42}}]").getAsJsonArray()),400);
   try {new BridgeServer.Config("127.0.0.1",0,"",5);throw new AssertionError();}catch(IllegalArgumentException e){check(true);}
-  BridgeServer.Engine engine=new BridgeServer.Engine(){public JsonObject create(JsonObject o){return json("{\"sessionId\":\"fixture\"}");}public JsonObject apply(JsonObject o){return json("{\"status\":\"no_changes\",\"changes\":0}");}};
+  BridgeServer.Engine engine=new BridgeServer.Engine(){public JsonObject create(JsonObject o){return json("{\"sessionId\":\"fixture\"}");}public JsonObject apply(JsonObject o){return json("{\"status\":\"no_changes\",\"changes\":0}");}public JsonObject trust(JsonObject o){return json("{\"sessionId\":\"fixture\",\"status\":\"trusted\"}");}public JsonObject events(JsonObject o){return json("{\"sessionId\":\"fixture\",\"currentSessionId\":\"fixture\",\"events\":[]}");}};
   try(BridgeServer server=new BridgeServer(engine,new BridgeServer.Config("127.0.0.1",0,"isolated-test-key",5))) {
    server.start();check(server.authenticated("Bearer isolated-test-key"));check(!server.authenticated("Bearer wrong"));check(!server.authenticated(null));
    HttpClient client=HttpClient.newHttpClient();String base="http://127.0.0.1:"+server.port();
    check(send(client,base,"/health","GET",null,null).statusCode()==401);
-   var health=send(client,base,"/health","GET","Bearer isolated-test-key",null);check(health.statusCode()==200);check(json(health.body()).get("healthy").getAsBoolean());
+   var health=send(client,base,"/health","GET","Bearer isolated-test-key",null);check(health.statusCode()==200);check(json(health.body()).get("healthy").getAsBoolean());check(json(health.body()).get("version").getAsString().equals("2"));check(json(health.body()).get("mode").getAsString().equals("trust_realtime"));
+   check(send(client,base,"/v1/editor/trust","POST","Bearer isolated-test-key","{}").statusCode()==200);
+   check(send(client,base,"/v1/editor/events","POST","Bearer isolated-test-key","{}").statusCode()==200);
+   check(send(client,base,"/v1/editor/trust","GET","Bearer isolated-test-key",null).statusCode()==405);
+   check(send(client,base,"/v1/editor/events","POST",null,"{}").statusCode()==401);
    check(send(client,base,"/v1/editor/apply","GET","Bearer isolated-test-key",null).statusCode()==405);
    check(send(client,base,"/v1/editor/apply","POST","Bearer isolated-test-key","{}").statusCode()==200);
    check(send(client,base,"/v1/editor/sessions","POST","Bearer isolated-test-key","{}").statusCode()==200);

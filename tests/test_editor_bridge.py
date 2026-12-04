@@ -305,3 +305,120 @@ async def test_oversized_request_and_invalid_collections_not_sent():
         with pytest.raises(ValueError):
             await client.create_session(OWNER, "bot", {}, SCOPE)
         assert calls == []
+
+
+async def test_v2_health_and_explicit_realtime():
+    async def handler(request):
+        if request.path.endswith('/health'):
+            return web.json_response({**HEALTH, 'version': '2', 'mode': 'trust_realtime'})
+        return web.json_response({**SESSION, 'realtime': True})
+    async with endpoint(handler) as client:
+        assert (await client.health())['version'] == '2'
+        assert (await create(client))['realtime'] is True
+
+
+@pytest.mark.parametrize('version,mode', [('1', 'trust_realtime'), ('2', 'manual_apply_code'),
+                                        (2, 'trust_realtime'), (True, 'trust_realtime')])
+async def test_health_exact_tuple(version, mode):
+    async with scripted({**HEALTH, 'version': version, 'mode': mode}) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.health()
+
+
+async def test_v2_requires_realtime_and_v1_forbids_true():
+    for health, response in [(dict(HEALTH, version='2', mode='trust_realtime'), SESSION),
+                             (HEALTH, dict(SESSION, realtime=True))]:
+        async def handler(request):
+            return web.json_response(health if request.path.endswith('/health') else response)
+        async with endpoint(handler) as client:
+            await client.health()
+            with pytest.raises(BridgeProtocolError):
+                await create(client)
+
+
+@pytest.mark.parametrize('status', ['trusted', 'rejected'])
+async def test_trust_wire(status):
+    response = {'sessionId': 'FixtureKey123', 'status': status}
+    async with scripted(response) as (client, calls):
+        assert await client.trust('FixtureKey123', 'abcd-0123', OWNER, 'bot-123', CONTEXTS) == response
+        assert calls[0]['path'].endswith('/v1/editor/trust')
+        assert calls[0]['body'] == {'sessionId': 'FixtureKey123', 'nonce': 'abcd-0123',
+                                   'owner': OWNER, 'botId': 'bot-123', 'contexts': CONTEXTS.to_pairs()}
+
+
+@pytest.mark.parametrize('nonce', ['', 'a-b', 'a\n', '汉字', 'A' * 129, None, 'Nonce123', 'ABCD-0123', 'abcd-012g', 'abcd0123', 'abcd-0123\n'])
+async def test_invalid_trust_nonce_not_sent(nonce):
+    async with scripted({}) as (client, calls):
+        with pytest.raises(ValueError):
+            await client.trust('FixtureKey123', nonce, OWNER, 'bot-123', CONTEXTS)
+        assert not calls
+
+
+def event_response(events=(), current='FixtureKey123'):
+    return {'sessionId': 'FixtureKey123', 'currentSessionId': current,
+            'expiresAt': int(time.time()) + 300, 'events': list(events)}
+
+
+async def test_events_wire_browser_is_only_safe_display():
+    response = event_response([{'type': 'trust_required', 'nonce': 'abcd-0123',
+                               'browser': '\nChrome\u202e\x00' + 'x' * 200}])
+    async with scripted(response) as (client, calls):
+        data = await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS)
+        assert len(data['events'][0]['browser']) == 160
+        assert data['events'][0]['browser'].startswith('Chrome')
+        assert '\u202e' not in data['events'][0]['browser']
+        assert calls[0]['path'].endswith('/v1/editor/events')
+        assert 'nonce' not in calls[0]['body']
+
+
+@pytest.mark.parametrize('events', [[{'type': 'evil', 'payload': 'SECRET'}],
+    [{'type': 'trust_required'}], [{'type': 'trust_required', 'nonce': 'bad/key'}],
+    [{'type': 'trust_required', 'nonce': 'Nonce123'}], [{'type': 'trust_required', 'nonce': 'ABCD-0123'}],
+    [{'type': 'trust_required', 'nonce': 'abcd-012g'}], [{'type': 'trust_required', 'nonce': 'abcd-0123\n'}],
+    [{'type': 'connected', 'nonce': 'abcd-0123'}], [{'type': 'partial', 'newSessionId': 'Next'}],
+    [{'type': 'applied', 'changes': True}], [{'type': 'connected', 'browser': {}}],
+    [{'type': 'connected'}] * 257])
+async def test_events_reject_unsafe_schema(events):
+    async with scripted(event_response(events)) as (client, _):
+        with pytest.raises(BridgeProtocolError) as error:
+            await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS)
+        assert 'SECRET' not in str(error.value)
+
+
+async def test_events_followup_exact_id_and_expiry():
+    response = event_response(current='Next')
+    response['events'] = [{'type': 'applied', 'newSessionId': 'Next', 'expiresAt': response['expiresAt']}]
+    async with scripted(response) as (client, _):
+        assert (await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS))['currentSessionId'] == 'Next'
+    for update in [{'currentSessionId': 'Foreign'}, {'expiresAt': True},
+                   {'expiresAt': int(time.time()) + 1000}, {'events': []}]:
+        async with scripted({**response, **update}) as (client, _):
+            with pytest.raises(BridgeProtocolError):
+                await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS)
+
+
+@pytest.mark.parametrize('kind', ['trust_required', 'connected', 'applied', 'rejected',
+                                 'partial', 'unknown', 'closed', 'followup_failed'])
+async def test_all_event_types_allow_current_typed_expiry(kind):
+    response = event_response()
+    event = {'type': kind, 'expiresAt': response['expiresAt']}
+    if kind == 'trust_required':
+        event['nonce'] = 'abcd-0123'
+    response['events'] = [event]
+    async with scripted(response) as (client, _):
+        data = await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS)
+        assert data['events'] == [event]
+
+
+@pytest.mark.parametrize('expiry', [True, 'future', int(time.time()) - 1,
+                                    int(time.time()) + 1000, int(time.time()) + 400])
+@pytest.mark.parametrize('kind', ['trust_required', 'connected'])
+async def test_nonfollowup_event_expiry_must_be_valid_and_match_top(kind, expiry):
+    response = event_response()
+    event = {'type': kind, 'expiresAt': expiry}
+    if kind == 'trust_required':
+        event['nonce'] = 'abcd-0123'
+    response['events'] = [event]
+    async with scripted(response) as (client, _):
+        with pytest.raises(BridgeProtocolError):
+            await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS)

@@ -1,4 +1,4 @@
-"""Bounded HTTP transport for the Java manual-code editor bridge.
+"""Bounded typed HTTP transport for the Java editor bridge.
 
 Only the Java bridge talks to the official editor and applies changes. This
 client does not evaluate permissions, trust signatures, or apply snapshots.
@@ -11,6 +11,8 @@ import json
 import math
 import re
 import time
+import unicodedata
+from typing import Literal, TypedDict
 from collections.abc import Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
@@ -22,6 +24,88 @@ from ..backend.models import BackendError, ContextSet
 
 _MAX_BYTES = 2 * 1024 * 1024
 _CODE = re.compile(r"[A-Za-z0-9]{1,128}\Z", re.ASCII)
+_NONCE = re.compile(r"[0-9a-f]{4}-[0-9a-f]{4}\Z", re.ASCII)
+_MAX_EVENTS = 256
+
+
+class TrustResponse(TypedDict):
+    sessionId: str
+    status: Literal["trusted", "rejected"]
+
+
+class EditorEvent(TypedDict, total=False):
+    type: Literal["trust_required", "connected", "applied", "rejected", "partial", "unknown", "closed", "followup_failed"]
+    nonce: str
+    browser: str
+    newSessionId: str
+    changes: int
+    expiresAt: int
+
+
+class EventsResponse(TypedDict):
+    sessionId: str
+    currentSessionId: str
+    events: list[EditorEvent]
+    expiresAt: int
+
+
+def validate_events(data: object, session_id: str) -> EventsResponse:
+    """Validate the bounded typed plane, never pass through remote components.
+
+    Browser names are untrusted display hints: bounded, single-line and stripped
+    of Unicode control/format characters (including bidi overrides).
+    """
+    try:
+        if not isinstance(data, dict) or data.get("sessionId") != session_id:
+            raise ValueError
+        current = data["currentSessionId"]
+        if not isinstance(current, str) or not _CODE.fullmatch(current):
+            raise ValueError
+        events = data["events"]
+        if not isinstance(events, list) or len(events) > _MAX_EVENTS:
+            raise ValueError
+        expiry = data["expiresAt"]
+        if type(expiry) is not int or not time.time() < expiry <= time.time() + 900:
+            raise ValueError
+        checked = []
+        types = {"trust_required", "connected", "applied", "rejected", "partial", "unknown", "closed", "followup_failed"}
+        for item in events:
+            if (not isinstance(item, dict) or set(item) - {"type", "nonce", "browser", "newSessionId", "changes", "expiresAt"}
+                    or not isinstance(item.get("type"), str) or item["type"] not in types):
+                raise ValueError
+            event = dict(item)
+            for field, grammar in (("nonce", _NONCE), ("newSessionId", _CODE)):
+                if field in event and (not isinstance(event[field], str) or not grammar.fullmatch(event[field])):
+                    raise ValueError
+            if event["type"] == "trust_required" and "nonce" not in event:
+                raise ValueError
+            if "nonce" in event and event["type"] != "trust_required":
+                raise ValueError
+            if "newSessionId" in event and event["type"] != "applied":
+                raise ValueError
+            if "changes" in event and (type(event["changes"]) is not int or not 0 <= event["changes"] <= 2147483647):
+                raise ValueError
+            if "expiresAt" in event and (type(event["expiresAt"]) is not int
+                    or not time.time() < event["expiresAt"] <= time.time() + 900
+                    or event["expiresAt"] != expiry):
+                raise ValueError
+            if "browser" in event:
+                browser = event["browser"]
+                if not isinstance(browser, str) or len(browser) > 4096:
+                    raise ValueError
+                browser.encode("utf-8")
+                event["browser"] = "".join(c for c in browser
+                                          if not unicodedata.category(c).startswith("C")
+                                          and unicodedata.category(c) not in {"Zl", "Zp"}
+                                          and c not in "[]")[:160]
+            checked.append(event)
+        if current != session_id:
+            followups = [event for event in checked if event.get("newSessionId") == current]
+            if not followups or followups[-1].get("expiresAt") != expiry:
+                raise ValueError
+        return {"sessionId": session_id, "currentSessionId": current, "events": checked, "expiresAt": expiry}
+    except (ValueError, TypeError, KeyError, UnicodeError):
+        raise BridgeProtocolError("Invalid editor bridge events response") from None
 
 
 class BridgeError(BackendError):
@@ -148,6 +232,7 @@ class EditorBridgeClient:
         self._timeout = aiohttp.ClientTimeout(total=float(timeout))
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
+        self._contract: tuple[str, str] | None = None
 
     async def start(self) -> None:
         if self._session is None or self._session.closed:
@@ -215,10 +300,12 @@ class EditorBridgeClient:
 
     async def health(self) -> dict:
         data = await self._request("GET", "/health")
-        if (type(data.get("healthy")) is not bool or data.get("version") != "1"
-                or data.get("luckPermsVersion") != "5.5.15"
-                or data.get("mode") != "manual_apply_code"):
+        version, mode = data.get("version"), data.get("mode")
+        if (type(data.get("healthy")) is not bool or type(version) is not str or type(mode) is not str
+                or (version, mode) not in {("1", "manual_apply_code"), ("2", "trust_realtime")}
+                or data.get("luckPermsVersion") != "5.5.15"):
             raise BridgeProtocolError("Unsupported or invalid editor bridge health response")
+        self._contract = (version, mode)
         return data
 
     @staticmethod
@@ -247,9 +334,36 @@ class EditorBridgeClient:
                 raise ValueError
             if "snapshot" in data and not isinstance(data["snapshot"], dict):
                 raise ValueError
+            if "realtime" in data and type(data["realtime"]) is not bool:
+                raise ValueError
+            if self._contract == ("2", "trust_realtime") and "realtime" not in data:
+                raise ValueError
+            if self._contract == ("1", "manual_apply_code") and data.get("realtime", False):
+                raise ValueError
         except (ValueError, TypeError, KeyError):
             raise BridgeProtocolError("Invalid editor bridge session response") from None
         return data
+
+    async def trust(self, session_id: str, nonce: str, owner: str,
+                    bot_id: str, contexts: ContextSet) -> TrustResponse:
+        payload = self._binding(owner, bot_id, contexts)
+        if (not isinstance(session_id, str) or not _CODE.fullmatch(session_id)
+                or not isinstance(nonce, str) or not _NONCE.fullmatch(nonce)):
+            raise ValueError("Invalid editor session id or trust nonce")
+        payload.update(sessionId=session_id, nonce=nonce)
+        data = await self._request("POST", "/v1/editor/trust", payload)
+        if (data.get("sessionId") != session_id or not isinstance(data.get("status"), str)
+                or data["status"] not in {"trusted", "rejected"}):
+            raise BridgeProtocolError("Invalid editor bridge trust response")
+        return {"sessionId": session_id, "status": data["status"]}
+
+    async def events(self, session_id: str, owner: str,
+                     bot_id: str, contexts: ContextSet) -> EventsResponse:
+        payload = self._binding(owner, bot_id, contexts)
+        if not isinstance(session_id, str) or not _CODE.fullmatch(session_id):
+            raise ValueError("Invalid editor session id")
+        payload.update(sessionId=session_id)
+        return validate_events(await self._request("POST", "/v1/editor/events", payload), session_id)
 
     async def apply(self, session_id: str, code: str, owner: str,
                     bot_id: str, contexts: ContextSet) -> dict:

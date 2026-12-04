@@ -282,3 +282,179 @@ async def test_unconfigured_handlers():
     await handle_editor(None, None, matcher, None, {"type": "global"})
     await handle_apply(None, None, matcher, None, "ABC")
     assert all("未启用" in call.args[0] for call in matcher.send.await_args_list)
+
+
+async def realtime_open(harness, events=None):
+    manager, bridge, _, contexts, bot, event = harness
+    bridge.create_session.return_value['realtime'] = True
+    bridge.events = AsyncMock(return_value={'sessionId': 'abc123', 'currentSessionId': 'abc123',
+                                           'expiresAt': int(time.time()) + 300, 'events': events or []})
+    bridge.trust = AsyncMock(return_value={'sessionId': 'abc123', 'status': 'trusted'})
+    bot.send = AsyncMock()
+    manager._poll_interval = 0.001
+    await opened(harness)
+    return manager, bridge, bot, event
+
+
+async def test_manual_v1_never_starts_listener(harness):
+    manager, _, _, _, _, _ = harness
+    await opened(harness)
+    assert manager._poll_interval == 2.0
+    assert not manager._listeners and not manager._listener_tasks
+
+
+async def test_trust_fresh_central_binding_and_no_nonce_echo(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    try:
+        message = await manager.trust(bot, event, 'cafe-0123')
+        assert '官方确认' in message and 'cafe-0123' not in message
+        ctx = harness[3][0]
+        harness[2].assert_awaited_with(bot, event, 'luckperms.trusteditor')
+        bridge.trust.assert_awaited_once_with('abc123', 'cafe-0123', ctx.subject_id, 'bot42', ctx.query_options.contexts)
+        harness[2].return_value = False
+        assert '权限' in await manager.trust(bot, event, 'cafe-0123')
+        assert bridge.trust.await_count == 1
+    finally:
+        await manager.close()
+
+
+async def test_trust_foreign_bot_and_terminal_do_not_send(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    try:
+        for invalid in ('bad/code', 'Nonce123', 'ABCD-0123', 'abcd-012g', 'abcd0123', 'abcd-0123\n'):
+            assert '验证码' in await manager.trust(bot, event, invalid)
+        bot.self_id = 'other'
+        assert '未找到' in await manager.trust(bot, event, 'abcd-0123')
+        bot.self_id = 'bot42'
+        manager._sessions['abc123'].state = 'unknown'
+        assert '结束' in await manager.trust(bot, event, 'abcd-0123')
+        bridge.trust.assert_not_awaited()
+    finally:
+        await manager.close()
+
+
+async def test_realtime_poll_fixed_context_followup_and_send_failure(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    original_ctx = harness[3][0]
+    expiry = int(time.time()) + 400
+    polled = asyncio.Event()
+    async def events(session_id, owner, bot_id, contexts):
+        assert contexts == original_ctx.query_options.contexts
+        if session_id == 'abc123':
+            return {'sessionId': session_id, 'currentSessionId': 'next123', 'expiresAt': expiry,
+                    'events': [{'type': 'trust_required', 'nonce': 'abcd-0123', 'browser': '\nChrome\u202e', 'expiresAt': expiry},
+                               {'type': 'connected', 'expiresAt': expiry},
+                               {'type': 'applied', 'newSessionId': 'next123', 'expiresAt': expiry, 'changes': 1}]}
+        polled.set()
+        return {'sessionId': session_id, 'currentSessionId': session_id, 'expiresAt': expiry, 'events': []}
+    bridge.events.side_effect = events
+    bot.send.side_effect = RuntimeError('CHATSECRET')
+    ctx = harness[3][0]
+    harness[3][0] = LPContext(ctx.subject_id, ctx.identity, QueryOptions(contexts=ContextSet.from_dict({'server': 'new'})))
+    try:
+        await asyncio.wait_for(polled.wait(), 1)
+        assert 'abc123' not in manager._sessions
+        session = manager._sessions['next123']
+        assert session.generation == 1 and session.expires_at == expiry and session.state == 'ready'
+        assert all(call.args == (bot, event, 'luckperms.editor') for call in harness[2].await_args_list)
+        assert bot.send.await_args_list[0].args[0] is event
+        assert '\u202e' not in bot.send.await_args_list[0].args[1]
+        assert 'trusteditor abcd-0123' in bot.send.await_args_list[0].args[1]
+        assert len(manager._listeners) == 1
+    finally:
+        await manager.close()
+    assert not manager._listener_tasks and not manager._listeners
+
+
+@pytest.mark.parametrize('kind,state', [('partial', 'completed'), ('unknown', 'unknown'),
+                                      ('rejected', 'failed'), ('followup_failed', 'completed')])
+async def test_realtime_terminal_results_never_allow_replay(harness, kind, state):
+    manager, bridge, bot, event = await realtime_open(harness, [{'type': kind}])
+    task = next(iter(manager._listeners.values()))
+    try:
+        await asyncio.wait_for(task, 1)
+        assert manager._sessions['abc123'].state == state
+        await manager.apply(bot, event, 'Code')
+        bridge.apply.assert_not_awaited()
+    finally:
+        await manager.close()
+
+
+async def test_poll_revocation_stops_before_bridge(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    harness[2].return_value = False
+    try:
+        await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
+        bridge.events.assert_not_awaited()
+    finally:
+        await manager.close()
+
+
+async def test_supersede_and_shutdown_await_cancel_cleanup_before_bridge_close(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+    async def pending(*args):
+        entered.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaned.set()
+    bridge.events.side_effect = pending
+    await asyncio.wait_for(entered.wait(), 1)
+    old = next(iter(manager._listeners.values()))
+    bridge.create_session.return_value = {**bridge.create_session.return_value,
+        'sessionId': 'next123', 'url': 'https://luckperms.net/editor/next123'}
+    assert 'next123' in await asyncio.wait_for(manager.open(bot, event, {'type': 'global'}), 1)
+    assert len(manager._listeners) == 1
+    async def close():
+        assert cleaned.is_set() and old.done()
+    bridge.close.side_effect = close
+    await asyncio.wait_for(manager.close(), 1)
+    assert not manager._listener_tasks
+
+
+async def test_forged_current_session_event_cannot_rebind(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    bridge.events.return_value['currentSessionId'] = 'Foreign'
+    try:
+        await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
+        assert 'Foreign' not in manager._sessions
+        assert manager._current[next(iter(manager._current))] == 'abc123'
+        assert manager._sessions['abc123'].state == 'failed'
+    finally:
+        await manager.close()
+
+
+async def test_manual_success_listener_still_advances_generation(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    expiry = int(time.time()) + 350
+    advanced = asyncio.Event()
+    async def events(session_id, *args):
+        if session_id == 'abc123':
+            return {'sessionId': session_id, 'currentSessionId': 'next123', 'expiresAt': expiry,
+                    'events': [{'type': 'applied', 'newSessionId': 'next123', 'expiresAt': expiry}]}
+        advanced.set()
+        return {'sessionId': session_id, 'currentSessionId': session_id, 'expiresAt': expiry, 'events': []}
+    bridge.events.side_effect = events
+    try:
+        assert '已应用' in await manager.apply(bot, event, 'ManualCode')
+        assert manager._sessions['abc123'].state == 'completed'
+        await asyncio.wait_for(advanced.wait(), 1)
+        assert manager._sessions['next123'].state == 'ready'
+        assert manager._sessions['next123'].generation == 1
+        assert manager._sessions['next123'].expires_at == expiry
+        assert 'abc123' not in manager._sessions
+    finally:
+        await manager.close()
+
+
+async def test_manual_partial_never_reopened_by_queued_followup(harness):
+    manager, bridge, bot, event = await realtime_open(harness)
+    bridge.apply.return_value['status'] = 'partial'
+    try:
+        assert '部分' in await manager.apply(bot, event, 'ManualCode')
+        await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
+        bridge.events.assert_not_awaited()
+        assert manager._sessions['abc123'].replay_blocked
+    finally:
+        await manager.close()

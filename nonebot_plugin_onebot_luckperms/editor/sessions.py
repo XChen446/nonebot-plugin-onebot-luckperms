@@ -1,4 +1,4 @@
-"""Process-local manual-code coordination; Java remains the final authority.
+"""Process-local manual/realtime coordination; Java remains final authority.
 
 No editor payload, permission evaluation or remote write retry lives here. A
 session is selected only by the freshly checked owner UUID and bot ID. Local
@@ -21,7 +21,7 @@ from ..adapter.identity import subject_uuid
 from ..backend.models import ContextSet
 from ..core.registry import NodeRegistry
 from ..message import msg
-from .bridge import BridgeHTTPError
+from .bridge import BridgeHTTPError, _NONCE, validate_events
 
 _CODE = re.compile(r"[A-Za-z0-9]{1,128}\Z", re.ASCII)
 _DENIED = "无权执行此命令（官方权限检查拒绝或不可用）"
@@ -33,6 +33,10 @@ class EditorBridge(Protocol):
                              scope: Mapping, known_permissions=()) -> dict: ...
     async def apply(self, session_id: str, code: str, owner: str,
                     bot_id: str, contexts: ContextSet) -> dict: ...
+    async def trust(self, session_id: str, nonce: str, owner: str,
+                    bot_id: str, contexts: ContextSet) -> dict: ...
+    async def events(self, session_id: str, owner: str,
+                     bot_id: str, contexts: ContextSet) -> dict: ...
     async def close(self) -> None: ...
 
 
@@ -44,6 +48,9 @@ class _Session:
     expires_at: int
     scope: dict
     state: str = "ready"
+    realtime: bool = False
+    generation: int = 0
+    replay_blocked: bool = False
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
 
 
@@ -65,6 +72,10 @@ class EditorSessionManager:
         self._current: dict[tuple[str, str], str] = {}
         self._lock = asyncio.Lock()
         self._closed = False
+        self._listeners: dict[tuple[str, str], asyncio.Task] = {}
+        # Track cancelled superseded tasks too, until shutdown awaits cleanup.
+        self._listener_tasks: set[asyncio.Task] = set()
+        self._poll_interval = 2.0
 
     async def _authorize(self, bot, event, permission: str):
         try:
@@ -95,6 +106,149 @@ class EditorSessionManager:
                 key = (session.owner, session.bot_id)
                 if self._current.get(key) == session_id:
                     del self._current[key]
+                    listener = self._listeners.pop(key, None)
+                    if listener is not None:
+                        listener.cancel()
+
+    def _start_listener(self, key, session, bot, event, contexts):
+        previous = self._listeners.pop(key, None)
+        if previous is not None:
+            previous.cancel()  # Never await a task while holding the global lock.
+        task = asyncio.create_task(self._listen(key, session, bot, event, contexts))
+        self._listeners[key] = task
+        self._listener_tasks.add(task)
+        task.add_done_callback(self._listener_tasks.discard)
+
+    async def _send(self, bot, event, text: str) -> None:
+        try:
+            await bot.send(event, text)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Chat delivery does not alter an authorized/persisted apply result.
+            pass
+
+    async def _listen(self, key, session, bot, event, contexts) -> None:
+        task = asyncio.current_task()
+        try:
+            while True:
+                await asyncio.sleep(self._poll_interval)
+                binding = await self._authorize(bot, event, "luckperms.editor")
+                if binding is None or binding[:2] != key:
+                    await self._send(bot, event, "编辑器实时监听已停止：当前官方权限检查拒绝或不可用。")
+                    return
+                async with session.lock:
+                    async with self._lock:
+                        if (self._closed or self._listeners.get(key) is not task
+                                or self._current.get(key) != session.session_id):
+                            return
+                        if session.expires_at <= time.time():
+                            session.state = "failed"
+                            return
+                        if session.state in {"unknown", "failed"} or session.replay_blocked:
+                            return
+                        if session.state == "applying":
+                            continue
+                        requested_id = session.session_id
+                    # No new chat event exists: preserve creation-time context;
+                    # central checks and Java refresh current official permissions.
+                    data = validate_events(await self.bridge.events(
+                        requested_id, key[0], key[1], contexts), requested_id)
+                    messages = []
+                    async with self._lock:
+                        if (self._closed or self._listeners.get(key) is not task
+                                or self._current.get(key) != requested_id):
+                            return
+                        current = data["currentSessionId"]
+                        followups = [e["newSessionId"] for e in data["events"] if "newSessionId" in e]
+                        # Only a typed successful event may advance this owner's
+                        # generation; a foreign/current-only ID cannot select one.
+                        if current != requested_id and (not followups or followups[-1] != current):
+                            raise ValueError("unbound editor generation")
+                        terminal = False
+                        for item in data["events"]:
+                            kind = item["type"]
+                            if kind == "trust_required":
+                                browser = item.get("browser", "")
+                                hint = f"（浏览器：{browser}）" if browser else ""
+                                messages.append("编辑器请求连接" + hint + "。仅在确认这是你打开的页面后，在当前聊天发送 /lp trusteditor " + item["nonce"] + "；请勿转发验证码。")
+                            elif kind == "connected":
+                                messages.append("编辑器已通过官方信任连接；网页保存结果将在当前聊天回显，并非私聊发送。")
+                            elif kind == "applied":
+                                if not terminal:
+                                    session.state = "completed"
+                                messages.append(msg('editor_applied'))
+                            elif kind == "partial":
+                                session.state = "completed"
+                                terminal = True
+                                messages.append(msg('editor_partial'))
+                            elif kind == "unknown":
+                                session.state = "unknown"
+                                terminal = True
+                                messages.append(msg('editor_unknown'))
+                            elif kind in {"rejected", "closed"}:
+                                session.state = "failed"
+                                terminal = True
+                                messages.append("编辑器会话已关闭或请求被拒绝；请重新打开编辑器。")
+                            elif kind == "followup_failed":
+                                session.state = "completed"
+                                terminal = True
+                                messages.append("变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。")
+                        if current != requested_id:
+                            if terminal or current in self._sessions:
+                                raise ValueError("invalid editor followup")
+                            del self._sessions[requested_id]
+                            session = _Session(current, key[0], key[1], data["expiresAt"],
+                                               session.scope, realtime=True, generation=session.generation + 1)
+                            self._sessions[current] = session
+                            self._current[key] = current
+                    for text in messages:
+                        await self._send(bot, event, text)
+                    if terminal:
+                        return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            # Never expose raw bridge errors, nonce, tokens or payloads.
+            async with self._lock:
+                if self._listeners.get(key) is task and self._current.get(key) == session.session_id:
+                    if session.state == "ready":
+                        session.state = "failed"
+            await self._send(bot, event, "编辑器实时监听已停止；请查询官方状态后重新打开，勿重复应用未知变更。")
+        finally:
+            if self._listeners.get(key) is task:
+                self._listeners.pop(key, None)
+
+    async def trust(self, bot, event, nonce: str) -> str:
+        binding = await self._authorize(bot, event, "luckperms.trusteditor")
+        if binding is None:
+            return msg('permission_denied')
+        if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
+            return "信任验证码须为 xxxx-xxxx 格式，每个 x 为小写十六进制字符（0至9、a至f）；不要提交链接。"
+        owner, bot_id, contexts = binding
+        key = (owner, bot_id)
+        async with self._lock:
+            session = self._sessions.get(self._current.get(key, ""))
+            if self._closed:
+                return "编辑器服务未启用。"
+            if session is None or not session.realtime:
+                return "未找到你在此机器人上的实时编辑会话，请先打开编辑器。"
+        async with session.lock:
+            async with self._lock:
+                if (self._closed or self._current.get(key) != session.session_id
+                        or session.state != "ready" or session.expires_at <= time.time()):
+                    return "此编辑会话已结束或过期，请重新打开编辑器。"
+            try:
+                data = await self.bridge.trust(session.session_id, nonce, owner, bot_id, contexts)
+                if data.get("sessionId") != session.session_id or data.get("status") not in {"trusted", "rejected"}:
+                    raise ValueError("invalid trust response")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return "编辑器信任请求失败或被拒绝；请确认当前页面及验证码，不要转发验证码。"
+            if data["status"] == "rejected":
+                return "编辑器信任请求被拒绝；请确认当前页面及验证码。"
+            return "编辑器信任已由官方确认；请等待页面连接后保存。"
 
     async def open(self, bot, event, scope: Mapping) -> str:
         binding = await self._authorize(bot, event, "luckperms.editor")
@@ -131,7 +285,9 @@ class EditorSessionManager:
                 if (not isinstance(session_id, str) or not _CODE.fullmatch(session_id)
                         or data["url"] != "https://luckperms.net/editor/" + session_id
                         or type(expiry) is not int or not time.time() < expiry <= 253402300799
-                        or data["scope"] != scope or session_id in self._sessions):
+                        or data["scope"] != scope or session_id in self._sessions
+                        or type(data.get("realtime", False)) is not bool
+                        or (data.get("realtime", False) and not callable(getattr(self.bridge, "events", None)))):
                     raise ValueError("invalid session response")
             except asyncio.CancelledError:
                 raise
@@ -140,11 +296,18 @@ class EditorSessionManager:
             if previous is not None:
                 previous.state = "failed"
                 del self._sessions[previous.session_id]
-            session = _Session(session_id, owner, bot_id, expiry, scope)
+            session = _Session(session_id, owner, bot_id, expiry, scope, realtime=data.get("realtime", False))
             self._sessions[session_id] = session
             self._current[key] = session_id
+            if session.realtime:
+                self._start_listener(key, session, bot, event, contexts)
+            else:
+                old_listener = self._listeners.pop(key, None)
+                if old_listener is not None:
+                    old_listener.cancel()
             return ("编辑器链接仅供本次发起者使用，请勿转发；本消息回显于当前聊天，并非私聊发送。\n"
-                    + data["url"] + "\n完成编辑后使用 /lp applyedits <code>；仅支持现有用户/组，范围由服务端固定。")
+                    + data["url"] + ("\n实时模式：请等待当前聊天的验证码提示，确认本人页面后使用 /lp trusteditor xxxx-xxxx；连接后在网页保存，结果回显于当前聊天。"
+                                     if session.realtime else "\n完成编辑后使用 /lp applyedits <code>；仅支持现有用户/组，范围由服务端固定。"))
 
     async def apply(self, bot, event, code: str, *, session_id: str | None = None) -> str:
         binding = await self._authorize(bot, event, "luckperms.applyedits")
@@ -175,6 +338,10 @@ class EditorSessionManager:
                 return "编辑会话已过期，请重新打开编辑器。"
             session.state = "applying"
         async with session.lock:
+            async with self._lock:
+                if (self._closed or self._current.get((owner, bot_id)) != session.session_id
+                        or session.state != "applying"):
+                    return "此会话已结束，不能重复应用；请重新打开编辑器。"
             try:
                 # From this boundary onward cancellation/transport failure is
                 # ambiguous: the request may already have reached Java.
@@ -201,6 +368,7 @@ class EditorSessionManager:
                 return msg('editor_unknown')
             if status == "partial":
                 session.state = "completed"
+                session.replay_blocked = True
                 return msg('editor_partial')
             session.state = "completed"
             if status == "no_changes":
@@ -216,6 +384,12 @@ class EditorSessionManager:
                     session.state = "unknown"
                 elif session.state == "ready":
                     session.state = "failed"
+            listeners = tuple(self._listener_tasks)
+            self._listeners.clear()
+            for task in listeners:
+                task.cancel()
+        # Cancellation may require listener finally blocks; do not hold _lock.
+        await asyncio.gather(*listeners, return_exceptions=True)
         await self.bridge.close()
 
 

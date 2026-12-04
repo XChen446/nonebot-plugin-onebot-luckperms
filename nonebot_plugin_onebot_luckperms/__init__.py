@@ -44,7 +44,7 @@ def _register_builtin_nodes():
     for key in (
         "luckperms.*", "luckperms.help", "luckperms.info", "luckperms.sync",
         "luckperms.check", "luckperms.tree", "luckperms.editor",
-        "luckperms.applyedits", "luckperms.user.info", "luckperms.user.permission",
+        "luckperms.applyedits", "luckperms.trusteditor", "luckperms.user.info", "luckperms.user.permission",
         "luckperms.user.parent", "luckperms.user.promote", "luckperms.user.demote",
         "luckperms.user.clear", "luckperms.user.create", "luckperms.user.delete",
         "luckperms.user.list", "luckperms.group.info", "luckperms.group.permission",
