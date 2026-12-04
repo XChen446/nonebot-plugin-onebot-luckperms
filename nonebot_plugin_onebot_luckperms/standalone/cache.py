@@ -111,8 +111,9 @@ class _ProcessLock:
             if (_is_link(after) or not stat.S_ISREG(opened.st_mode)
                     or (opened.st_dev, opened.st_ino) != (after.st_dev, after.st_ino)):
                 raise ArtifactError("invalid cache lock file")
-            if os.fstat(fd).st_size == 0:
-                self.file.write(b"\0")
+            # Both OS lock APIs can lock beyond EOF. Initialize byte zero only
+            # AFTER ownership: pre-lock size-check/write races with another
+            # process taking the Windows byte-range lock and raises EACCES.
             while True:
                 try:
                     if os.name == "nt":
@@ -123,14 +124,19 @@ class _ProcessLock:
                         import fcntl
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.locked = True
-                    return self
+                    break
                 except OSError as exc:
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
                     await asyncio.sleep(0.05)
+            if os.fstat(fd).st_size == 0:
+                self.file.seek(0)
+                self.file.write(b"\0")
+            return self
         except BaseException:
-            self.file.close()
+            self.file.close()  # Closing also releases any acquired OS lock.
             self.file = None
+            self.locked = False
             raise
 
     async def __aexit__(self, *exc):

@@ -290,7 +290,8 @@ async def test_real_task_cancel_during_startup_or_shutdown_still_attempts_every_
     assert not plugin._initialized
 
 
-async def test_cancel_during_failed_init_cleanup_chains_primary(lifecycle):
+@pytest.mark.parametrize("cancel_count", [1, 2])
+async def test_cancel_during_failed_init_cleanup_chains_primary(lifecycle, cancel_count):
     primary = ValueError("registration failed")
     lifecycle.register.side_effect = primary
     entered, release = asyncio.Event(), asyncio.Event()
@@ -298,14 +299,36 @@ async def test_cancel_during_failed_init_cleanup_chains_primary(lifecycle):
         entered.set()
         await release.wait()
     lifecycle.manager.close.side_effect = close
-    task = asyncio.create_task(plugin._init())
+    raised_cancellation = []
+    async def initialize():
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await plugin._init()
+        # Assert the exact exception produced by our coroutine, BEFORE Task's
+        # version-dependent cancellation transport adds any context wrappers.
+        assert caught.value.__cause__ is primary
+        raised_cancellation.append(caught.value)
+        raise caught.value
+    task = asyncio.create_task(initialize())
     await entered.wait()
-    task.cancel()
-    task.cancel()  # repeated cancellation must not reset the cleanup deadline
+    for _ in range(cancel_count):
+        task.cancel()  # repeated cancellation must not reset the cleanup deadline
     release.set()
     with pytest.raises(asyncio.CancelledError) as caught:
         await task
-    assert caught.value.__cause__ is primary
+    assert task.cancelled()
+    assert len(raised_cancellation) == 1
+    # Python 3.10 Future._make_cancelled_error creates a fresh CancelledError
+    # whose __context__ is the original; 3.11+ normally propagate the original.
+    # Preserve the primary across either transport, not an assumed Task ABI.
+    chain, pending = [], [caught.value]
+    while pending:
+        error = pending.pop()
+        if any(error is item for item in chain):
+            continue
+        chain.append(error)
+        pending.extend(link for link in (error.__cause__, error.__context__) if link is not None)
+    assert any(error is raised_cancellation[0] for error in chain)
+    assert any(error is primary for error in chain)
     lifecycle.client.close.assert_awaited_once()
     assert get_backend() is None
 

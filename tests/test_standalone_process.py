@@ -418,3 +418,17 @@ async def test_public_timeout_validation_before_spawn(monkeypatch, paths, bad):
         await check_java_version(timeout=bad)
     spawn.assert_not_called()
     assert owner.state == "new"
+
+
+async def test_bounded_done_and_cancel_same_tick_never_swallows_cancel():
+    loop = asyncio.get_running_loop()
+    result = loop.create_future()
+    caller = asyncio.create_task(module._bounded(result, 10))
+    entered = asyncio.Event()
+    loop.call_soon(entered.set)
+    await entered.wait()  # caller is suspended on the bounded waiter.
+    result.set_result(21)
+    caller.cancel()  # Completion and cancellation in the same loop turn.
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert result.result() == 21 and not result.cancelled()

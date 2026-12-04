@@ -4,3 +4,4 @@ include java-editor-bridge/pom.xml java-editor-bridge/build.ps1 java-editor-brid
 include .env.example
 recursive-include tests *.py
 recursive-include scripts *.ps1 *.py
+recursive-include requirements *.txt

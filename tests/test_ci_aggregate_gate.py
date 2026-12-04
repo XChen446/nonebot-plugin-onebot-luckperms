@@ -1,0 +1,57 @@
+"""Exercise aggregation and release prerequisites without claiming remote CI."""
+from pathlib import Path
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def workflow(name):
+    return yaml.safe_load((ROOT / '.github/workflows' / name).read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('source', ['success', 'failure', 'cancelled', 'skipped'])
+@pytest.mark.parametrize('compatibility', ['success', 'failure', 'cancelled', 'skipped'])
+def test_aggregate_accepts_only_both_success(source, compatibility):
+    config = workflow('test.yml')
+    aggregate = config['jobs']['results']
+    assert aggregate['needs'] == ['test', 'compatibility']
+    assert aggregate['if'] == '${{ always() }}'
+    command = aggregate['steps'][0]['run']
+    # Interpret the actual simple shell gate portably, not a source substring
+    # asserting that some unrelated mention of success exists.
+    lines = [line.strip() for line in command.splitlines() if line.strip()]
+    assert lines == ['test "$MATRIX_RESULT" = success', 'test "$COMPATIBILITY_RESULT" = success']
+    values = {'$MATRIX_RESULT': source, '$COMPATIBILITY_RESULT': compatibility}
+    accepted = all(values[line.split('"')[1]] == line.rsplit(' ', 1)[1] for line in lines)
+    assert accepted is (source == compatibility == 'success')
+
+
+def test_supported_matrix_is_part_of_same_test_workflow():
+    config = workflow('test.yml')
+    assert config['jobs']['compatibility']['uses'] == './.github/workflows/compatibility.yml'
+    compat = workflow('compatibility.yml')['jobs']['compatibility']
+    assert set(compat['strategy']['matrix']['lp']) == {'5.5.15', '5.5.93', 'latest'}
+    assert set(compat['strategy']['matrix']['java']) == {'21', '25'}
+    assert compat['strategy']['max-parallel'] == 2
+    assert not compat.get('continue-on-error', False)
+    assert compat['strategy']['fail-fast'] is False
+    execution = next(step for step in compat['steps'] if 'scripts/ci-compatibility.py --version' in step.get('run', ''))
+    assert "--version '${{ matrix.lp }}'" in execution['run']
+    assert 'latest-compatible' not in execution['run']
+    aggregate = workflow('compatibility.yml')['jobs']['results']
+    assert aggregate['if'] == '${{ always() }}'
+    assert aggregate['needs'] == ['compatibility']
+    assert aggregate['steps'][0]['run'] == 'test "$MATRIX_RESULT" = success'
+
+
+def test_informational_candidate_and_pressure_do_not_authorize_release():
+    for name in ('upstream-candidate.yml', 'stress.yml'):
+        config = workflow(name)
+        assert config['permissions'] == {'contents': 'read'}
+        # PyYAML YAML1.1 interprets the GitHub key "on" as True.
+        triggers = config.get('on', config.get(True))
+        assert 'push' not in triggers and 'pull_request_target' not in triggers
+    publish = workflow('publish.yml')
+    assert publish['jobs']['verify']['runs-on'] == 'ubuntu-latest'
+    assert 'compatibility_approved' not in publish['jobs']['verify']['steps'][0]['run']

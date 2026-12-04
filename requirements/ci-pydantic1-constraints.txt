@@ -1,0 +1,2 @@
+# The legacy dimension is Python 3.10 only. Never publish this constraint.
+pydantic>=1.10.17,<2

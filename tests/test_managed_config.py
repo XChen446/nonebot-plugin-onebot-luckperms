@@ -31,7 +31,7 @@ def config_api(request):
     api = pydantic
     if request.param == "v1":
         import pydantic.v1 as api
-    spec = importlib.util.spec_from_file_location("_oblp_pure_config", CONFIG_PATH)
+    spec = importlib.util.spec_from_file_location("_oblp_pure_config_" + request.param, CONFIG_PATH)
     module = importlib.util.module_from_spec(spec)
     with pytest.MonkeyPatch.context() as context:
         context.setitem(sys.modules, "pydantic", api)

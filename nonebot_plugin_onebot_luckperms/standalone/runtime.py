@@ -38,6 +38,15 @@ class ManagedStandaloneError(RuntimeError):
     """Payload-free managed-service failure."""
 
 
+class _ManagedNotReady(ManagedStandaloneError):
+    """Internal health status signal; only startup readiness may retry it."""
+    def __init__(self, status: int, endpoint: str):
+        self.status = status
+        self.endpoint = endpoint
+        # Never include response bodies, credentials or arbitrary request URLs.
+        super().__init__(f"Managed health is not ready (HTTP {status}, {endpoint})")
+
+
 def _reject_links(path: Path) -> None:
     for part in (path, *path.parents):
         try:
@@ -86,8 +95,9 @@ class _DataLease:
         try:
             if not stat.S_ISREG(os.fstat(fd).st_mode):
                 raise ManagedStandaloneError("Invalid managed data lease")
-            if os.fstat(fd).st_size == 0:
-                self.file.write(b"\0")
+            # OS locks may cover byte zero beyond EOF. Take ownership before
+            # initializing it: a stale size-zero observation followed by a write
+            # can race another Windows owner and fail with pre-lock EACCES.
             while True:
                 try:
                     if os.name == "nt":
@@ -98,11 +108,14 @@ class _DataLease:
                         import fcntl
                         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     self.locked = True
-                    return
+                    break
                 except OSError as exc:
                     if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
                     await asyncio.sleep(0.05)
+            if os.fstat(fd).st_size == 0:
+                self.file.seek(0)
+                self.file.write(b"\0")
         except BaseException:
             self.release()
             raise
@@ -277,6 +290,8 @@ class ManagedStandalone:
 
     async def _health(self, session, url, key):
         async with session.get(url + "/health", headers={"Authorization": "Bearer " + key}, allow_redirects=False) as response:
+            if response.status in (404, 503):
+                raise _ManagedNotReady(response.status, "/health")
             if response.status != 200:
                 raise ManagedStandaloneError("Managed health authentication/status failed")
             if response.content_type != "application/json":
@@ -302,12 +317,15 @@ class ManagedStandalone:
                     raise ManagedStandaloneError("Owned Standalone exited before readiness")
                 try:
                     rest = await self._health(session, self._rest_url, self._rest_key)
+                    if type(rest.get("healthy")) is not bool or not isinstance(rest.get("details"), dict):
+                        raise ManagedStandaloneError("Malformed REST health response")
                     bridge = await self._health(session, self._bridge_url, self._bridge_key)
-                except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                except (_ManagedNotReady, aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                    # Fresh owned JVMs can accept HTTP before routes register (404)
+                    # or finish initialization (503). This is startup-only and is
+                    # bounded by the existing spawn + readiness deadline in _start.
                     await asyncio.sleep(0.05)
                     continue
-                if type(rest.get("healthy")) is not bool or not isinstance(rest.get("details"), dict):
-                    raise ManagedStandaloneError("Malformed REST health response")
                 if (type(bridge.get("healthy")) is not bool or bridge.get("version") != "2"
                         or bridge.get("mode") != "trust_realtime" or bridge.get("luckPermsVersion") != version
                         or bridge.get("profile") != "lp-" + version):

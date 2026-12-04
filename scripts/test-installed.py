@@ -20,9 +20,13 @@ def run(command, *, cwd, env=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--wheel", type=Path, help="test an existing wheel instead of building")
-    parser.add_argument("--pydantic", default="pydantic>=2,<3")
+    parser.add_argument("--pydantic", help="optional assertion in lock mode; defaults to Pydantic 2 only in unlocked development mode")
+    parser.add_argument("--lock", type=Path, help="CI hash-locked requirements; install before wheel without re-resolution")
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
+    lock = args.lock.resolve() if args.lock else None
+    if lock is not None and not lock.is_file():
+        parser.error("--lock must name an existing requirements file")
     cache_root = Path("D:/.cache/oblp-tests") if os.name == "nt" else Path.home() / ".cache" / "oblp-tests"
     cache_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="oblp-installed-", dir=cache_root) as directory:
@@ -42,7 +46,10 @@ def main():
                 # actual .env files remain excluded to avoid copying credentials.
                 return set(ignored(directory, names)) - {".env.example"}
             shutil.copytree(root, source, ignore=ignore_source)
-            run([sys.executable, "-I", "-m", "build", "--wheel", "--outdir", artifacts], cwd=source)
+            build_command = [sys.executable, "-I", "-m", "build", "--wheel", "--outdir", artifacts]
+            if lock is not None:
+                build_command.append("--no-isolation")
+            run(build_command, cwd=source)
             wheels = list(artifacts.glob("*.whl"))
             assert len(wheels) == 1, "build must produce exactly one wheel"
             wheel = wheels[0]
@@ -50,7 +57,15 @@ def main():
         environment = temporary / "venv"
         venv.EnvBuilder(with_pip=True).create(environment)
         python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-        run([python, "-m", "pip", "install", wheel, args.pydantic], cwd=temporary)
+        if lock is not None:
+            run([python, "-m", "pip", "install", "--require-hashes", "--only-binary=:all:", "-r", lock], cwd=temporary)
+            run([python, "-m", "pip", "install", "--no-deps", wheel], cwd=temporary)
+            run([python, "-m", "pip", "check"], cwd=temporary)
+            if args.pydantic is not None:
+                run([python, "-c", "import pydantic; from packaging.requirements import Requirement; "
+                     "import sys; assert pydantic.__version__ in Requirement(sys.argv[1]).specifier", args.pydantic], cwd=temporary)
+        else:
+            run([python, "-m", "pip", "install", wheel, args.pydantic or "pydantic>=2,<3"], cwd=temporary)
         checks = temporary / "checks"
         checks.mkdir()
         script = checks / "package_smoke.py"

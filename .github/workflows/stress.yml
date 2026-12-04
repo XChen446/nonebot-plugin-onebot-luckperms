@@ -1,0 +1,93 @@
+name: bounded-managed-stress
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        type: choice
+        description: All three actual channels, or one selected channel
+        default: all
+        options: [all, "5.5.15", "5.5.93", latest]
+      runner:
+        description: Fixed labels only; self-hosted runner must be dedicated to this repository
+        type: choice
+        default: github-shared
+        options: [github-shared, dedicated-self-hosted]
+      duration:
+        type: string
+        default: "10"
+      concurrency:
+        type: string
+        default: "4"
+      max_requests:
+        type: string
+        default: "500"
+  schedule:
+    - cron: "23 3 * * 1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bounded-managed-stress
+  cancel-in-progress: false
+
+jobs:
+  stress:
+    name: stress-lp-${{ matrix.lp }}
+    timeout-minutes: 25
+    runs-on: ${{ inputs.runner == 'dedicated-self-hosted' && fromJSON('["self-hosted","linux","x64","oblp-stress"]') || fromJSON('["ubuntu-24.04"]') }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        lp: ${{ fromJSON((inputs.version == '' || inputs.version == 'all') && '["5.5.15","5.5.93","latest"]' || format('["{0}"]', inputs.version)) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Verify candidate preparation and build tools
+        run: |
+          command -v pwsh
+          docker info
+          java -version
+          javac -version
+      - name: Install test dependencies
+        run: |
+          python -m pip install --require-hashes --only-binary=:all: -r requirements/ci-pydantic2.txt
+          python -m pip install --no-deps --no-build-isolation '.[test]'
+      - name: Local fake-owned bounded orchestration (not JVM E2E)
+        run: python -m pytest tests/test_managed_stress.py -q --junitxml=stress-unit.xml
+      - name: Owned isolated official REST and bridge health pressure
+        env:
+          OBLP_STRESS_ALLOW_WRITES: "1"
+          VERSION: ${{ matrix.lp }}
+          DURATION: ${{ inputs.duration || '10' }}
+          CONCURRENCY: ${{ inputs.concurrency || '4' }}
+          MAX_REQUESTS: ${{ inputs.max_requests || '500' }}
+        run: >-
+          python scripts/stress-managed.py --version "$VERSION"
+          --duration "$DURATION" --concurrency "$CONCURRENCY"
+          --max-requests "$MAX_REQUESTS" --report stress-report.json
+      - name: Explain baseline limitations
+        if: always()
+        run: |
+          echo '### Bounded owned managed pressure' >> "$GITHUB_STEP_SUMMARY"
+          echo 'REST permission checks and bridge /health only; no public editor sessions, events, bytebin or bytesocks pressure. Queue/admission tests are local fixtures, not full socket E2E.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Shared GitHub runner timing is an informational baseline, not a performance promise or fixed QPS pass threshold. Correctness failures, 429 and unknown writes stop without retries.' >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: bounded-managed-stress-lp-${{ matrix.lp }}-${{ github.run_id }}
+          path: |
+            stress-report.json
+            stress-unit.xml
+          if-no-files-found: error
+          retention-days: 14

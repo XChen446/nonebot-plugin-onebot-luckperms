@@ -39,7 +39,8 @@ foreach($name in @('okhttp-3.14.9-remapped.jar','okio-1.17.6-remapped.jar')){
  if($IsolatedContainer){& docker cp "${IsolatedContainer}:/opt/luckperms/data/libs/$name" (Join-Path $compile $name);if($LASTEXITCODE -ne 0){throw "Official $name copy failed"}}
  else {Copy-Item (Join-Path $OfficialLibs $name) (Join-Path $compile $name)}
 }
-$cp="$standalone;$internal;$compile\*"
+$separator=[IO.Path]::PathSeparator
+$cp=@($standalone,$internal,(Join-Path $compile '*')) -join $separator
 $classes=Join-Path $target 'classes'
 $sources=@((Get-ChildItem (Join-Path $root 'src/main/java') -Recurse -Filter *.java).FullName)+@((Get-ChildItem (Join-Path $root "src/profile/$LpVersion/java") -Recurse -Filter *.java).FullName)
 & javac -encoding UTF-8 --release 21 -cp $cp -d $classes $sources
@@ -50,11 +51,11 @@ $artifact=Join-Path $target "editor-bridge-1.0.0-$profile.jar"
 & jar --create --date=2020-01-01T00:00:00Z --file $artifact -C $classes .
 if($LASTEXITCODE -ne 0){throw 'Jar packaging failed'}
 $tests=Join-Path $target 'test-classes'
-& javac -encoding UTF-8 --release 21 -cp "$classes;$cp" -d $tests (Get-ChildItem (Join-Path $root 'src/test/java') -Recurse -Filter *.java).FullName
+& javac -encoding UTF-8 --release 21 -cp (@($classes,$cp) -join $separator) -d $tests (Get-ChildItem (Join-Path $root 'src/test/java') -Recurse -Filter *.java).FullName
 if($LASTEXITCODE -ne 0){throw 'Test compilation failed'}
 # Inspect every production class's constant pool; test-only reflection resolves exact descriptors.
-$names=(Get-ChildItem $classes -Recurse -Filter *.class).FullName | ForEach-Object {($_.Substring($classes.Length+1) -replace '\\','.' -replace '\.class$','')}
-$bytecode=& javap -classpath "$classes;$cp" -p -verbose $names
+$names=(Get-ChildItem $classes -Recurse -Filter *.class).FullName | ForEach-Object {($_.Substring($classes.Length+1) -replace '[\\/]','.' -replace '\.class$','')}
+$bytecode=& javap -classpath (@($classes,$cp) -join $separator) -p -verbose $names
 if($LASTEXITCODE -ne 0){throw 'javap failed'}
 $bytecode | Set-Content -Encoding utf8 (Join-Path $target 'production-javap.txt')
 $refs=@($bytecode | ForEach-Object {
@@ -63,7 +64,7 @@ $refs=@($bytecode | ForEach-Object {
  }
 } | Sort-Object -Unique)
 $abi=Join-Path $target 'official-abi-refs.txt';$refs | Set-Content -Encoding utf8 $abi
-$runCp="$tests;$classes;$cp"
+$runCp=@($tests,$classes,$cp) -join $separator
 $results=Join-Path $target 'test-results.txt'
 "profile=$profile cache=$LpCache embeddedSHA256=$embeddedHash" | Set-Content -Encoding utf8 $results
 foreach($test in @('BridgeTests','RealtimeSafetyTests','ProfileTests','AbiLinkageTests','LifecycleTests','StorageOutcomeTests')){

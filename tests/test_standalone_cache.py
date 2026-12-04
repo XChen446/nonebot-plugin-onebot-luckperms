@@ -113,6 +113,22 @@ async def test_process_lock_wait_cancel_and_release(tmp_path):
     assert lockpath.exists()
 
 
+async def test_empty_lock_initialization_race(monkeypatch, tmp_path):
+    # A contender can observe size zero, then another process initializes and
+    # locks byte zero before the contender writes. Never write before ownership.
+    from types import SimpleNamespace
+    lockpath = tmp_path / "race.lock"
+    async with cache._ProcessLock(lockpath):
+        original = os.fstat
+        def stale_size(fd):
+            info = original(fd)
+            return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev,
+                                   st_ino=info.st_ino, st_size=0)
+        monkeypatch.setattr(cache.os, "fstat", stale_size)
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(cache._ProcessLock(lockpath).__aenter__(), 0.08)
+
+
 async def test_symlink_cache_not_trusted(monkeypatch, tmp_path):
     pin, *_ = artifact()
     other = tmp_path / "other.jar"
@@ -193,7 +209,11 @@ async def test_size_bound_and_artifact_pair_failure(monkeypatch, tmp_path):
 # Import only this source package in children, without running the NoneBot plugin
 # initializer or touching localstore/user caches. All IPC/files stay in tmp_path.
 _CHILD = r'''
-import asyncio, hashlib, pathlib, sys, types
+import asyncio, hashlib, pathlib, sys, types, traceback
+# Bound retained diagnostics without PIPE deadlock or suppressed exceptions.
+def report_error(kind, value, trace):
+    sys.stderr.write(''.join(traceback.format_exception(kind, value, trace))[-8192:])
+sys.excepthook = report_error
 source, root = map(pathlib.Path, sys.argv[1:3])
 package = types.ModuleType("nonebot_plugin_onebot_luckperms")
 package.__path__ = [str(source / "nonebot_plugin_onebot_luckperms")]
@@ -216,11 +236,16 @@ asyncio.run(cache.ensure_cached_artifact(pin, root, timeout=10))
 
 async def test_concurrent_processes_one_publish(tmp_path):
     source = Path(__file__).resolve().parents[1]
-    processes = [subprocess.Popen([sys.executable, "-c", _CHILD, str(source), str(tmp_path)],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) for _ in range(3)]
+    diagnostics = [tmp_path / f"child-{i}.stderr" for i in range(3)]
+    streams = [path.open("wb") for path in diagnostics]
+    processes = []
     try:
+        for stream in streams:
+            processes.append(subprocess.Popen([sys.executable, "-c", _CHILD, str(source), str(tmp_path)],
+                                              stdout=subprocess.DEVNULL, stderr=stream))
         exits = await asyncio.gather(*(asyncio.to_thread(p.wait, 15) for p in processes))
-        assert exits == [0, 0, 0]
+        errors = [path.read_bytes()[-8192:].decode("utf-8", "replace") for path in diagnostics]
+        assert exits == [0, 0, 0], errors
         assert (tmp_path / "downloads").read_bytes() == b"download\n"
         pin, *_ = artifact()
         assert (tmp_path / (pin.sha256 + ".jar")).read_bytes() == JAR
@@ -230,3 +255,5 @@ async def test_concurrent_processes_one_publish(tmp_path):
             if process.poll() is None:
                 process.kill()
                 process.wait()
+        for stream in streams:
+            stream.close()

@@ -1,0 +1,7 @@
+# CI-only tools. Runtime/test requirements come from pyproject.toml --extra test.
+pip
+setuptools>=68.0
+wheel
+build>=1.2
+twine
+uv==0.12.10

@@ -41,6 +41,19 @@ def _retain(awaitable) -> asyncio.Task:
     return task
 
 
+async def _bounded(awaitable, timeout):
+    """Bound callers without wait_for's Python 3.10 completion/cancel race.
+
+    asyncio.wait never cancels its input, and cancellation at its waiter always
+    propagates even when the owned task completes in the same loop turn.
+    """
+    task = _retain(awaitable)
+    done, _ = await asyncio.wait((task,), timeout=timeout)
+    if not done:
+        raise asyncio.TimeoutError
+    return task.result()
+
+
 async def _drain(stream: asyncio.StreamReader, capture: bytearray | None = None):
     while True:
         chunk = await stream.read(4096)
@@ -144,7 +157,7 @@ class ManagedJavaProcess:
         self._state = "starting"
         self._spawn_task = _retain(self._adopt(argv, cwd, env, capture))
         try:
-            await asyncio.wait_for(asyncio.shield(self._spawn_task), timeout)
+            await _bounded(self._spawn_task, timeout)
         except asyncio.CancelledError:
             self._request_close(0)
             raise
@@ -183,7 +196,7 @@ class ManagedJavaProcess:
             task.result()
             return
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout)
+            await _bounded(task, timeout)
         except asyncio.TimeoutError:
             raise ManagedProcessError("Managed process cleanup is still pending") from None
 
@@ -221,7 +234,7 @@ class ManagedJavaProcess:
             if self.alive:
                 self._signal(False)
                 try:
-                    await asyncio.wait_for(asyncio.shield(self._wait_task), grace)
+                    await _bounded(self._wait_task, grace)
                 except asyncio.TimeoutError:
                     if self.alive:
                         self._signal(True)
@@ -253,9 +266,9 @@ async def check_java_version(
     try:
         await owner._start_argv((os.fspath(java_command), "-version"), None,
                                env, remaining(), output)
-        code = await asyncio.wait_for(owner.wait(), remaining())
+        code = await _bounded(owner._wait_task, remaining())
         readers = _retain(asyncio.gather(*owner._drainers))
-        await asyncio.wait_for(asyncio.shield(readers), remaining())
+        await _bounded(readers, remaining())
         text = b"\n".join(output).decode("utf-8", errors="replace")
         match = re.search(
             r'^(?:openjdk|java)(?:\s+version)?\s+"?(\d+)(?:\.(\d+))?(?=[.\s"+_-]|$)',

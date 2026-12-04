@@ -1,0 +1,2 @@
+# Modern dimension: Python 3.10 through 3.14.
+pydantic>=2,<3

@@ -63,13 +63,14 @@ jobs:
           manual = os.environ['EVENT_NAME'] == 'workflow_dispatch'
           target = {'PYPI': 'pypi', 'test PYPI': 'testpypi'}.get(os.environ['REQUESTED_TARGET']) if manual else 'pypi'
           assert target in ('pypi', 'testpypi')
-          def api(path):
+          def api(path, with_headers=False):
               request = urllib.request.Request(
                   'https://api.github.com/repos/' + repo + path,
                   headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
                            'Accept': 'application/vnd.github+json'})
               with urllib.request.urlopen(request, timeout=30) as response:
-                  return json.load(response)
+                  data = json.load(response)
+                  return (data, response.headers.get('Link', '')) if with_headers else data
           run = api('/actions/runs/' + run_id)
           sha = run['head_sha']
           assert sha == expected
@@ -79,6 +80,60 @@ jobs:
           workflow = api('/actions/workflows/test.yml')
           assert run['workflow_id'] == workflow['id']
           assert run['path'] == '.github/workflows/test.yml'
+          assert run['id'] == int(run_id), 'run ID mismatch'
+          attempt = run['run_attempt']
+          assert type(attempt) is int and attempt > 0, 'missing valid run attempt'
+          # Require API job evidence, not a green workflow label or artifact PASS.
+          # Names are the exact root workflow names (including the reusable caller
+          # prefix); accepting arbitrary suffixes would admit Fake / lp-* jobs.
+          required = {'source-wheel-and-verified-backend-gate'}
+          required.update('source-and-wheel-py' + python + '-pydantic' + major
+                          for python, major in [('3.10', '1'), ('3.10', '2'),
+                                                ('3.11', '2'), ('3.12', '2'),
+                                                ('3.13', '2'), ('3.14', '2')])
+          required.update('verified-luckperms-java-matrix / lp-' + lp + '-java-' + java
+                          for lp in ('5.5.15', '5.5.93', 'latest') for java in ('21', '25'))
+          jobs, seen_ids, total = [], set(), None
+          jobs_path = '/actions/runs/' + run_id + '/jobs'
+          for page in range(1, 101):
+              batch, link = api(jobs_path + '?filter=latest&per_page=100&page=' + str(page), True)
+              count = batch['total_count']
+              assert type(count) is int and 0 <= count <= 10000, 'invalid jobs count'
+              assert total is None or total == count, 'jobs changed during pagination'
+              total = count
+              items = batch['jobs']
+              assert isinstance(items, list) and len(items) <= 100, 'invalid jobs page'
+              for job in items:
+                  assert type(job['id']) is int and job['id'] not in seen_ids, 'duplicate job ID'
+                  seen_ids.add(job['id'])
+                  assert job['run_id'] == int(run_id), 'job belongs to another run'
+                  if 'run_attempt' in job:
+                      assert type(job['run_attempt']) is int and job['run_attempt'] == attempt, 'job attempt mismatch'
+                  jobs.append(job)
+              next_links = re.findall(r'<([^>]+)>;\s*rel="next"', link)
+              assert len(next_links) <= 1, 'ambiguous jobs pagination'
+              if next_links:
+                  parsed = urllib.parse.urlsplit(next_links[0])
+                  assert (parsed.scheme, parsed.netloc, parsed.path, parsed.fragment) == (
+                      'https', 'api.github.com', '/repos/' + repo + jobs_path, ''), 'untrusted pagination URL'
+                  assert urllib.parse.parse_qs(parsed.query) == {
+                      'filter': ['latest'], 'per_page': ['100'], 'page': [str(page + 1)]}, 'invalid pagination query'
+                  assert items, 'empty jobs page claims another page'
+              if len(items) < 100 and not next_links:
+                  break
+          else:
+              raise RuntimeError('jobs pagination limit exceeded')
+          assert len(jobs) == total, 'incomplete jobs pagination'
+          for name in sorted(required):
+              matches = [job for job in jobs if job['name'] == name]
+              assert len(matches) == 1, 'missing or ambiguous required job: ' + name
+              assert matches[0]['status'] == 'completed' and matches[0]['conclusion'] == 'success', 'required job did not succeed: ' + name
+          # A rerun starting between the run and latest-jobs requests must not
+          # combine evidence from two attempts into one release authorization.
+          latest_run = api('/actions/runs/' + run_id)
+          for key in ('id', 'run_attempt', 'head_sha', 'status', 'conclusion',
+                      'event', 'head_repository', 'workflow_id', 'path'):
+              assert latest_run[key] == run[key], 'run changed during job verification'
           def resolves(obj):
               for _ in range(10):
                   if obj['type'] != 'tag':
@@ -137,12 +192,13 @@ jobs:
         env:
           VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
         run: |
-          python -m pip install '.[test]' 'pydantic>=2,<3' twine
+          python -m pip install --require-hashes --only-binary=:all: -r requirements/ci-pydantic2.txt
+          python -m pip install --no-deps --no-build-isolation '.[test]'
           python -c 'import os,tomllib; version=tomllib.load(open("pyproject.toml","rb"))["project"]["version"]; assert os.environ["VERIFIED_TAG"] == "v" + version'
           python -m pytest tests/ -v --tb=short
-          python -m build
+          python -m build --no-isolation
           python -m twine check dist/*
-          python -c 'import pathlib,subprocess,sys; wheels=list(pathlib.Path("dist").glob("*.whl")); assert len(wheels)==1; subprocess.run([sys.executable,"scripts/test-installed.py","--wheel",str(wheels[0])],check=True)'
+          python -c 'import pathlib,subprocess,sys; wheels=list(pathlib.Path("dist").glob("*.whl")); assert len(wheels)==1; subprocess.run([sys.executable,"scripts/test-installed.py","--wheel",str(wheels[0]),"--lock","requirements/ci-pydantic2.txt"],check=True)'
       - name: Publish tested wheel and sdist using trusted publishing
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         with:
