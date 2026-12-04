@@ -10,7 +10,7 @@ Official LuckPerms REST integration for NoneBot2 and OneBot v11. Permission calc
 
 ## Connect to the official backend
 
-Set `OBLP_BACKEND_MODE=managed` to download verified official Standalone/REST artifacts and own a local Java process. `OBLP_STANDALONE_VERSION` defaults to the latest release verified by this plugin, currently `5.5.93`; `5.5.15` and `latest-compatible` are explicit selectors, unknown versions fail before download. Java >=21 is required; Docker and a GitHub PAT are not. Official binaries are not bundled: only this plugin's exact-profile editor bridges are shipped. Managed mode uses private version-bound data, hash-addressed cache, fresh credentials and loopback endpoints, and closes only its owned process. A cleanup deadline never means an unconfirmed process is closed. See managed contract and engineering acceptance.
+Set `OBLP_BACKEND_MODE=managed` to download verified official Standalone/REST artifacts and own a local Java process. `OBLP_STANDALONE_VERSION` defaults to the latest release verified by this plugin, currently `5.5.93`; `5.5.15` and `latest-compatible` are explicit selectors, unknown versions fail before download. Java >=21 is required; Docker and a GitHub PAT are not. Official binaries are not bundled: only this plugin's exact-profile editor bridges are shipped. Managed mode uses private version-bound data, hash-addressed cache, fresh credentials and loopback endpoints, and closes only its owned process. A cleanup deadline never means an unconfirmed process is closed.
 
 `OBLP_BACKEND_MODE=external` remains the default for existing deployments: no download, process startup or external-service shutdown. Run Standalone with the [official REST extension](https://github.com/LuckPerms/rest-api). The inspected REST build uses Java 21. Pin and validate the actual version/image you deploy, persist its data directory, and configure backend authentication. A Minecraft server is not required.
 
@@ -128,7 +128,7 @@ Build/install using the [Java bridge guide](./java-editor-bridge/README.md); pla
 
 Phase one edits existing user/group nodes only. New/deleted holders, tracks, changed meta/prefix/suffix and temporary/false structural nodes are rejected; unchanged special nodes remain. Sessions bind owner+bot and expire after15min. Manual requests reauthorize the current chat context; realtime has no new chat event and uses the fixed creation context while refreshing official permissions. Replay/scope/snapshot/protected-group changes are rejected. Links are echoed in the requesting chat, not guaranteed private messages. Partial/unknown outcomes never imply success or safe retries. External CLI/REST writes are outside the bridge lock: use a single-writer maintenance window, not a global transaction guarantee.
 
-Public `/lp help` exposes usage only; `/lp whoami` shows the caller's account and `uuid:` identifier. Chinese feedback uses configurable message keys. See editor acceptance. Unsupported rename/clone and other operations are not reported successful.
+Public `/lp help` exposes usage only; `/lp whoami` shows the caller's account and `uuid:` identifier. Chinese feedback uses configurable message keys. Unsupported rename/clone and other operations are not reported successful.
 
 ## Migrate and verify
 
@@ -143,13 +143,11 @@ Protocol and adapter tests do not prove runtime parity with the official server.
 
 Set `OBLP_INTEGRATION_URL`, privately set `OBLP_INTEGRATION_API_KEY`, and set `OBLP_INTEGRATION_ALLOW_WRITES=1`; then run `python -m pytest tests/test_official_integration.py -v`. The isolated profile requires an empty default group, default calculators and H2/SQL storage. Tests use and clean only random subjects/groups; do not point them at production.
 
-See validation status for executed checks and the outstanding real-server acceptance.
-
-See implementation contract and [official OpenAPI](https://github.com/LuckPerms/rest-api/blob/main/src/main/resources/luckperms-openapi.yml).
+测试结果以对应提交的 CI 作业为准；外部测试跳过不算通过。接口参考：[官方 OpenAPI](https://github.com/LuckPerms/rest-api/blob/main/src/main/resources/luckperms-openapi.yml)。
 
 ## 有界退避与共享冷却
 
-只读 metadata/OCI GET 使用最多4次尝试、32次链请求、120秒内的有界退避，遵守 Retry-After。功能集成共享预算与冷却；未知上传、apply、trust 和权限写入不重放，压力测试仍遇429停止。当前不证明公共部署的POST429拒绝语义，详见退避验收及上游证据。
+只读 metadata/OCI GET 使用最多4次尝试、32次链请求、120秒内的有界退避，遵守 Retry-After。功能集成共享预算与冷却；未知上传、apply、trust 和权限写入不重放，压力测试仍遇429停止。当前不证明公共部署的POST429拒绝语义。
 
 ## License
 
