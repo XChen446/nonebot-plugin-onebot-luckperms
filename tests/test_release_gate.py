@@ -19,9 +19,9 @@ def workflow(name):
     return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
 
 
-PYTHON_JOBS = [f"source-and-wheel-py{python}-pydantic{major}" for python, major in
+PYTHON_JOBS = [f"python-matrix / source-and-wheel-py{python}-pydantic{major}" for python, major in
                (("3.10", "1"), ("3.10", "2"), ("3.11", "2"),
-                ("3.12", "2"), ("3.13", "2"), ("3.14", "2"))]
+                ("3.12", "2"), ("3.13", "2"), ("3.14", "2"), ("3.15", "2"))]
 COMPAT_JOBS = [f"verified-luckperms-java-matrix / lp-{lp}-java-{java}"
                for lp in ("5.5.15", "5.5.93", "latest") for java in ("21", "25")]
 GATE = "source-wheel-and-verified-backend-gate"
@@ -171,11 +171,11 @@ def test_action_pins_and_minimal_permissions():
 
 
 def test_compatibility_matrix_and_wheel_gate():
-    job = workflow("test.yml")["jobs"]["test"]
+    job = workflow("python-tests.yml")["jobs"]["test"]
     rows = job["strategy"]["matrix"]["include"]
     combinations = {(row["python"], row["pydantic-major"]) for row in rows}
     assert ("3.10", "1") in combinations
-    assert all((python, "2") in combinations for python in ("3.10", "3.11", "3.12", "3.13", "3.14"))
+    assert all((python, "2") in combinations for python in ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15"))
     assert not any(row["python"] == "3.14" and row["pydantic-major"] == "1" for row in rows)
     assert len(rows) == len(combinations)
     scripts = "\n".join(step.get("run", "") for step in job["steps"])
@@ -185,7 +185,7 @@ def test_compatibility_matrix_and_wheel_gate():
     assert "matrix.python" in report["with"]["name"]
     assert "matrix.pydantic-major" in report["with"]["name"]
     assert {job["name"] for job in successful_jobs() if job["name"] in PYTHON_JOBS} == {
-        job["name"].replace("${{ matrix.python }}", row["python"])
+        "python-matrix / " + job["name"].replace("${{ matrix.python }}", row["python"])
         .replace("${{ matrix.pydantic-major }}", row["pydantic-major"])
         for row in rows
     }
@@ -214,7 +214,7 @@ def test_manual_old_python_only_run_or_absent_gate_is_denied(monkeypatch, tmp_pa
 @pytest.mark.parametrize("manual", [False, True])
 def test_old_four_lp_cells_cannot_authorize_six_cell_gate(monkeypatch, tmp_path, manual):
     old_green = [job for job in successful_jobs() if '/ lp-latest-' not in job['name']]
-    assert len(old_green) == 6 + 4 + 1  # retain Python six and root gate
+    assert len(old_green) == 7 + 4 + 1  # retain Python seven and root gate
     with pytest.raises(AssertionError, match='missing or ambiguous required job'):
         verify(monkeypatch, tmp_path, manual=manual, jobs=old_green)
     assert not (tmp_path / 'output').exists()

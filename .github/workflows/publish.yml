@@ -87,10 +87,10 @@ jobs:
           # Names are the exact root workflow names (including the reusable caller
           # prefix); accepting arbitrary suffixes would admit Fake / lp-* jobs.
           required = {'source-wheel-and-verified-backend-gate'}
-          required.update('source-and-wheel-py' + python + '-pydantic' + major
+          required.update('python-matrix / source-and-wheel-py' + python + '-pydantic' + major
                           for python, major in [('3.10', '1'), ('3.10', '2'),
                                                 ('3.11', '2'), ('3.12', '2'),
-                                                ('3.13', '2'), ('3.14', '2')])
+                                                ('3.13', '2'), ('3.14', '2'), ('3.15', '2')])
           required.update('verified-luckperms-java-matrix / lp-' + lp + '-java-' + java
                           for lp in ('5.5.15', '5.5.93', 'latest') for java in ('21', '25'))
           jobs, seen_ids, total = [], set(), None

@@ -29,6 +29,8 @@ def test_aggregate_accepts_only_both_success(source, compatibility):
 
 def test_supported_matrix_is_part_of_same_test_workflow():
     config = workflow('test.yml')
+    assert config['jobs']['test']['uses'] == './.github/workflows/python-tests.yml'
+    assert config['jobs']['test']['name'] == 'python-matrix'
     assert config['jobs']['compatibility']['uses'] == './.github/workflows/compatibility.yml'
     compat = workflow('compatibility.yml')['jobs']['compatibility']
     assert set(compat['strategy']['matrix']['lp']) == {'5.5.15', '5.5.93', 'latest'}

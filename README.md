@@ -240,6 +240,8 @@ python -m pytest tests/test_official_integration.py -v
 
 ## CI兼容矩阵与隔离压力检查
 
+Python矩阵通过独立可复用[python-tests工作流](<.github/workflows/python-tests.yml>)分组：3.10/Pydantic1及3.10–3.15/Pydantic2，共七格；与LuckPerms矩阵在主工作流中并列显示。聚合与发布门均要求新分组名称及3.15格成功，不能用旧平铺运行记录授权发布。新七格的本地和远程验证状态见Python3.15记录。
+
 LP5.5.15、5.5.93、真实上游latest与Java21/25组成六格矩阵，聚合测试必须源码、安装轮子及全部格成功。latest每次解析官方快照后实际构建/ABI/运行，未兼容可在CI失败但不会自动扩大生产清单；独立只读探测继续保留。压力定时/all按同三通道运行，只测试自有隔离REST与bridgehealth，不压测官网编辑服务。
 
 本地复现及历史基线见CI验收记录，三通道修正与最新实际结果见latest与依赖验收。CI精确哈希依赖锁、构建与wheel不二次解析，具体固定和保留范围见依赖审计。当前本机Java25的精确通道及latest构建/运行、latest短压力已验证；Java21/Ubuntu格仍需真实GitHub运行确认，不能仅据配置声称全部CI通过。

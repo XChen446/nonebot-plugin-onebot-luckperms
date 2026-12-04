@@ -55,7 +55,7 @@ def selected(entries, python, platform="linux"):
     return result
 
 
-@pytest.mark.parametrize("major,python", [(1,"3.10"), (2,"3.10"), (2,"3.11"), (2,"3.12"), (2,"3.13"), (2,"3.14")])
+@pytest.mark.parametrize("major,python", [(1,"3.10"), (2,"3.10"), (2,"3.11"), (2,"3.12"), (2,"3.13"), (2,"3.14"), (2,"3.15")])
 @pytest.mark.parametrize("platform", ["linux", "win32"])
 def test_complete_exact_hash_lock_for_legal_matrix(major, python, platform):
     entries = lock_entries(ROOT / "requirements" / f"ci-pydantic{major}.txt")

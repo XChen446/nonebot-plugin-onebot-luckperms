@@ -91,7 +91,7 @@ def test_stress_dispatch_and_schedule_actual_matrix(selection, expected):
 
 
 def test_no_unfixed_pip_upgrade_in_source_workflow():
-    document = yaml.safe_load((ROOT / '.github/workflows/test.yml').read_text())
+    document = yaml.safe_load((ROOT / '.github/workflows/python-tests.yml').read_text())
     scripts = '\n'.join(step.get('run', '') for step in document['jobs']['test']['steps'])
     assert '--upgrade pip' not in scripts
     install = next(step for step in document['jobs']['test']['steps'] if step.get('name') == 'Install source-test dependencies')
