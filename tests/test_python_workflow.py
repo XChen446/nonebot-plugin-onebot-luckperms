@@ -2,7 +2,6 @@
 from pathlib import Path
 import pytest
 import yaml
-from tests.test_release_gate import successful_jobs, verify
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,22 +15,51 @@ def test_seven_python_combinations_grouped():
     job = config['jobs']['test']
     combinations = {(r['python'], r['pydantic-major']) for r in job['strategy']['matrix']['include']}
     assert combinations == {('3.10', '1'), *((str('3.' + str(n)), '2') for n in range(10, 16))}
+    assert len(job['strategy']['matrix']['include']) == len(combinations) == 7
+    source = next(step for step in job['steps'] if step.get('id') == 'source_tests')
+    assert source['run'] == 'python -m pytest tests/ -v --tb=short --junitxml=source-report.xml'
+    assert 'if' not in source and not source.get('continue-on-error', False)
+    assert 'matrix.' not in source['run']
+    assert not any('pytest' in step.get('run', '') and ('--ignore' in step['run'] or '-k ' in step['run'])
+                   for step in job['steps'])
     assert job['strategy']['fail-fast'] is False
     assert not job.get('continue-on-error', False)
     assert config['jobs']['results']['needs'] == ['test']
     assert config['jobs']['results']['steps'][0]['run'] == 'test "$MATRIX_RESULT" = success'
 
 
-@pytest.mark.parametrize('defect', ['missing315', 'flat', 'failed315', 'skipped315'])
-def test_publish_requires_grouped315(monkeypatch, tmp_path, defect):
-    jobs = successful_jobs()
-    target = next(j for j in jobs if j['name'] == 'python-matrix / source-and-wheel-py3.15-pydantic2')
-    if defect == 'missing315':
-        jobs.remove(target)
-    elif defect == 'flat':
-        for job in jobs:
-            job['name'] = job['name'].removeprefix('python-matrix / ')
-    else:
-        target['conclusion'] = 'failure' if defect == 'failed315' else 'skipped'
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs)
+@pytest.mark.parametrize('job_id,required', [
+    ('validate', {'verify'}),
+    ('public-integration', {'verify', 'validate'}),
+    ('build', {'verify', 'validate', 'public-integration'}),
+    ('publish', {'verify', 'validate', 'public-integration', 'build'}),
+])
+def test_publish_requires_current_run_validation_dependencies(job_id, required):
+    config = yaml.safe_load((ROOT / '.github/workflows/publish.yml').read_text())
+    triggers = config.get('on', config.get(True))
+    assert set(triggers) == {'workflow_dispatch'}
+    assert 'tested_run_id' not in triggers['workflow_dispatch']['inputs']
+    job = config['jobs'][job_id]
+    assert set(job['needs']) == required
+    # Without always()/failure()/cancelled(), GitHub's implicit success() prevents
+    # any failed, skipped or missing prerequisite from authorizing this job.
+    assert all(token not in job.get('if', '') for token in ('always(', 'failure(', 'cancelled('))
+    assert not job.get('continue-on-error', False)
+    if job_id == 'validate':
+        assert job['uses'] == './.github/workflows/test.yml'
+        assert job['with'] == {'ref': '${{ needs.verify.outputs.sha }}'}
+    elif job_id == 'public-integration':
+        assert job['uses'] == './.github/workflows/integration.yml'
+        assert job['with'] == {'ref': '${{ needs.verify.outputs.sha }}', 'scope': 'full'}
+
+
+@pytest.mark.parametrize('python,major', [
+    ('3.10', '1'), ('3.10', '2'), ('3.11', '2'), ('3.12', '2'),
+    ('3.13', '2'), ('3.14', '2'), ('3.15', '2'),
+])
+def test_every_python_combination_runs_identical_complete_suite(python, major):
+    job = yaml.safe_load((ROOT / '.github/workflows/python-tests.yml').read_text())['jobs']['test']
+    assert job['strategy']['matrix']['include'].count({'python': python, 'pydantic-major': major}) == 1
+    source = next(step for step in job['steps'] if step.get('id') == 'source_tests')
+    assert source['run'] == 'python -m pytest tests/ -v --tb=short --junitxml=source-report.xml'
+    assert 'if' not in source and not source.get('continue-on-error', False)

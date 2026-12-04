@@ -1,385 +1,373 @@
-"""Run the actual publish verifier against deterministic, credential-free API fixtures."""
+"""Exercise the real release gate with bounded, credential-free API fixtures.
+
+Historical push-run/job pagination fixtures intentionally no longer apply:
+current-run reusable CI and success/cancellation gates are workflow contracts,
+not a previous run's green label. Tag and provenance failures remain covered.
+"""
+import copy
+import importlib.util
 import json
-import os
 from pathlib import Path
-import re
-import urllib.parse
+import urllib.error
 import urllib.request
 
 import pytest
-import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+SPEC = importlib.util.spec_from_file_location("release_gate", ROOT / "scripts/release-gate.py")
+gate = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(gate)
 SHA = "a" * 40
 OTHER = "b" * 40
+HEAD = "c" * 40
 REPO = "owner/project"
+TOKEN = "test-only-secret-do-not-print"
+BASE = "https://api.github.com/repos/" + REPO
 
 
-def workflow(name):
-    return yaml.safe_load((ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8"))
+def environment(tmp_path):
+    return {"GH_TOKEN": TOKEN, "REPOSITORY": REPO, "EXPECTED_SHA": SHA,
+            "WORKFLOW_SHA": HEAD, "EVENT_NAME": "workflow_dispatch",
+            "WORKFLOW_REF": "refs/heads/master", "REQUESTED_TAG": "v0.2.0",
+            "REQUESTED_TARGET": "PYPI", "GITHUB_OUTPUT": str(tmp_path / "output")}
 
 
-PYTHON_JOBS = [f"python-matrix / source-and-wheel-py{python}-pydantic{major}" for python, major in
-               (("3.10", "1"), ("3.10", "2"), ("3.11", "2"),
-                ("3.12", "2"), ("3.13", "2"), ("3.14", "2"), ("3.15", "2"))]
-COMPAT_JOBS = [f"verified-luckperms-java-matrix / lp-{lp}-java-{java}"
-               for lp in ("5.5.15", "5.5.93", "latest") for java in ("21", "25")]
-GATE = "source-wheel-and-verified-backend-gate"
-LOCAL_INTEGRATION = "required-owned-integration / owned-local-integration"
+class Response:
+    """A realistic response: read(size) is required, never an unlimited read."""
+    def __init__(self, value, *, url, headers=None, status=200, raw=None):
+        self.body = json.dumps(value).encode() if raw is None else raw
+        self.headers = {} if headers is None else headers
+        self.status = status
+        self.url = url
+        self.read_sizes = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def geturl(self):
+        return self.url
+
+    def read(self, size):
+        assert 0 < size <= gate.MAX_METADATA_BYTES + 1
+        self.read_sizes.append(size)
+        return self.body[:size]
 
 
-def successful_jobs():
-    return [{"id": index, "run_id": 123, "run_attempt": 1, "name": name,
-             "status": "completed", "conclusion": "success"}
-            for index, name in enumerate(PYTHON_JOBS + COMPAT_JOBS + [GATE, LOCAL_INTEGRATION], 1)]
+class APIFixture:
+    def __init__(self):
+        self.routes = {
+            "": {"full_name": REPO, "default_branch": "master"},
+            "/git/ref/heads/master": {"ref": "refs/heads/master", "object": {"type": "commit", "sha": HEAD}},
+            "/git/ref/tags/v0.2.0": {"ref": "refs/tags/v0.2.0", "object": {"type": "commit", "sha": SHA}},
+        }
+        self.calls = []
+        self.responses = []
+        self.sequences = {}
+        self.response_changes = {}
 
-
-def verify(monkeypatch, tmp_path, *, manual=False, change=None, tags=None, env_change=None,
-           jobs=None, pages=None, links=None, total=None, reread_change=None, calls=None,
-           missing_run_fields=()):
-    config = workflow("publish.yml")
-    step = config["jobs"]["verify"]["steps"][0]
-    output = tmp_path / "output"
-    env = {
-        "GH_TOKEN": "test-only", "REPOSITORY": REPO, "RUN_ID": "123",
-        "EXPECTED_SHA": SHA, "EVENT_NAME": "workflow_dispatch" if manual else "workflow_run",
-        "REQUESTED_TAG": "v0.2.0", "REQUESTED_TARGET": "PYPI", "GITHUB_OUTPUT": str(output),
-    }
-    env.update(env_change or {})
-    for key, value in env.items():
-        monkeypatch.setenv(key, value)
-    run = {"id": 123, "run_attempt": 1,
-           "head_sha": SHA, "status": "completed", "conclusion": "success", "event": "push",
-           "head_repository": {"full_name": REPO}, "workflow_id": 10,
-           "path": ".github/workflows/test.yml", "head_branch": "v0.2.0; echo injected"}
-    run.update(change or {})
-    for field in missing_run_fields:
-        del run[field]
-    refs = tags if tags is not None else [{"ref": "refs/tags/v0.2.0", "object": {"type": "commit", "sha": SHA}}]
-
-    records = successful_jobs() if jobs is None else jobs
-    job_pages = [records] if pages is None else pages
-    job_total = sum(map(len, job_pages)) if total is None else total
-    requests = [] if calls is None else calls
-    run_reads = 0
-
-    class Response:
-        def __init__(self, value, link=""):
-            self.value = value
-            self.headers = {"Link": link}
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def read(self):
-            return json.dumps(self.value).encode()
-
-    def api(request, timeout):
-        nonlocal run_reads
+    def open(self, request, timeout):
         assert timeout == 30
-        assert request.get_header("Authorization") == "Bearer test-only"
+        assert request.get_method() == "GET"  # No release/publication API side effects.
+        assert request.get_header("Authorization") == "Bearer " + TOKEN
         assert request.get_header("Accept") == "application/vnd.github+json"
-        base = "https://api.github.com/repos/" + REPO
-        assert request.full_url.startswith(base + "/")
-        path = request.full_url.removeprefix(base)
-        requests.append(path)
-        if path == "/actions/runs/123":
-            run_reads += 1
-            return Response(run if run_reads == 1 else dict(run, **(reread_change or {})))
-        if path.startswith("/actions/runs/123/jobs?"):
-            query = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
-            page = int(query["page"][0])
-            assert query == {"filter": ["latest"], "per_page": ["100"], "page": [str(page)]}
-            assert path == f"/actions/runs/123/jobs?filter=latest&per_page=100&page={page}"
-            items = job_pages[page - 1] if page <= len(job_pages) else []
-            link = (links or {}).get(page, "")
-            return Response({"total_count": job_total, "jobs": items}, link)
-        if path == "/actions/workflows/test.yml":
-            return Response({"id": 10})
-        if path.startswith("/git/matching-refs/tags/v?"):
-            return Response(refs)
-        if path == "/git/ref/tags/v0.2.0":
-            return Response(refs[0])
-        if path == "/git/tags/" + OTHER:
-            return Response({"object": {"type": "commit", "sha": SHA}})
-        raise AssertionError("unexpected API path: " + path)
+        assert request.get_header("X-github-api-version") == "2022-11-28"
+        assert request.full_url.startswith(BASE)
+        path = request.full_url[len(BASE):]
+        assert path == "" or path.startswith("/")
+        assert not path.startswith("/actions/")  # No historical run/artifact authorization.
+        self.calls.append(path)
+        sequence = self.sequences.get(path)
+        if sequence:
+            value = sequence.pop(0)
+        elif path in self.routes:
+            value = self.routes[path]
+        else:
+            raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
+        if isinstance(value, Exception):
+            raise value
+        response = Response(value, **dict({"url": request.full_url}, **self.response_changes.get(path, {})))
+        self.responses.append(response)
+        return response
 
-    monkeypatch.setattr(urllib.request, "urlopen", api)
-    exec(compile(step["run"], "publish-verifier", "exec"), {})
-    return output.read_text() if output.exists() else ""
+    def annotate(self, depth):
+        ids = [f"{index + 1:040x}" for index in range(depth)]
+        self.routes["/git/ref/tags/v0.2.0"]["object"] = {"type": "tag", "sha": ids[0]}
+        for index, sha in enumerate(ids):
+            obj = {"type": "tag", "sha": ids[index + 1]} if index + 1 < depth else {"type": "commit", "sha": SHA}
+            self.routes["/git/tags/" + sha] = {"sha": sha, "object": obj}
+        return ids
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_release_gate_accepts_only_tested_commit(monkeypatch, tmp_path, manual):
-    result = verify(monkeypatch, tmp_path, manual=manual)
-    assert "sha=" + SHA in result
-    assert "tag=v0.2.0" in result
-    assert "target=pypi" in result
+@pytest.fixture
+def api(monkeypatch):
+    fixture = APIFixture()
+    def build_opener(*handlers):
+        assert any(isinstance(handler, gate.NoRedirect) for handler in handlers)
+        assert any(isinstance(handler, urllib.request.ProxyHandler) and handler.proxies == {} for handler in handlers)
+        return fixture
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    return fixture
+
+
+def verify(tmp_path, *, api, env_change=None, mode="resolve"):
+    env = environment(tmp_path)
+    env.update(env_change or {})
+    return gate.verify_release(env, mode)
+
+
+@pytest.mark.parametrize("mode", ["resolve", "recheck"])
+@pytest.mark.parametrize("target,canonical", [("none", "none"), ("PYPI", "pypi"), ("testPYPI", "testpypi"), ("testPyPI", "testpypi")])
+def test_release_gate_accepts_exact_commit_and_target(tmp_path, api, mode, target, canonical):
+    assert verify(tmp_path, api=api, mode=mode, env_change={"REQUESTED_TARGET": target}) == {
+        "sha": SHA, "tag": "v0.2.0", "target": canonical}
+    assert api.calls == ["", "/git/ref/heads/master", "/git/ref/tags/v0.2.0",
+                         "/git/ref/tags/v0.2.0", "", "/git/ref/heads/master"]
+    assert all(response.read_sizes == [gate.MAX_METADATA_BYTES + 1] for response in api.responses)
+
+
+@pytest.mark.parametrize("event", ["push", "pull_request", "pull_request_target", "workflow_run", "release", "", "workflow_dispatch\n"])
+def test_only_manual_dispatch_can_authorize(tmp_path, api, event):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={"EVENT_NAME": event})
+    assert not api.calls
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/main", "refs/tags/v0.2.0", "refs/pull/1/merge", "master", "refs/heads/master\n", ""])
+def test_no_arbitrary_pr_or_tag_workflow_context(tmp_path, api, ref):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={"WORKFLOW_REF": ref})
+    assert not api.calls
+
+
+@pytest.mark.parametrize("field", ["EXPECTED_SHA", "WORKFLOW_SHA"])
+@pytest.mark.parametrize("sha", ["main", "a" * 39, "a" * 41, "A" * 40, "a" * 40 + "\n", "", "a" * 39 + "g", "a" * 40 + ";echo injected"])
+def test_input_must_be_exact_40_not_symbolic_or_injected(tmp_path, api, field, sha):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={field: sha})
+    assert not api.calls
+
+
+@pytest.mark.parametrize("tag", ["", "0.2.0", "v01.2.0", "v1.02.0", "v1.2.03", "v1.2", "v1.2.3.4",
+    "v1.2.3-01", "v1.2.3-", "v1.2.3+", "v1.2.3..", "v0.2.0\nsha=" + OTHER,
+    "v0.2.0; echo injected", "v0.2.0/../../heads/master", "v0.2.0?x=y", " v0.2.0", "v1.2.3-" + "a" * 200])
+def test_tag_semver_and_output_injection_fail_closed(tmp_path, api, tag):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={"REQUESTED_TAG": tag})
+    assert not api.calls
+
+
+@pytest.mark.parametrize("tag", ["v0.0.0", "v1.2.3-alpha.1", "v1.2.3-rc.0+build.007", "v1.2.3+linux-x86.64"])
+def test_valid_semver_uses_locally_encoded_exact_ref(tmp_path, api, tag):
+    api.routes["/git/ref/tags/" + urllib.parse.quote(tag, safe="")] = {
+        "ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": SHA},
+        "url": "https://evil.example/ignored"}
+    assert verify(tmp_path, api=api, env_change={"REQUESTED_TAG": tag})["tag"] == tag
+    assert not any("evil" in path for path in api.calls)
+
+
+@pytest.mark.parametrize("target", ["pypi", "testpypi", "test PYPI", "other", "", "PYPI\nsha=" + OTHER])
+def test_target_cannot_inject_or_bypass(tmp_path, api, target):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={"REQUESTED_TARGET": target})
+    assert not api.calls
+
+
+@pytest.mark.parametrize("repo", ["owner/project/extra", "owner/../project", "owner/project?x=y", "owner/project\n", "https://evil.example", ""])
+def test_repository_cannot_change_api_origin(tmp_path, api, repo):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={"REPOSITORY": repo})
+    assert not api.calls
+
+
+@pytest.mark.parametrize("metadata", [{}, {"full_name": "fork/project", "default_branch": "master"},
+    {"full_name": REPO}, {"full_name": REPO, "default_branch": "main"},
+    {"full_name": REPO, "default_branch": "refs/heads/master"}])
+def test_repository_requires_fixed_default_branch_and_provenance(tmp_path, api, metadata):
+    api.routes[""] = metadata
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("change", [{"ref": "refs/heads/other"}, {"object": {"type": "commit", "sha": OTHER}},
+    {"object": {"type": "tag", "sha": HEAD}}, {"object": {}}, {"object": None}])
+def test_workflow_commit_is_current_default_branch_head(tmp_path, api, change):
+    api.routes["/git/ref/heads/master"].update(change)
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+
+
+def test_github_sha_fallback_is_exact_and_checked(tmp_path, api):
+    env = environment(tmp_path)
+    del env["WORKFLOW_SHA"]
+    env["GITHUB_SHA"] = HEAD
+    assert gate.verify_release(env)["sha"] == SHA
+
+
+def test_missing_existing_tag_fails_not_noop_success(tmp_path, api):
+    del api.routes["/git/ref/tags/v0.2.0"]
+    with pytest.raises(gate.GateError, match="API request"):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("obj", [{"type": "commit", "sha": OTHER}, {"type": "tree", "sha": SHA},
+    {"type": "blob", "sha": SHA}, {"type": "commit", "sha": "main"}, {}, None])
+def test_tag_must_match_expected_commit(tmp_path, api, obj):
+    api.routes["/git/ref/tags/v0.2.0"]["object"] = obj
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/v0.2.0", "refs/tags/v0.2.1", None])
+def test_tag_exact_ref_provenance(tmp_path, api, ref):
+    api.routes["/git/ref/tags/v0.2.0"]["ref"] = ref
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("depth", [1, 2, 10])
+def test_annotated_release_tag_is_resolved_bounded(tmp_path, api, depth):
+    api.annotate(depth)
+    assert verify(tmp_path, api=api)["sha"] == SHA
+    assert len([path for path in api.calls if path.startswith("/git/tags/")]) == depth * 2
+
+
+def test_annotated_depth_eleven_fails_closed(tmp_path, api):
+    api.annotate(11)
+    with pytest.raises(gate.GateError, match="depth"):
+        verify(tmp_path, api=api)
+    assert len([path for path in api.calls if path.startswith("/git/tags/")]) == 10
+
+
+def test_annotated_cycle_fails_closed(tmp_path, api):
+    ids = api.annotate(2)
+    api.routes["/git/tags/" + ids[-1]]["object"] = {"type": "tag", "sha": ids[0]}
+    with pytest.raises(gate.GateError, match="cycle"):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("change", [{"sha": OTHER}, {"sha": None}, {"object": None},
+    {"object": {"type": "commit", "sha": OTHER}}, {"object": {"type": "tree", "sha": SHA}}])
+def test_annotated_metadata_requires_exact_identity(tmp_path, api, change):
+    ids = api.annotate(1)
+    api.routes["/git/tags/" + ids[0]].update(change)
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("mode", ["resolve", "recheck"])
+def test_tag_movement_during_resolution_fails_closed(tmp_path, api, mode):
+    ref = copy.deepcopy(api.routes["/git/ref/tags/v0.2.0"])
+    moved = dict(ref, object={"type": "commit", "sha": OTHER})
+    api.sequences["/git/ref/tags/v0.2.0"] = [ref, moved]
+    with pytest.raises(gate.GateError, match="moved"):
+        verify(tmp_path, api=api, mode=mode)
+
+
+def test_annotation_replacement_same_commit_is_also_movement(tmp_path, api):
+    original = copy.deepcopy(api.routes["/git/ref/tags/v0.2.0"])
+    api.annotate(1)
+    api.sequences["/git/ref/tags/v0.2.0"] = [original]
+    with pytest.raises(gate.GateError, match="moved"):
+        verify(tmp_path, api=api)
+
+
+def test_annotation_object_change_during_resolution_fails_closed(tmp_path, api):
+    ids = api.annotate(1)
+    original = copy.deepcopy(api.routes["/git/tags/" + ids[0]])
+    api.sequences["/git/tags/" + ids[0]] = [original, dict(original, object={"type": "commit", "sha": OTHER})]
+    with pytest.raises(gate.GateError, match="moved"):
+        verify(tmp_path, api=api)
+
+
+@pytest.mark.parametrize("path,moved", [("", {"full_name": REPO, "default_branch": "main"}),
+    ("/git/ref/heads/master", {"ref": "refs/heads/master", "object": {"type": "commit", "sha": OTHER}})])
+def test_default_context_cannot_drift_during_gate(tmp_path, api, path, moved):
+    api.sequences[path] = [copy.deepcopy(api.routes[path]), moved]
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+
+
+def test_recheck_rejects_previously_verified_tag_moved_to_new_commit(tmp_path, api):
+    assert verify(tmp_path, api=api)["sha"] == SHA
+    api.routes["/git/ref/tags/v0.2.0"]["object"]["sha"] = OTHER
+    with pytest.raises(gate.GateError, match="expected SHA"):
+        verify(tmp_path, api=api, mode="recheck")
 
 
 @pytest.mark.parametrize("change", [
-    {"head_sha": OTHER}, {"status": "in_progress"}, {"conclusion": "failure"},
-    {"conclusion": "skipped"}, {"event": "pull_request"},
-    {"head_repository": {"full_name": "fork/project"}},
-    {"workflow_id": 11}, {"path": ".github/workflows/other.yml"}, {"id": 456},
+    {"url": "https://evil.example/metadata"}, {"status": 302},
+    {"headers": {"Content-Length": str(gate.MAX_METADATA_BYTES + 1)}},
+    {"headers": {"Content-Length": "invalid"}}, {"raw": b"{"},
+    {"raw": b"\xff"}, {"raw": b"[]"}, {"raw": b'{"full_name":"one","full_name":"two"}'},
+    {"raw": b" " * (gate.MAX_METADATA_BYTES + 1)},
+    {"raw": b'{"nested":' + b'[' * 2000 + b'0' + b']' * 2000 + b'}'},
+    {"headers": {"Link": '<https://evil.example>; rel="next"'}, "raw": b"[]"},
 ])
-def test_release_gate_rejects_untrusted_run(monkeypatch, tmp_path, change):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, change=change)
+def test_untrusted_redirect_malformed_or_oversized_api_metadata(tmp_path, api, change):
+    api.response_changes[""] = change
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api)
+    assert api.calls == [""]
 
 
-@pytest.mark.parametrize("env_change", [
-    {"RUN_ID": "123;bad"}, {"EXPECTED_SHA": "main"},
-    {"REQUESTED_TAG": "v0.2.0\nsha=" + OTHER}, {"REQUESTED_TARGET": "other"},
-])
-def test_manual_release_cannot_inject_or_bypass(monkeypatch, tmp_path, env_change):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, manual=True, env_change=env_change)
+def test_redirect_handler_refuses_before_sending_credentials():
+    with pytest.raises(gate.GateError, match="redirect"):
+        gate.NoRedirect().redirect_request(None, None, 302, "moved", {}, "https://evil.example")
 
 
-def test_manual_tag_must_match_tested_commit(monkeypatch, tmp_path):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, manual=True, tags=[{
-            "ref": "refs/tags/v0.2.0", "object": {"type": "commit", "sha": OTHER}}])
-
-
-def test_annotated_release_tag_is_resolved(monkeypatch, tmp_path):
-    assert "sha=" + SHA in verify(monkeypatch, tmp_path, tags=[{
-        "ref": "refs/tags/v0.2.0", "object": {"type": "tag", "sha": OTHER}}])
-
-
-def test_ordinary_push_does_not_publish(monkeypatch, tmp_path):
-    with pytest.raises(SystemExit) as exc:
-        verify(monkeypatch, tmp_path, tags=[])
-    assert exc.value.code == 0
+@pytest.mark.parametrize("error", [urllib.error.URLError(TOKEN), OSError(TOKEN),
+    urllib.error.HTTPError(BASE, 403, TOKEN, {}, None), TimeoutError(TOKEN)])
+def test_api_error_never_leaks_token(tmp_path, api, monkeypatch, capsys, error):
+    api.sequences[""] = [error]
+    for key, value in environment(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    assert gate.main(["--mode", "resolve"]) == 1
+    captured = capsys.readouterr()
+    assert TOKEN not in captured.out + captured.err
     assert not (tmp_path / "output").exists()
 
 
-def test_action_pins_and_minimal_permissions():
-    for name in ("test.yml", "pr.yml", "publish.yml"):
-        config = workflow(name)
-        assert "checks" not in config.get("permissions", {})
-        for job in config["jobs"].values():
-            for step in job.get("steps", []):
-                action = step.get("uses", "")
-                if action:
-                    assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", action), action
-    publish = workflow("publish.yml")["jobs"]
-    checkout = publish["publish"]["steps"][0]
-    assert checkout["with"]["ref"] == "${{ needs.verify.outputs.sha }}"
-    assert checkout["with"]["persist-credentials"] is False
-    assert "id-token" not in publish["verify"].get("permissions", {})
+@pytest.mark.parametrize("token", ["", "value\rheader", "value\nheader"])
+def test_missing_or_header_injected_token_rejected(tmp_path, api, token):
+    with pytest.raises(gate.GateError):
+        verify(tmp_path, api=api, env_change={"GH_TOKEN": token})
+    assert not api.calls
 
 
-def test_compatibility_matrix_and_wheel_gate():
-    job = workflow("python-tests.yml")["jobs"]["test"]
-    rows = job["strategy"]["matrix"]["include"]
-    combinations = {(row["python"], row["pydantic-major"]) for row in rows}
-    assert ("3.10", "1") in combinations
-    assert all((python, "2") in combinations for python in ("3.10", "3.11", "3.12", "3.13", "3.14", "3.15"))
-    assert not any(row["python"] == "3.14" and row["pydantic-major"] == "1" for row in rows)
-    assert len(rows) == len(combinations)
-    scripts = "\n".join(step.get("run", "") for step in job["steps"])
-    assert "python -m pytest tests/" in scripts
-    assert "python scripts/test-installed.py" in scripts
-    report = next(step for step in job["steps"] if "upload-artifact@" in step.get("uses", ""))
-    assert "matrix.python" in report["with"]["name"]
-    assert "matrix.pydantic-major" in report["with"]["name"]
-    assert {job["name"] for job in successful_jobs() if job["name"] in PYTHON_JOBS} == {
-        "python-matrix / " + job["name"].replace("${{ matrix.python }}", row["python"])
-        .replace("${{ matrix.pydantic-major }}", row["pydantic-major"])
-        for row in rows
-    }
-    root_jobs = workflow("test.yml")["jobs"]
-    caller = root_jobs["compatibility"]
-    assert caller["uses"] == "./.github/workflows/compatibility.yml"
-    compat = workflow("compatibility.yml")["jobs"]["compatibility"]
-    assert set(COMPAT_JOBS) == {
-        caller["name"] + " / " + compat["name"].replace("${{ matrix.lp }}", lp)
-        .replace("${{ matrix.java }}", java)
-        for lp in compat["strategy"]["matrix"]["lp"]
-        for java in compat["strategy"]["matrix"]["java"]
-    }
-    assert root_jobs["results"]["name"] == GATE
-    assert set(root_jobs["results"]["needs"]) == {"test", "compatibility", "integration"}
-    assert 'test "$COMPATIBILITY_RESULT" = success' in root_jobs["results"]["steps"][0]["run"]
+def test_api_origin_override_is_forbidden(tmp_path, api):
+    with pytest.raises(gate.GateError, match="origin"):
+        verify(tmp_path, api=api, env_change={"GITHUB_API_URL": "https://evil.example"})
+    assert not api.calls
 
 
-@pytest.mark.parametrize("jobs", [[], successful_jobs()[:6], successful_jobs()[:-1]])
-def test_manual_old_python_only_run_or_absent_gate_is_denied(monkeypatch, tmp_path, jobs):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, manual=True, jobs=jobs)
+@pytest.mark.parametrize("mode", ["resolve", "recheck"])
+def test_cli_writes_only_env_safe_verified_outputs(tmp_path, api, monkeypatch, capsys, mode):
+    for key, value in environment(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    assert gate.main(["--mode", mode]) == 0
+    assert (tmp_path / "output").read_text() == f"sha={SHA}\ntag=v0.2.0\ntarget=pypi\n"
+    captured = capsys.readouterr()
+    assert TOKEN not in captured.out + captured.err
+
+
+def test_cli_denial_never_emits_partial_authorization(tmp_path, api, monkeypatch):
+    for key, value in environment(tmp_path).items():
+        monkeypatch.setenv(key, value)
+    api.routes["/git/ref/tags/v0.2.0"]["object"]["sha"] = OTHER
+    assert gate.main(["--mode", "resolve"]) == 1
     assert not (tmp_path / "output").exists()
 
 
-@pytest.mark.parametrize("manual", [False, True])
-def test_old_four_lp_cells_cannot_authorize_six_cell_gate(monkeypatch, tmp_path, manual):
-    old_green = [job for job in successful_jobs() if '/ lp-latest-' not in job['name']]
-    assert len(old_green) == 7 + 4 + 2  # retain Python seven, root gate and required live gate
-    with pytest.raises(AssertionError, match='missing or ambiguous required job'):
-        verify(monkeypatch, tmp_path, manual=manual, jobs=old_green)
-    assert not (tmp_path / 'output').exists()
+def test_missing_env_is_denied_not_an_unhandled_traceback(tmp_path, api, monkeypatch, capsys):
+    for key in environment(tmp_path):
+        monkeypatch.delenv(key, raising=False)
+    assert gate.main(["--mode", "resolve"]) == 1
+    assert "Traceback" not in capsys.readouterr().err
 
 
-@pytest.mark.parametrize('java', ['21', '25'])
-def test_resolved_candidate_name_does_not_replace_literal_latest(monkeypatch, tmp_path, java):
-    jobs = successful_jobs()
-    next(job for job in jobs if job['name'] == f'verified-luckperms-java-matrix / lp-latest-java-{java}')['name'] = (
-        f'verified-luckperms-java-matrix / lp-5.5.999-java-{java}')
-    with pytest.raises(AssertionError, match='missing or ambiguous required job'):
-        verify(monkeypatch, tmp_path, jobs=jobs)
-
-
-@pytest.mark.parametrize("name", PYTHON_JOBS + COMPAT_JOBS + [GATE, LOCAL_INTEGRATION])
-def test_every_required_job_must_exist(monkeypatch, tmp_path, name):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=[j for j in successful_jobs() if j["name"] != name])
-
-
-@pytest.mark.parametrize("conclusion", ["failure", "skipped", "cancelled", None])
-@pytest.mark.parametrize("name", [PYTHON_JOBS[0], *COMPAT_JOBS, GATE])
-def test_required_job_must_really_succeed(monkeypatch, tmp_path, name, conclusion):
-    jobs = successful_jobs()
-    next(j for j in jobs if j["name"] == name)["conclusion"] = conclusion
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs)
-
-
-@pytest.mark.parametrize("replacement", [
-    "lp-5.5.15-java-21", "Fake / lp-5.5.15-java-21",
-    "Fake / verified-luckperms-java-matrix / lp-5.5.15-java-21",
-    "verified-luckperms-java-matrix / lp-5.5.15-java-21-Fake",
-])
-def test_compatibility_names_require_exact_trusted_caller(monkeypatch, tmp_path, replacement):
-    jobs = successful_jobs()
-    jobs[6]["name"] = replacement
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs)
-
-
-@pytest.mark.parametrize("change", [
-    {"run_id": 456}, {"run_attempt": 2}, {"run_attempt": None},
-    {"status": "in_progress"}, {"conclusion": "cancelled"},
-])
-def test_jobs_must_belong_to_same_completed_run_attempt(monkeypatch, tmp_path, change):
-    jobs = successful_jobs()
-    jobs[0].update(change)
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs)
-
-
-@pytest.mark.parametrize("field", ["run_id", "id", "name", "status", "conclusion"])
-def test_missing_job_api_fields_fail_closed(monkeypatch, tmp_path, field):
-    jobs = successful_jobs()
-    del jobs[0][field]
-    with pytest.raises(KeyError):
-        verify(monkeypatch, tmp_path, jobs=jobs)
-
-
-@pytest.mark.parametrize("attempt", [None, 0, -1, "1", True])
-def test_run_requires_valid_current_attempt(monkeypatch, tmp_path, attempt):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, change={"run_attempt": attempt})
-
-
-@pytest.mark.parametrize("field", ["id", "run_attempt", "workflow_id", "status", "conclusion"])
-def test_missing_run_api_fields_fail_closed(monkeypatch, tmp_path, field):
-    with pytest.raises(KeyError):
-        verify(monkeypatch, tmp_path, missing_run_fields=[field])
-
-
-@pytest.mark.parametrize("change", [{"status": "in_progress"}, {"conclusion": "failure"},
-                                   {"head_sha": OTHER}, {"run_attempt": 2}])
-def test_rerun_during_job_verification_fails_closed(monkeypatch, tmp_path, change):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, reread_change=change)
-
-
-def test_optional_job_attempt_uses_latest_filter_and_run_recheck(monkeypatch, tmp_path):
-    jobs = successful_jobs()
-    for job in jobs:
-        del job["run_attempt"]
-    calls = []
-    assert "target=pypi" in verify(monkeypatch, tmp_path, jobs=jobs, calls=calls)
-    assert calls.count("/actions/runs/123") == 2
-    assert "/actions/runs/123/jobs?filter=latest&per_page=100&page=1" in calls
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs, reread_change={"run_attempt": 2})
-
-
-def test_duplicate_job_identity_or_required_name_is_denied(monkeypatch, tmp_path):
-    jobs = successful_jobs()
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs + [jobs[0]])
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=jobs + [dict(jobs[0], id=1000)])
-
-
-def filler_jobs(count):
-    return [{"id": 1000 + index, "run_id": 123, "run_attempt": 1,
-             "name": f"unrelated-{index}", "status": "completed", "conclusion": "success"}
-            for index in range(count)]
-
-
-def next_link(page):
-    return (f'<https://api.github.com/repos/{REPO}/actions/runs/123/jobs'
-            f'?filter=latest&per_page=100&page={page}>; rel="next"')
-
-
-@pytest.mark.parametrize("use_link", [False, True])
-def test_jobs_are_paginated_with_real_query_and_headers(monkeypatch, tmp_path, use_link):
-    calls = []
-    assert "target=pypi" in verify(monkeypatch, tmp_path,
-        pages=[filler_jobs(100), successful_jobs()],
-        links={1: next_link(2)} if use_link else {}, calls=calls)
-    assert [path for path in calls if "/jobs?" in path] == [
-        f"/actions/runs/123/jobs?filter=latest&per_page=100&page={page}" for page in (1, 2)]
-
-
-def test_full_last_page_is_followed_by_empty_page(monkeypatch, tmp_path):
-    calls = []
-    jobs = successful_jobs() + filler_jobs(100 - len(successful_jobs()))
-    assert "target=pypi" in verify(monkeypatch, tmp_path, jobs=jobs, calls=calls)
-    assert "/actions/runs/123/jobs?filter=latest&per_page=100&page=2" in calls
-
-
-def test_short_page_with_next_link_is_not_silently_truncated(monkeypatch, tmp_path):
-    assert "target=pypi" in verify(monkeypatch, tmp_path,
-        pages=[successful_jobs()[:6], successful_jobs()[6:]], links={1: next_link(2)})
-
-
-@pytest.mark.parametrize("link", [
-    next_link(3), next_link(2).replace("api.github.com", "evil.example"),
-    next_link(2).replace("/runs/123/", "/runs/456/"),
-    next_link(2).replace("filter=latest", "filter=all"),
-    next_link(2).replace("per_page=100", "per_page=1"),
-    next_link(2) + ", " + next_link(2),
-])
-def test_untrusted_or_invalid_next_links_fail_closed(monkeypatch, tmp_path, link):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, links={1: link})
-
-
-def test_incomplete_pages_and_empty_next_fail_closed(monkeypatch, tmp_path):
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, total=12)
-    with pytest.raises(AssertionError):
-        verify(monkeypatch, tmp_path, jobs=[], links={1: next_link(2)})
-
-
-def test_jobs_pagination_is_bounded(monkeypatch, tmp_path):
-    pages = [filler_jobs(100) for _ in range(100)]
-    for page, jobs in enumerate(pages):
-        for index, job in enumerate(jobs):
-            job["id"] = 1000 + page * 100 + index
-    with pytest.raises(RuntimeError, match="jobs pagination limit exceeded"):
-        verify(monkeypatch, tmp_path, pages=pages)
-
-
-def test_manual_testpypi_target_is_preserved(monkeypatch, tmp_path):
-    assert "target=testpypi" in verify(monkeypatch, tmp_path, manual=True,
-                                      env_change={"REQUESTED_TARGET": "test PYPI"})
-
-
-def test_manual_none_does_not_start_verifier():
-    assert "inputs.publish_target != 'none'" in workflow("publish.yml")["jobs"]["verify"]["if"]
+def test_no_previous_run_id_is_required_or_consulted(tmp_path, api):
+    assert verify(tmp_path, api=api, env_change={"RUN_ID": "garbage;not a gate", "TESTED_RUN_ID": "123"})["sha"] == SHA
+    assert not any("actions" in path for path in api.calls)

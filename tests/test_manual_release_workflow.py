@@ -1,0 +1,741 @@
+"""Offline contracts for the *actual* manual release workflow.
+
+These tests do not dispatch Actions, contact GitHub/PyPI, invoke Git/JVMs, or
+execute project build scripts. Trusted gate commands are extracted from YAML;
+their actual data-only tools run against temporary package bytes and a
+factory-patched urllib transport. This
+is not evidence of hosted runner/public integration/trusted-publisher success.
+"""
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import io
+import importlib.util
+import json
+import shlex
+import os
+import tarfile
+import zipfile
+from pathlib import Path
+import re
+import urllib.error
+import urllib.request
+
+import pytest
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+SHA = "a" * 40
+OTHER = "b" * 40
+HEAD = "c" * 40
+REPO = "owner/project"
+TOKEN = "offline-fixture-token"
+TAG = "v0.2.0"
+CAP = 1024 * 1024
+
+
+def workflow(name="publish.yml"):
+    return yaml.safe_load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"))
+
+
+def triggers(document):
+    # PyYAML's YAML 1.1 loader treats the unquoted Actions `on` key as True.
+    value = document.get("on", document.get(True))
+    assert isinstance(value, dict), "workflow trigger map missing"
+    return value
+
+
+def needs(job):
+    value = job.get("needs", [])
+    return [value] if isinstance(value, str) else value
+
+
+def roles(document):
+    jobs = document["jobs"]
+    publish = [key for key, job in jobs.items() if job.get("permissions", {}).get("id-token") == "write"]
+    release = [key for key, job in jobs.items() if job.get("permissions", {}).get("contents") == "write"]
+    validate = [key for key, job in jobs.items() if job.get("uses") == "./.github/workflows/test.yml"]
+    public = [key for key, job in jobs.items() if job.get("uses") == "./.github/workflows/integration.yml"]
+    build = [key for key, job in jobs.items() if any("upload-artifact@" in s.get("uses", "") for s in job.get("steps", []))]
+    assert all(len(items) == 1 for items in (publish, release, validate, public, build))
+    roots = [key for key, job in jobs.items() if not needs(job)]
+    assert len(roots) == 1, "exactly one trusted resolution job must precede all workloads"
+    return dict(zip(("publish", "release", "validate", "public", "build", "verify"),
+                    [publish[0], release[0], validate[0], public[0], build[0], roots[0]]))
+
+
+def context(*, event="workflow_dispatch", ref="refs/heads/master", target="pypi", outcomes=None):
+    return {"github.event_name": event, "github.ref": ref,
+            "target": target, "outcomes": outcomes or {}}
+
+
+def expression(value, ctx, dependencies=(), *, cancelled=False):
+    """Small fail-closed evaluator, not a pretend workflow with fixed job names.
+
+    Only the reviewed boolean subset is accepted. Unknown syntax/functions fail
+    the test rather than silently claiming that an unfamiliar guard is safe.
+    GitHub adds success() unless an explicit status function is present.
+    """
+    body = value.strip()
+    if body.startswith("${{"):
+        assert body.endswith("}}")
+        body = body[3:-2].strip()
+    atoms = {}
+    status = ctx["outcomes"]
+    def atom(match):
+        token = match[0]
+        key = "a" + str(len(atoms))
+        if token in ("always()", "success()", "failure()", "cancelled()"):
+            result = {"always()": True, "success()": all(status.get(n) == "success" for n in dependencies),
+                      "failure()": any(status.get(n) == "failure" for n in dependencies),
+                      "cancelled()": cancelled or any(status.get(n) == "cancelled" for n in dependencies)}[token]
+        elif token.endswith(".outputs.target"):
+            result = ctx["target"]
+        elif token.endswith(".result"):
+            result = status.get(token.split(".")[1], "skipped")
+        else:
+            assert token in ctx, "unknown expression atom: " + token
+            result = ctx[token]
+        atoms[key] = result
+        return key
+    explicit_status = bool(re.search(r"\b(?:always|success|failure|cancelled)\(\)", body))
+    body = re.sub(r"\b(?:always|success|failure|cancelled)\(\)|github\.[a-z_]+|needs\.[a-zA-Z0-9_-]+\.(?:outputs\.target|result)", atom, body)
+    body = body.replace("&&", " and ").replace("||", " or ")
+    body = re.sub(r"!(?!=)", " not ", body).strip()
+    node = ast.parse(body, mode="eval")
+    def evaluate(n):
+        if isinstance(n, ast.Expression):
+            return evaluate(n.body)
+        if isinstance(n, ast.Constant):
+            assert isinstance(n.value, (bool, str))
+            return n.value
+        if isinstance(n, ast.Name):
+            assert n.id in atoms
+            return atoms[n.id]
+        if isinstance(n, ast.UnaryOp) and isinstance(n.op, ast.Not):
+            return not evaluate(n.operand)
+        if isinstance(n, ast.BoolOp):
+            values = [evaluate(item) for item in n.values]
+            assert isinstance(n.op, (ast.And, ast.Or))
+            return all(values) if isinstance(n.op, ast.And) else any(values)
+        if isinstance(n, ast.Compare):
+            left = evaluate(n.left)
+            for op, right in zip(n.ops, n.comparators):
+                right = evaluate(right)
+                assert isinstance(op, (ast.Eq, ast.NotEq))
+                if (left == right) != isinstance(op, ast.Eq):
+                    return False
+                left = right
+            return True
+        raise AssertionError("unsupported workflow expression: " + ast.dump(n))
+    result = bool(evaluate(node))
+    if not explicit_status:
+        result = result and all(status.get(n) == "success" for n in dependencies) and not cancelled
+    return result
+
+
+def runnable(job, ctx):
+    return expression(job.get("if", "success()"), ctx, needs(job))
+
+
+def steps(document, role):
+    return document["jobs"][roles(document)[role]]["steps"]
+
+
+def inline_steps(document, role):
+    found = [s for s in steps(document, role) if "release-gate.py --mode recheck" in s.get("run", "")]
+    assert found, "actual trusted tag gate command must exist"
+    return found
+
+
+def test_yaml_on_normalization_is_not_a_false_green():
+    assert triggers(yaml.safe_load("on:\n  workflow_dispatch:\n")) == {"workflow_dispatch": None}
+    assert triggers(yaml.safe_load("'on':\n  workflow_dispatch:\n")) == {"workflow_dispatch": None}
+
+
+def test_ci_push_and_pr_have_no_filters_and_publish_is_manual_only():
+    ci = triggers(workflow("test.yml"))
+    assert "push" in ci and ci["push"] in (None, {})
+    assert "pull_request" in ci and ci["pull_request"] in (None, {})
+    release = workflow()
+    dispatch = triggers(release)
+    assert set(dispatch) == {"workflow_dispatch"}
+    inputs = dispatch["workflow_dispatch"]["inputs"]
+    assert set(inputs) == {"release_tag", "expected_sha", "publish_target"}
+    assert inputs["release_tag"]["required"] is True and inputs["release_tag"]["type"] == "string"
+    assert inputs["expected_sha"]["required"] is True and inputs["expected_sha"]["type"] == "string"
+    assert inputs["publish_target"]["default"] == "none"
+    assert inputs["publish_target"]["type"] == "choice"
+    assert inputs["publish_target"]["options"] == ["none", "PYPI", "testPYPI"]
+    assert release["permissions"] == {"contents": "read"}
+    assert release["concurrency"]["cancel-in-progress"] is False
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push", "pull_request", "pull_request_target", "workflow_run", "release", "", "workflow_dispatch\n"])
+@pytest.mark.parametrize("ref", ["refs/heads/master", "refs/heads/main", "refs/tags/v0.2.0", "refs/pull/1/merge", "master", "refs/heads/master\n"])
+def test_trusted_master_job_guard_precedes_checkout_for_all_contexts(event, ref):
+    doc = workflow()
+    job = doc["jobs"][roles(doc)["verify"]]
+    assert "if" in job and not needs(job)
+    assert runnable(job, context(event=event, ref=ref)) is (event == "workflow_dispatch" and ref == "refs/heads/master")
+    checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
+    assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+    assert not job.get("continue-on-error", False)
+
+
+def test_verified_sha_flows_through_full_same_run_prerequisites():
+    doc = workflow()
+    ids = roles(doc)
+    jobs = doc["jobs"]
+    verified = "${{ needs." + ids["verify"] + ".outputs.sha }}"
+    assert needs(jobs[ids["validate"]]) == [ids["verify"]]
+    assert set(needs(jobs[ids["public"]])) >= {ids["verify"], ids["validate"]}
+    assert jobs[ids["validate"]]["with"]["ref"] == verified
+    assert jobs[ids["public"]]["with"] == {"ref": verified, "scope": "full"}
+    assert set(needs(jobs[ids["build"]])) >= {ids["verify"], ids["validate"], ids["public"]}
+    assert set(needs(jobs[ids["publish"]])) >= {ids[k] for k in ("verify", "validate", "public", "build")}
+    assert set(needs(jobs[ids["release"]])) >= {ids[k] for k in ("verify", "build", "publish")}
+    checkouts = [s for s in jobs[ids["build"]]["steps"] if s.get("uses", "").startswith("actions/checkout@")]
+    assert len(checkouts) == 2
+    assert checkouts[0]["with"] == {"ref": "${{ github.sha }}", "path": "trusted-tools", "persist-credentials": False}
+    assert checkouts[1]["with"] == {"ref": verified, "persist-credentials": False, "path": "source"}
+    assert jobs[ids["build"]]["steps"].index(inline_steps(doc, "build")[0]) < jobs[ids["build"]]["steps"].index(checkouts[1])
+    for role in ("verify", "validate", "public", "build"):
+        assert jobs[ids[role]].get("permissions", doc["permissions"]) == {"contents": "read"}
+
+
+@pytest.mark.parametrize("role", ["validate", "public", "build", "publish", "release"])
+@pytest.mark.parametrize("bad", ["failure", "cancelled", "skipped", "", "timed_out", "neutral"])
+def test_each_actual_prerequisite_non_success_blocks_downstream(role, bad):
+    doc = workflow()
+    job = doc["jobs"][roles(doc)[role]]
+    prerequisites = needs(job)
+    assert prerequisites, "missing prerequisite is not green"
+    outcomes = {key: "success" for key in doc["jobs"]}
+    assert runnable(job, context(outcomes=outcomes)), "positive counterexample: all-success must run"
+    for key in prerequisites:
+        changed = dict(outcomes, **{key: bad})
+        assert not runnable(job, context(outcomes=changed)), f"{role} accepted {key}={bad}"
+    assert not job.get("continue-on-error", False)
+    assert all(not s.get("continue-on-error", False) for s in job.get("steps", []))
+
+
+@pytest.mark.parametrize("target", ["none", "pypi", "testpypi"])
+def test_validate_only_target_skips_only_writes_not_full_validation(target):
+    doc = workflow()
+    ids = roles(doc)
+    outcomes = {key: "success" for key in doc["jobs"]}
+    for role in ("validate", "public", "build"):
+        assert runnable(doc["jobs"][ids[role]], context(target=target, outcomes=outcomes))
+    for role in ("publish", "release"):
+        assert runnable(doc["jobs"][ids[role]], context(target=target, outcomes=outcomes)) is (target != "none")
+
+
+def test_all_actual_actions_are_sha_pinned_and_inputs_are_env_only():
+    doc = workflow()
+    raw = json.dumps(doc)
+    assert "secrets." not in raw
+    assert "TESTED_RUN_ID" not in raw and "tested_run" not in raw.lower()
+    for job in doc["jobs"].values():
+        assert not job.get("continue-on-error", False)
+        assert "secrets" not in job and not job.get("env")
+        for step in job.get("steps", []):
+            assert not step.get("continue-on-error", False)
+            if "uses" in step:
+                assert re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@[0-9a-f]{40}", step["uses"])
+            assert "${{" not in step.get("run", ""), "expression injection into executable script"
+            for key, value in step.get("env", {}).items():
+                if "github.token" in str(value):
+                    assert key == "GH_TOKEN", "token must be scoped solely to verifier step GH_TOKEN"
+    ids = roles(doc)
+    for role in ("validate", "public"):
+        assert "github.token" not in json.dumps(doc["jobs"][ids[role]])
+    for step in steps(doc, "build"):
+        if "github.token" in json.dumps(step):
+            assert step["run"] == "python -I trusted-tools/scripts/release-gate.py --mode recheck"
+        else:
+            assert "GH_TOKEN" not in step.get("env", {})
+
+
+def test_fixed_current_run_artifact_id_is_only_package_transport():
+    doc = workflow()
+    ids = roles(doc)
+    build = doc["jobs"][ids["build"]]
+    upload = next(s for s in build["steps"] if "upload-artifact@" in s.get("uses", ""))
+    assert "${{ github.run_id }}" in upload["with"]["name"]
+    assert "${{ github.run_attempt }}" in upload["with"]["name"]
+    assert upload["with"]["if-no-files-found"] == "error"
+    output = build["outputs"]["artifact_id"]
+    assert output == "${{ steps." + upload["id"] + ".outputs.artifact-id }}"
+    for role in ("publish", "release"):
+        downloads = [s for s in steps(doc, role) if "download-artifact@" in s.get("uses", "")]
+        assert len(downloads) == 1
+        options = downloads[0]["with"]
+        assert options["artifact-ids"] == "${{ needs." + ids["build"] + ".outputs.artifact_id }}"
+        assert options["path"] == "dist"
+        assert set(options) <= {"artifact-ids", "path", "merge-multiple"}
+        assert not any(key in options for key in ("name", "pattern", "run-id", "github-token", "repository"))
+
+
+def test_privileged_jobs_never_checkout_install_test_build_or_execute_app_source():
+    doc = workflow()
+    ids = roles(doc)
+    publish = doc["jobs"][ids["publish"]]
+    release = doc["jobs"][ids["release"]]
+    assert publish["permissions"] == {"contents": "read", "id-token": "write"}
+    assert release["permissions"] == {"contents": "write"}
+    assert any(s.get("uses", "").startswith("pypa/gh-action-pypi-publish@") for s in publish["steps"])
+    for role in ("publish", "release"):
+        for step in steps(doc, role):
+            action = step.get("uses", "")
+            assert not any(word in action for word in ("setup-python@", "setup-node@", "setup-java@"))
+            if action.startswith("actions/checkout@"):
+                assert step["with"] == {"ref": "${{ github.sha }}", "path": "trusted-tools", "persist-credentials": False}
+                assert not runnable(doc["jobs"][ids[role]], context(event="pull_request", outcomes={key: "success" for key in doc["jobs"]}))
+            script = step.get("run", "")
+            if step.get("shell") == "python":
+                tree = ast.parse(script)
+                imports = [n for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))]
+                allowed = {"__future__", "argparse", "json", "os", "re", "sys", "urllib", "pathlib", "typing", "email", "gzip", "hashlib", "io", "tarfile", "zipfile"}
+                for node in imports:
+                    modules = [node.module] if isinstance(node, ast.ImportFrom) else [a.name for a in node.names]
+                    assert all(module.split(".")[0] in allowed for module in modules)
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Call):
+                        name = ast.unparse(node.func)
+                        assert name not in {"exec", "eval", "compile", "__import__"}
+                        assert not name.startswith(("subprocess.", "os.system", "os.popen", "runpy."))
+                        assert not name.endswith((".extractall", ".extract"))
+            else:
+                assert not re.search(r"\b(?:pip|pytest|twine|build)\b|pyproject|setup\.py", script)
+            if script and step.get("shell") != "python":
+                for line in script.splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    if line.startswith("python "):
+                        words = shlex.split(line)
+                        assert words[:2] == ["python", "-I"]
+                        assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py"}
+                    else:
+                        assert role == "release" and line.startswith('gh release create "$VERIFIED_TAG"')
+                        assert "--verify-tag" in line
+                        assert not re.search(r"--target|git\s+tag|gh\s+api|curl|wget", line)
+        assert inline_steps(doc, role)
+
+
+def test_all_ci_aggregate_results_fail_closed_using_actual_needs():
+    for filename in ("test.yml", "python-tests.yml"):
+        doc = workflow(filename)
+        aggregate = [job for job in doc["jobs"].values() if job.get("steps") and needs(job)]
+        assert aggregate
+        for job in aggregate:
+            prerequisite = needs(job)
+            check_steps = [s for s in job["steps"] if s.get("env")]
+            assert check_steps
+            mappings = {}
+            for step in check_steps:
+                for key, value in step["env"].items():
+                    match = re.fullmatch(r"\$\{\{ needs\.([A-Za-z0-9_-]+)\.result \}\}", value)
+                    assert match
+                    mappings[key] = match[1]
+                    # Parse the exact shell `test` command, without invoking a shell.
+                    lines = [line.strip() for line in step["run"].splitlines() if line.strip()]
+                    assert f'test "${key}" = success' in lines
+                    assert all(re.fullmatch(r'test "\$[A-Z_]+" = success', line) for line in lines)
+            assert set(mappings.values()) == set(prerequisite)
+            for failed in prerequisite:
+                for bad in ("failure", "cancelled", "skipped", "", "neutral"):
+                    values = {p: (bad if p == failed else "success") for p in prerequisite}
+                    assert not all(values[p] == "success" for p in mappings.values())
+            assert all({p: "success" for p in prerequisite}[p] == "success" for p in mappings.values())
+
+
+class Response:
+    def __init__(self, value, *, url, status=200, headers=None, raw=None):
+        self.body = json.dumps(value).encode() if raw is None else raw
+        self.url, self.status, self.headers = url, status, headers or {}
+        self.read_sizes = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def geturl(self):
+        return self.url
+
+    def read(self, size):
+        assert 0 < size <= CAP + 1, "API must perform bounded reads"
+        self.read_sizes.append(size)
+        return self.body[:size]
+
+
+class Transport:
+    """No real urllib open is permitted, including alternate transport factories."""
+    def __init__(self):
+        self.routes = {"": {"full_name": REPO, "default_branch": "master"},
+                       "/git/ref/heads/master": {"ref": "refs/heads/master", "object": {"type": "commit", "sha": HEAD}},
+                       "/git/ref/tags/" + TAG: {"ref": "refs/tags/" + TAG, "object": {"type": "commit", "sha": SHA}}}
+        self.calls, self.responses, self.factories = [], [], []
+        self.changes, self.sequences = {}, {}
+
+    def factory(self, *handlers):
+        assert any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in handlers), "proxy bypass required"
+        redirects = [h for h in handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+        assert redirects, "explicit deny-redirect handler required"
+        for handler in redirects:
+            with pytest.raises((RuntimeError, AssertionError, urllib.error.URLError)):
+                handler.redirect_request(None, None, 302, "moved", {}, "https://evil.invalid/")
+        self.factories.append(handlers)
+        return self
+
+    def open(self, request, timeout):
+        assert timeout == 30 and request.get_method() == "GET"
+        assert request.get_header("Authorization") == "Bearer " + TOKEN
+        assert request.get_header("Accept") == "application/vnd.github+json"
+        assert request.get_header("X-github-api-version") == "2022-11-28"
+        base = "https://api.github.com/repos/" + REPO
+        assert request.full_url.startswith(base)
+        path = request.full_url[len(base):]
+        assert path == "" or path.startswith("/")
+        assert not any(char in path for char in "?#\\\r\n")
+        assert not path.startswith("/actions/"), "historical run authorization forbidden"
+        self.calls.append(path)
+        if path in self.sequences and self.sequences[path]:
+            value = self.sequences[path].pop(0)
+        elif path in self.routes:
+            value = self.routes[path]
+        else:
+            raise urllib.error.HTTPError(request.full_url, 404, "missing", {}, None)
+        if isinstance(value, Exception):
+            raise value
+        response = Response(value, **dict({"url": request.full_url}, **self.changes.get(path, {})))
+        self.responses.append(response)
+        return response
+
+    def annotate(self, depth):
+        ids = [f"{i + 1:040x}" for i in range(depth)]
+        self.routes["/git/ref/tags/" + TAG]["object"] = {"type": "tag", "sha": ids[0]}
+        for i, identity in enumerate(ids):
+            obj = {"type": "tag", "sha": ids[i + 1]} if i + 1 < depth else {"type": "commit", "sha": SHA}
+            self.routes["/git/tags/" + identity] = {"sha": identity, "object": obj}
+        return ids
+
+
+@pytest.fixture
+def transport(monkeypatch):
+    fake = Transport()
+    monkeypatch.setattr(urllib.request, "build_opener", fake.factory)
+    def forbidden(*args, **kwargs):
+        raise AssertionError("unpatched urllib transport: no network is allowed")
+    monkeypatch.setattr(urllib.request, "urlopen", forbidden)
+    return fake
+
+
+def package_fixture(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    wheel = dist / "nonebot_plugin_onebot_luckperms-0.2.0-py3-none-any.whl"
+    sdist = dist / "nonebot_plugin_onebot_luckperms-0.2.0.tar.gz"
+    write_archives(wheel, sdist)
+    env = {"GH_TOKEN": TOKEN, "REPOSITORY": REPO, "VERIFIED_TAG": TAG,
+           "VERIFIED_SHA": SHA, "WORKFLOW_SHA": HEAD, "EVENT_NAME": "workflow_dispatch",
+           "WORKFLOW_REF": "refs/heads/master", "GITHUB_API_URL": "https://api.github.com",
+           "GITHUB_RUN_ID": "123", "GITHUB_RUN_ATTEMPT": "1",
+           "WHEEL_SHA": hashlib.sha256(wheel.read_bytes()).hexdigest(),
+           "SDIST_SHA": hashlib.sha256(sdist.read_bytes()).hexdigest(),
+           "GITHUB_OUTPUT": str(tmp_path / "output")}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return dist, env
+
+
+def load_tool(filename):
+    spec = importlib.util.spec_from_file_location("manual_release_" + filename.replace("-", "_").replace(".", "_"), ROOT / "scripts" / filename)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def exec_inline(step, label="actual-trusted-tool"):
+    """Execute actual reviewed workflow tool commands in-process, never shell out.
+
+    Kept as the fixture entry point after the workflow deduplicated its inline
+    gates into default-branch tools. Command/path/mode mismatches are failures.
+    """
+    namespace = {}
+    for line in step["run"].splitlines():
+        if not line.strip():
+            continue
+        words = shlex.split(line)
+        assert words[:2] == ["python", "-I"]
+        assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py"}
+        filename = words[2].rsplit("/", 1)[1]
+        module = load_tool(filename)
+        if filename == "release-gate.py":
+            assert words[3:] == ["--mode", "recheck"]
+            env = dict(os.environ, EXPECTED_SHA=os.environ["VERIFIED_SHA"],
+                       REQUESTED_TAG=os.environ["VERIFIED_TAG"], REQUESTED_TARGET="none")
+            namespace.update(MAX_METADATA_BYTES=module.MAX_METADATA_BYTES, MAX_TAG_DEPTH=module.MAX_TAG_DEPTH,
+                             verified=module.verify_release(env, "recheck"))
+        else:
+            argv = words[3:]
+            # The build workflow's source/dist location maps to temporary dist;
+            # assertion below ensures only this fixed reviewed mapping is accepted.
+            if "source/dist" in argv:
+                assert argv == ["--mode", "create", "--directory", "source/dist"]
+                argv = ["--mode", "create", "--directory", "dist"]
+            assert module.main(argv) == 0
+    return namespace
+
+
+def write_archives(wheel, sdist, *, version="0.2.0", name="nonebot-plugin-onebot-luckperms", member=None, symlink=False):
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n\n".encode()
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("nonebot_plugin_onebot_luckperms-0.2.0.dist-info/METADATA", metadata)
+        if member:
+            archive.writestr(member, b"not executed")
+    with tarfile.open(sdist, "w:gz") as archive:
+        item = tarfile.TarInfo("nonebot_plugin_onebot_luckperms-0.2.0/PKG-INFO")
+        item.size = len(metadata)
+        archive.addfile(item, io.BytesIO(metadata))
+        if symlink:
+            link = tarfile.TarInfo("nonebot_plugin_onebot_luckperms-0.2.0/link")
+            link.type, link.linkname = tarfile.SYMTYPE, "../outside"
+            archive.addfile(link)
+
+
+def hash_step(document):
+    build = document["jobs"][roles(document)["build"]]
+    output = build["outputs"]["manifest_sha"]
+    match = re.fullmatch(r"\$\{\{ steps\.([A-Za-z0-9_-]+)\.outputs\.manifest_sha \}\}", output)
+    assert match, "manifest output must be bound to actual build step"
+    return next(s for s in build["steps"] if s.get("id") == match[1])
+
+
+def build_fixture(tmp_path, monkeypatch):
+    dist, env = package_fixture(tmp_path, monkeypatch)
+    exec_inline(hash_step(workflow()), "actual-build-manifest")
+    outputs = dict(line.split("=", 1) for line in (tmp_path / "output").read_text().splitlines())
+    assert set(outputs) == {"wheel_sha", "sdist_sha", "manifest_sha"}
+    for key, value in outputs.items():
+        assert re.fullmatch(r"[0-9a-f]{64}", value)
+        monkeypatch.setenv(key.upper(), value)
+        env[key.upper()] = value
+    return dist, env
+
+
+def rebind_manifest(dist, monkeypatch, *, change=None):
+    packages = [p for p in dist.iterdir() if p.suffix == ".whl" or p.name.endswith(".tar.gz")]
+    hashes = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in packages}
+    manifest = {"schema": 1, "sha": SHA, "tag": TAG, "files": hashes}
+    manifest.update(change or {})
+    data = (json.dumps(manifest, sort_keys=True, separators=(",", ":")) + "\n").encode()
+    (dist / "manifest.json").write_bytes(data)
+    monkeypatch.setenv("MANIFEST_SHA", hashlib.sha256(data).hexdigest())
+    for suffix, key in ((".whl", "WHEEL_SHA"), (".tar.gz", "SDIST_SHA")):
+        monkeypatch.setenv(key, next(v for n, v in hashes.items() if n.endswith(suffix)))
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+@pytest.mark.parametrize("depth", [0, 1, 2, 10])
+def test_actual_inline_api_accepts_lightweight_and_bounded_annotations(tmp_path, monkeypatch, transport, role, depth):
+    if role == "build":
+        package_fixture(tmp_path, monkeypatch)
+    else:
+        dist, env = build_fixture(tmp_path, monkeypatch)
+        assert len(list(dist.iterdir())) == 3
+        manifest = json.loads((dist / "manifest.json").read_text())
+        assert manifest == {"schema": 1, "sha": SHA, "tag": TAG, "files": {
+            p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in dist.iterdir() if p.name != "manifest.json"}}
+    if depth:
+        transport.annotate(depth)
+    for step in inline_steps(workflow(), role):
+        ns = exec_inline(step)
+        assert ns["MAX_METADATA_BYTES"] == CAP and ns["MAX_TAG_DEPTH"] == 10
+        assert ns["verified"] == {"sha": SHA, "tag": TAG, "target": "none"}
+    assert transport.factories and all(r.read_sizes == [CAP + 1] for r in transport.responses)
+    assert transport.calls.count("/git/ref/tags/" + TAG) == 2
+    assert sum(p.startswith("/git/tags/") for p in transport.calls) == depth * 2
+
+
+@pytest.mark.parametrize("role", ["publish", "release"])
+@pytest.mark.parametrize("attack", ["wheel-bytes", "sdist-bytes", "manifest-bytes", "extra-file", "missing-manifest", "package-symlink", "manifest-symlink", "manifest-sha", "wheel-sha", "sdist-sha", "wrong-sha", "wrong-tag", "wrong-schema", "extra-manifest-field", "version", "package-name", "zip-traversal", "tar-symlink"])
+def test_actual_inline_package_and_manifest_tamper_is_denied(tmp_path, monkeypatch, transport, role, attack):
+    dist, env = build_fixture(tmp_path, monkeypatch)
+    wheel = next(dist.glob("*.whl"))
+    sdist = next(dist.glob("*.tar.gz"))
+    manifest = dist / "manifest.json"
+    if attack in ("wheel-bytes", "sdist-bytes", "manifest-bytes"):
+        target = {"wheel-bytes": wheel, "sdist-bytes": sdist, "manifest-bytes": manifest}[attack]
+        target.write_bytes(target.read_bytes() + b"tampered")
+    elif attack == "extra-file":
+        (dist / "unreviewed.py").write_text("raise AssertionError('must not execute')")
+    elif attack == "missing-manifest":
+        manifest.unlink()
+    elif attack in ("package-symlink", "manifest-symlink"):
+        target = wheel if attack == "package-symlink" else manifest
+        backup = tmp_path / "symlink-target"
+        backup.write_bytes(target.read_bytes())
+        target.unlink()
+        # No skip: inability to create symlinks is a truthful failed test setup.
+        target.symlink_to(backup)
+    elif attack in ("manifest-sha", "wheel-sha", "sdist-sha"):
+        monkeypatch.setenv(attack.replace("-", "_").upper(), "d" * 64)
+    elif attack in ("wrong-sha", "wrong-tag", "wrong-schema", "extra-manifest-field"):
+        changes = {"wrong-sha": {"sha": OTHER}, "wrong-tag": {"tag": "v0.2.1"},
+                   "wrong-schema": {"schema": 2}, "extra-manifest-field": {"execute": "evil.py"}}
+        rebind_manifest(dist, monkeypatch, change=changes[attack])
+    else:
+        options = {"version": {"version": "0.2.1"}, "package-name": {"name": "evil-project"},
+                   "zip-traversal": {"member": "../escape.py"}, "tar-symlink": {"symlink": True}}
+        write_archives(wheel, sdist, **options[attack])
+        # Attacker can forge a self-consistent manifest; metadata/path checks still deny.
+        rebind_manifest(dist, monkeypatch)
+    for step in inline_steps(workflow(), role):
+        with pytest.raises((AssertionError, RuntimeError, ValueError, OSError, zipfile.BadZipFile, tarfile.TarError)):
+            exec_inline(step)
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+@pytest.mark.parametrize("attack", ["missing-tag", "moved-tag", "tag-ref", "default-branch", "repository", "workflow-head", "annotation-cycle", "depth-eleven", "annotation-identity", "annotation-drift", "ref-drift"])
+def test_actual_inline_tag_provenance_and_race_fail_closed(tmp_path, monkeypatch, transport, role, attack):
+    if role == "build":
+        package_fixture(tmp_path, monkeypatch)
+    else:
+        build_fixture(tmp_path, monkeypatch)
+    tag_path = "/git/ref/tags/" + TAG
+    if attack == "missing-tag":
+        del transport.routes[tag_path]
+    elif attack == "moved-tag":
+        transport.routes[tag_path]["object"]["sha"] = OTHER
+    elif attack == "tag-ref":
+        transport.routes[tag_path]["ref"] = "refs/heads/" + TAG
+    elif attack == "default-branch":
+        transport.routes[""]["default_branch"] = "main"
+    elif attack == "repository":
+        transport.routes[""]["full_name"] = "fork/project"
+    elif attack == "workflow-head":
+        transport.routes["/git/ref/heads/master"]["object"]["sha"] = OTHER
+    elif attack == "ref-drift":
+        original = copy.deepcopy(transport.routes[tag_path])
+        transport.sequences[tag_path] = [original, dict(original, object={"type": "commit", "sha": OTHER})]
+    else:
+        ids = transport.annotate(11 if attack == "depth-eleven" else 2)
+        last = "/git/tags/" + ids[-1]
+        if attack == "annotation-cycle":
+            transport.routes[last]["object"] = {"type": "tag", "sha": ids[0]}
+        elif attack == "annotation-identity":
+            transport.routes[last]["sha"] = OTHER
+        elif attack == "annotation-drift":
+            original = copy.deepcopy(transport.routes[last])
+            transport.sequences[last] = [original, dict(original, object={"type": "commit", "sha": OTHER})]
+    for step in inline_steps(workflow(), role):
+        with pytest.raises(RuntimeError):
+            exec_inline(step)
+    assert not any(p.startswith("/actions/") for p in transport.calls)
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+@pytest.mark.parametrize("change", [
+    {"url": "https://evil.invalid/metadata"}, {"status": 302}, {"status": 403},
+    {"headers": {"Content-Length": str(CAP + 1)}}, {"headers": {"Content-Length": "invalid"}},
+    {"raw": b" " * (CAP + 1)}, {"raw": b"{"}, {"raw": b"\xff"}, {"raw": b"[]"},
+    {"raw": b'{"full_name":"one","full_name":"two"}'},
+])
+def test_actual_inline_http_origin_redirect_and_metadata_caps(tmp_path, monkeypatch, transport, role, change):
+    if role == "build":
+        package_fixture(tmp_path, monkeypatch)
+    else:
+        build_fixture(tmp_path, monkeypatch)
+    transport.changes[""] = change
+    for step in inline_steps(workflow(), role):
+        with pytest.raises(RuntimeError):
+            exec_inline(step)
+    assert transport.calls == [""]
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+@pytest.mark.parametrize("field,value", [("VERIFIED_TAG", "v0.2.0\nsha=" + OTHER), ("VERIFIED_TAG", "v0.2.0;echo injected"),
+    ("VERIFIED_SHA", "master"), ("VERIFIED_SHA", "A" * 40), ("VERIFIED_SHA", SHA + "\n"),
+    ("WORKFLOW_REF", "refs/tags/" + TAG), ("EVENT_NAME", "pull_request_target"),
+    ("GITHUB_API_URL", "https://evil.invalid"), ("REPOSITORY", "owner/project?x=y"),
+    ("GH_TOKEN", "value\nInjected: header")])
+def test_actual_inline_env_injection_fails_before_api(tmp_path, monkeypatch, transport, role, field, value):
+    if role == "build":
+        package_fixture(tmp_path, monkeypatch)
+    else:
+        build_fixture(tmp_path, monkeypatch)
+    monkeypatch.setenv(field, value)
+    for step in inline_steps(workflow(), role):
+        with pytest.raises(RuntimeError):
+            exec_inline(step)
+    assert not transport.calls
+
+
+def test_guard_evaluator_rejects_known_false_greens_and_unknown_syntax():
+    ctx = context(outcomes={"pre": "failure"})
+    assert not expression("needs.pre.outputs.target != 'none'", ctx, ["pre"])
+    assert expression("always()", ctx, ["pre"]), "counterexample shows always() alone bypasses failures"
+    assert not expression("always() && needs.pre.result == 'success'", ctx, ["pre"])
+    with pytest.raises(AssertionError):
+        expression("contains(github.ref, 'master')", ctx, ["pre"])
+
+
+def test_pypa_staging_moves_only_verified_packages_not_manifest(tmp_path, monkeypatch, transport):
+    dist, env = build_fixture(tmp_path, monkeypatch)
+    doc = workflow()
+    publish_steps = steps(doc, "publish")
+    gate_step = inline_steps(doc, "publish")[0]
+    exec_inline(gate_step)
+    action = next(s for s in publish_steps if s.get("uses", "").startswith("pypa/gh-action-pypi-publish@"))
+    staging = publish_steps[publish_steps.index(action) - 1]
+    assert staging["run"] == "python -I trusted-tools/scripts/verify-release-packages.py --mode stage --directory dist --stage-directory verified-packages"
+    assert publish_steps.index(staging) > publish_steps.index(gate_step)
+    exec_inline(staging)
+    target = tmp_path / action["with"]["packages-dir"]
+    assert sorted(p.suffix for p in target.iterdir()) == [".gz", ".whl"]
+    assert [p.name for p in dist.iterdir()] == ["manifest.json"]
+
+
+@pytest.mark.parametrize("limit", ["MAX_PACKAGE", "MAX_EXPANDED", "MAX_INFO"])
+def test_actual_package_size_caps_reject_before_unbounded_parsing(tmp_path, monkeypatch, limit):
+    dist, env = package_fixture(tmp_path, monkeypatch)
+    module = load_tool("verify-release-packages.py")
+    assert module.MAX_PACKAGE == 64 * 1024 * 1024
+    assert module.MAX_EXPANDED == 128 * 1024 * 1024
+    assert module.MAX_INFO == CAP
+    # Lower the actual boundary for a tiny fixture, not a synthetic huge archive.
+    monkeypatch.setattr(module, limit, 1)
+    with pytest.raises(AssertionError):
+        module.validate_packages(list(dist.iterdir()))
+    assert not (dist / "manifest.json").exists()
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+@pytest.mark.parametrize("event,ref", [("push", "refs/heads/master"), ("pull_request", "refs/heads/master"),
+    ("workflow_dispatch", "refs/tags/v0.2.0"), ("workflow_dispatch", "refs/heads/main")])
+def test_every_source_or_privileged_checkout_is_job_guarded(role, event, ref):
+    doc = workflow()
+    job = doc["jobs"][roles(doc)[role]]
+    assert not runnable(job, context(event=event, ref=ref, outcomes={key: "success" for key in doc["jobs"]}))
+
+
+@pytest.mark.parametrize("filename", ["release-gate.py", "verify-release-packages.py"])
+def test_actual_trusted_tools_have_no_project_import_or_execution(filename):
+    tree = ast.parse((ROOT / "scripts" / filename).read_text(encoding="utf-8"))
+    allowed = {"__future__", "argparse", "json", "os", "re", "sys", "urllib", "pathlib", "typing", "stat", "email", "gzip", "hashlib", "io", "tarfile", "zipfile"}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names = [node.module] if isinstance(node, ast.ImportFrom) else [item.name for item in node.names]
+            assert all(name.split(".")[0] in allowed for name in names)
+        elif isinstance(node, ast.Call):
+            name = ast.unparse(node.func)
+            assert name not in {"exec", "eval", "compile", "__import__"}
+            assert not name.startswith(("subprocess.", "os.system", "os.popen", "runpy."))
+            assert not name.endswith((".extractall", ".extract"))

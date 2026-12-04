@@ -2,6 +2,17 @@ name: required-owned-integration
 
 on:
   workflow_call:
+    inputs:
+      ref:
+        description: Exact verified commit SHA; empty uses the event SHA (PR merge commit)
+        type: string
+        required: false
+        default: ''
+      scope:
+        description: Public scopes require an explicit workflow_dispatch caller; default is local
+        type: string
+        required: false
+        default: local
   workflow_dispatch:
     inputs:
       scope:
@@ -22,13 +33,33 @@ concurrency:
 
 jobs:
   owned-local-integration:
-    name: owned-local-integration
+    name: owned-${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'local' }}-integration
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
+      - name: Confirm immutable checkout
+        env:
+          VERIFIED_SHA: ${{ inputs.ref || github.sha }}
+        shell: python
+        run: |
+          import os, re, subprocess
+          expected = os.environ['VERIFIED_SHA']
+          assert re.fullmatch(r'[0-9a-f]{40}', expected), 'an exact verified commit SHA is required'
+          assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == expected, 'checkout differs from verified SHA'
+      - name: Validate explicit integration scope
+        env:
+          SCOPE: ${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'local' }}
+          EVENT_NAME: ${{ github.event_name }}
+        shell: python
+        run: |
+          import os
+          scope = os.environ['SCOPE']
+          assert scope in ('local', 'editor-core', 'editor-safety', 'editor-security', 'full'), 'unsupported integration scope'
+          assert scope == 'local' or os.environ['EVENT_NAME'] in ('workflow_dispatch', 'schedule'), 'public integration requires explicit manual invocation or the existing schedule'
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
         with:
           python-version: "3.12"
@@ -60,7 +91,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:
-          name: required-owned-integration-${{ github.run_id }}
+          name: required-owned-integration-${{ github.run_id }}-${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'local' }}
           path: |
             required-integration-report.json
             required-integration-summary.md

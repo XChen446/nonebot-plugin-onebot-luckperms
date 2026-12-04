@@ -2,9 +2,13 @@ name: test
 
 on:
   push:
-    branches: ["**"]
-    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
   workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -13,18 +17,25 @@ jobs:
   test:
     name: python-matrix
     uses: ./.github/workflows/python-tests.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
     permissions:
       contents: read
 
   compatibility:
     name: verified-luckperms-java-matrix
     uses: ./.github/workflows/compatibility.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
     permissions:
       contents: read
 
   integration:
     name: required-owned-integration
     uses: ./.github/workflows/integration.yml
+    with:
+      ref: ${{ inputs.ref || github.sha }}
+      scope: local
     permissions:
       contents: read
 

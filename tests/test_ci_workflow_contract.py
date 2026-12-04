@@ -125,3 +125,125 @@ def test_workflow_dependencies_use_hash_lock(filename):
     if filename == 'publish.yml':
         assert 'python -m build --no-isolation' in scripts
         assert '"--lock","requirements/ci-pydantic2.txt"' in scripts
+
+
+REUSABLE_WORKFLOWS = ('python-tests.yml', 'compatibility.yml', 'integration.yml')
+SCOPE_EXPRESSION = "${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'local' }}"
+
+
+def reusable_workflow(filename):
+    return yaml.safe_load((ROOT / '.github/workflows' / filename).read_text(encoding='utf-8'))
+
+
+@pytest.mark.parametrize('filename', REUSABLE_WORKFLOWS)
+def test_reusable_workflow_has_explicit_immutable_ref_contract(filename):
+    config = reusable_workflow(filename)
+    triggers = config.get('on', config.get(True))
+    assert triggers['workflow_call']['inputs']['ref'] == {
+        'description': 'Exact verified commit SHA; empty uses the event SHA (PR merge commit)',
+        'type': 'string', 'required': False, 'default': '',
+    }
+    assert config['permissions'] == {'contents': 'read'}
+    checkouts = 0
+    for job in config['jobs'].values():
+        steps = job.get('steps', [])
+        for index, step in enumerate(steps):
+            if not step.get('uses', '').startswith('actions/checkout@'):
+                continue
+            checkouts += 1
+            assert step['with'] == {'ref': '${{ inputs.ref || github.sha }}', 'persist-credentials': False}
+            confirm = steps[index + 1]
+            assert confirm['name'] == 'Confirm immutable checkout'
+            assert confirm['shell'] == 'python'
+            assert confirm['env'] == {'VERIFIED_SHA': '${{ inputs.ref || github.sha }}'}
+            assert 'if' not in confirm and not confirm.get('continue-on-error', False)
+    assert checkouts == 1
+    raw = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
+    assert 'pull_request.head.sha' not in raw and 'github.head_ref' not in raw
+    assert 'secrets.' not in raw and 'id-token:' not in raw
+
+
+@pytest.mark.parametrize('filename', REUSABLE_WORKFLOWS)
+@pytest.mark.parametrize('expected,head,accepted', [
+    ('a' * 40, 'a' * 40, True),  # verified workflow_call SHA or event merge SHA
+    ('b' * 40, 'a' * 40, False),
+    ('main', 'a' * 40, False), ('v0.2.0', 'a' * 40, False),
+    ('a' * 39, 'a' * 39, False), ('A' * 40, 'A' * 40, False),
+    ('a' * 40 + '\n', 'a' * 40, False), ('', 'a' * 40, False),
+])
+def test_actual_checkout_verifier_refuses_mutable_or_mismatched_ref(monkeypatch, filename, expected, head, accepted):
+    import subprocess
+    config = reusable_workflow(filename)
+    step = next(s for job in config['jobs'].values() for s in job.get('steps', [])
+                if s.get('name') == 'Confirm immutable checkout')
+    monkeypatch.setenv('VERIFIED_SHA', expected)
+    calls = []
+    def git(command, *, text):
+        assert command == ['git', 'rev-parse', 'HEAD'] and text is True
+        calls.append(command)
+        return head + '\n'
+    monkeypatch.setattr(subprocess, 'check_output', git)
+    if accepted:
+        exec(compile(step['run'], filename + '-checkout', 'exec'), {})
+        assert len(calls) == 1
+    else:
+        with pytest.raises(AssertionError):
+            exec(compile(step['run'], filename + '-checkout', 'exec'), {})
+        if not re.fullmatch(r'[0-9a-f]{40}', expected):
+            assert not calls
+
+
+def scope_expression(expression, event, scope):
+    # Evaluate only the reviewed GitHub boolean/string expression, never YAML code.
+    assert expression.startswith('${{ ') and expression.endswith(' }}')
+    body = expression[4:-3].replace('github.event_name', repr(event)).replace('inputs.scope', repr(scope))
+    return eval(body.replace('&&', ' and ').replace('||', ' or '), {'__builtins__': {}}, {})
+
+
+def test_integration_call_scope_and_distinct_artifact_contract():
+    config = reusable_workflow('integration.yml')
+    triggers = config.get('on', config.get(True))
+    scope = triggers['workflow_call']['inputs']['scope']
+    assert scope['type'] == 'string' and scope['default'] == 'local' and scope['required'] is False
+    assert triggers['workflow_dispatch']['inputs']['scope']['options'] == [
+        'local', 'editor-core', 'editor-safety', 'editor-security', 'full']
+    assert triggers['schedule'] == [{'cron': '47 4 * * 1'}]
+    assert config['concurrency'] == {'group': 'required-owned-integration', 'cancel-in-progress': False}
+    job = config['jobs']['owned-local-integration']
+    assert job['name'] == 'owned-' + SCOPE_EXPRESSION + '-integration'
+    artifact = next(s for s in job['steps'] if 'upload-artifact@' in s.get('uses', ''))
+    assert artifact['with']['name'] == 'required-owned-integration-${{ github.run_id }}-' + SCOPE_EXPRESSION
+    assert artifact['if'] == 'always()' and artifact['with']['if-no-files-found'] == 'error'
+    names = [artifact['with']['name'].replace('${{ github.run_id }}', '123').replace(
+        SCOPE_EXPRESSION, scope_expression(SCOPE_EXPRESSION, 'workflow_dispatch', scope))
+        for scope in ('local', 'full')]
+    assert names == ['required-owned-integration-123-local', 'required-owned-integration-123-full']
+
+
+@pytest.mark.parametrize('event', ['push', 'pull_request', 'workflow_dispatch', 'schedule'])
+@pytest.mark.parametrize('scope', ['', 'local', 'editor-core', 'editor-safety', 'editor-security', 'full', 'invalid'])
+def test_actual_integration_scope_fails_closed_before_runtime(monkeypatch, event, scope):
+    steps = reusable_workflow('integration.yml')['jobs']['owned-local-integration']['steps']
+    validate = next(s for s in steps if s.get('name') == 'Validate explicit integration scope')
+    runtime = next(s for s in steps if s.get('name') == 'Real owned pinned-profile integration')
+    assert steps.index(validate) < steps.index(runtime)
+    assert 'if' not in validate and not validate.get('continue-on-error', False)
+    assert validate['env']['SCOPE'] == runtime['env']['SCOPE'] == SCOPE_EXPRESSION
+    effective = scope_expression(runtime['env']['SCOPE'], event, scope)
+    allowed = scope_expression(runtime['env']['OBLP_REQUIRED_PUBLIC_ALLOW_WRITES'], event, scope)
+    assert allowed == ('1' if event == 'schedule' or (event == 'workflow_dispatch' and scope != 'local') else '0')
+    assert runtime['env']['OBLP_REQUIRED_LOCAL_ALLOW_WRITES'] == '1'
+    assert runtime['run'] == 'python scripts/test-required-integration.py --scope "$SCOPE" --public-budget 48 --report required-integration-report.json'
+    monkeypatch.setenv('SCOPE', effective)
+    monkeypatch.setenv('EVENT_NAME', event)
+    accepted = effective in ('local', 'editor-core', 'editor-safety', 'editor-security', 'full') and (
+        effective == 'local' or event in ('workflow_dispatch', 'schedule'))
+    if accepted:
+        exec(compile(validate['run'], 'integration-scope', 'exec'), {})
+    else:
+        with pytest.raises(AssertionError):
+            exec(compile(validate['run'], 'integration-scope', 'exec'), {})
+    if event in ('push', 'pull_request'):
+        assert allowed == '0'
+    if event == 'schedule':
+        assert effective == 'full' and allowed == '1'

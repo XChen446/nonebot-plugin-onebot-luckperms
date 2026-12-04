@@ -240,7 +240,7 @@ python -m pytest tests/test_official_integration.py -v
 
 ## CI兼容矩阵与隔离压力检查
 
-Python矩阵通过独立可复用[python-tests工作流](<.github/workflows/python-tests.yml>)分组：3.10/Pydantic1及3.10–3.15/Pydantic2，共七格；与LuckPerms矩阵在主工作流中并列显示。聚合与发布门均要求新分组名称及3.15格成功，不能用旧平铺运行记录授权发布。各格都执行完整源码测试和独立安装检查。
+[统一测试工作流](<.github/workflows/test.yml>)在每次 push、pull_request 触发，不设置分支、标签或路径过滤。GitHub 平台仍会识别 `[skip ci]` 等跳过标记；工作流不能绕过平台规则。Python矩阵通过独立可复用[python-tests工作流](<.github/workflows/python-tests.yml>)分组：3.10/Pydantic1及3.10–3.15/Pydantic2，共七格；与LuckPerms矩阵并列。各格都执行完整源码测试和独立安装检查。CI 不自动发布。
 
 LP5.5.15、5.5.93、真实上游latest与Java21/25组成六格矩阵，聚合测试必须源码、安装轮子及全部格成功。latest每次解析官方快照后实际构建/ABI/运行，未兼容可在CI失败但不会自动扩大生产清单；独立只读探测继续保留。压力定时/all按同三通道运行，只测试自有隔离REST与bridgehealth，不压测官网编辑服务。
 
@@ -249,6 +249,18 @@ CI 使用精确哈希依赖锁，构建和 wheel 安装不二次解析依赖。�
 全量源码步骤直接生成收集/通过/失败/错误/跳过摘要，Java兼容阶段显示prepare、六suite＋ABI、真实运行与finalize。额外required本地集成为9项无公网门禁，完整28项公网功能套件仅低频显式/每周有预算运行；缺环境、skip、cleanup不确认都不能通过。公网限流或服务不可用会导致集成失败，不能算作通过。
 
 只读官方metadata与OCI制品GET现对明确暂态失败使用有界退避（4尝试、整链32请求、120秒内），遵守Retry-After且不扩大父截止；同digest下载及哈希验证不放宽。功能集成跨子进程共享请求预算/冷却，但未确认拒绝语义的上传、apply、trust及未知写入不重试；压测保持429停止。
+
+## 手动发布
+
+在 Actions 中从 `master` 运行 [release-and-publish](<.github/workflows/publish.yml>)，输入已存在的 `release_tag`、该标签对应的完整 `expected_sha`，并选择 `publish_target`：
+
+- `none`：只验证和构建，不创建 GitHub Release 或上传 PyPI；**仍会执行一次有预算的公网28项集成**。
+- `PYPI`：验证通过后上传正式 PyPI，再创建 GitHub Release。
+- `testPYPI`：上传 TestPyPI，再创建 GitHub Release。
+
+同一次运行会重新执行选定 SHA 的七组 Python、六组 LP/Java、本地真实集成和完整公网集成。全部通过并清理成功后才构建、检查包元数据和 SHA-256。发布前再次核对标签；不创建或移动标签，不复用无关提交的 CI 绿灯。构建没有发布权限，发布任务只执行可信默认分支的校验工具与制品上传，不执行标签源码。
+
+需预先配置对应 `pypi` / `testpypi` environment 和 Trusted Publisher，工作流文件名保持 `publish.yml`。PyPI 与 GitHub Release 不是原子事务；如前者成功、后者失败，先人工核查远端版本和制品，不能盲目重传同一版本或覆盖标签。
 
 ## License
 

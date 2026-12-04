@@ -59,4 +59,9 @@ def test_informational_candidate_and_pressure_do_not_authorize_release():
         assert 'push' not in triggers and 'pull_request_target' not in triggers
     publish = workflow('publish.yml')
     assert publish['jobs']['verify']['runs-on'] == 'ubuntu-latest'
-    assert 'compatibility_approved' not in publish['jobs']['verify']['steps'][0]['run']
+    assert 'compatibility_approved' not in '\n'.join(step.get('run', '') for step in publish['jobs']['verify']['steps'])
+    triggers = publish.get('on', publish.get(True))
+    assert set(triggers) == {'workflow_dispatch'}
+    assert publish['jobs']['validate']['uses'] == './.github/workflows/test.yml'
+    assert publish['jobs']['public-integration']['with']['scope'] == 'full'
+    assert publish['jobs']['build']['needs'] == ['verify', 'validate', 'public-integration']
