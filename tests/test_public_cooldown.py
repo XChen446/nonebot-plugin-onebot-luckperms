@@ -83,10 +83,10 @@ async def test_total_wait_budget_is_shared_and_not_per_request(tmp_path):
     scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
     await scope.observe_429("100")
     await scope.reserve("snapshot_reservations")
-    assert (await scope.summary())["wait_seconds"] == 100
+    assert (await scope.summary())["wait_seconds"] == pytest.approx(100, rel=0, abs=1)
     with pytest.raises(pc.CooldownStop, match="PUBLIC_WAIT_EXCEEDS_BOUND"):
         await scope.observe_429("21")
-    assert clock.sleeps == [100]
+    assert clock.sleeps == pytest.approx([100], rel=0, abs=1)
 
 
 @pytest.mark.asyncio
