@@ -22,6 +22,9 @@ from pathlib import Path
 import re
 import urllib.error
 import urllib.request
+import urllib.parse
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -163,14 +166,16 @@ def test_ci_push_and_pr_have_no_filters_and_publish_is_manual_only():
     dispatch = triggers(release)
     assert set(dispatch) == {"workflow_dispatch"}
     inputs = dispatch["workflow_dispatch"]["inputs"]
-    assert set(inputs) == {"release_tag", "expected_sha", "publish_target"}
-    assert inputs["release_tag"]["required"] is True and inputs["release_tag"]["type"] == "string"
-    assert inputs["expected_sha"]["required"] is True and inputs["expected_sha"]["type"] == "string"
+    assert set(inputs) == {"target_branch", "release_tag", "publish_target"}
+    assert inputs["target_branch"]["required"] is False
+    assert inputs["target_branch"]["type"] == "string" and inputs["target_branch"]["default"] == "master"
+    assert inputs["release_tag"]["required"] is False
+    assert inputs["release_tag"]["type"] == "string" and inputs["release_tag"]["default"] == ""
     assert inputs["publish_target"]["default"] == "none"
     assert inputs["publish_target"]["type"] == "choice"
     assert inputs["publish_target"]["options"] == ["none", "PYPI", "testPYPI"]
     assert release["permissions"] == {"contents": "read"}
-    assert release["concurrency"]["cancel-in-progress"] is False
+    assert release["concurrency"] == {"group": "manual-release", "cancel-in-progress": False}
 
 
 @pytest.mark.parametrize("event", ["workflow_dispatch", "push", "pull_request", "pull_request_target", "workflow_run", "release", "", "workflow_dispatch\n"])
@@ -181,8 +186,43 @@ def test_trusted_master_job_guard_precedes_checkout_for_all_contexts(event, ref)
     assert "if" in job and not needs(job)
     assert runnable(job, context(event=event, ref=ref)) is (event == "workflow_dispatch" and ref == "refs/heads/master")
     checkout = next(s for s in job["steps"] if s.get("uses", "").startswith("actions/checkout@"))
-    assert checkout["with"] == {"ref": "${{ github.sha }}", "persist-credentials": False}
+    assert checkout["with"] == {"ref": "${{ github.sha }}", "fetch-depth": 0, "fetch-tags": True, "persist-credentials": False}
     assert not job.get("continue-on-error", False)
+
+
+def resolve_step(document):
+    job = document["jobs"][roles(document)["verify"]]
+    found = [s for s in job["steps"] if "release-gate.py --mode resolve" in s.get("run", "")]
+    assert len(found) == 1, "one actual trusted resolve command is required"
+    return found[0]
+
+
+def test_actual_resolution_env_freezes_identity_without_dispatch_expected_sha():
+    doc = workflow()
+    job = doc["jobs"][roles(doc)["verify"]]
+    step = resolve_step(doc)
+    assert step["run"] == "python scripts/release-gate.py --mode resolve"
+    assert step["env"]["TARGET_BRANCH"] == "${{ inputs.target_branch || 'master' }}"
+    assert step["env"]["REQUESTED_TAG"] == "${{ inputs.release_tag }}"
+    assert step["env"]["REQUESTED_TARGET"] == "${{ inputs.publish_target }}"
+    assert step["env"]["WORKFLOW_SHA"] == "${{ github.sha }}"
+    assert "EXPECTED_SHA" not in step["env"]
+    assert set(job["outputs"]) == {"sha", "tag", "target", "branch", "head"}
+    for key in job["outputs"]:
+        assert job["outputs"][key] == "${{ steps." + step["id"] + ".outputs." + key + " }}"
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+def test_actual_recheck_env_uses_frozen_outputs_not_inputs_or_rediscovery(role):
+    doc = workflow()
+    verify = roles(doc)["verify"]
+    for step in inline_steps(doc, role):
+        assert step["env"]["EXPECTED_SHA"] == "${{ needs." + verify + ".outputs.sha }}"
+        assert step["env"]["REQUESTED_TAG"] == "${{ needs." + verify + ".outputs.tag }}"
+        assert "TARGET_BRANCH" not in step["env"]
+        assert "inputs.release_tag" not in json.dumps(step)
+        assert "inputs.expected_sha" not in json.dumps(doc)
+        assert "--mode resolve" not in step["run"]
 
 
 def test_verified_sha_flows_through_full_same_run_prerequisites():
@@ -402,7 +442,8 @@ class Transport:
         assert request.full_url.startswith(base)
         path = request.full_url[len(base):]
         assert path == "" or path.startswith("/")
-        assert not any(char in path for char in "?#\\\r\n")
+        assert not any(char in path for char in "#\\\r\n")
+        assert "?" not in path or re.fullmatch(r"/tags\?per_page=100&page=[1-9][0-9]*", path)
         assert not path.startswith("/actions/"), "historical run authorization forbidden"
         self.calls.append(path)
         if path in self.sequences and self.sequences[path]:
@@ -434,6 +475,163 @@ def transport(monkeypatch):
         raise AssertionError("unpatched urllib transport: no network is allowed")
     monkeypatch.setattr(urllib.request, "urlopen", forbidden)
     return fake
+
+
+@pytest.fixture
+def local_graph(monkeypatch):
+    """Mock process boundary, not BFS: execute the actual trusted graph parser.
+
+    No Git executable, fetch, hook, repository config or tag-source code runs.
+    Only the fixed reviewed metadata commands receive fixture bytes.
+    """
+    fixture = SimpleNamespace(parents={HEAD: (OTHER,), OTHER: (SHA,), SHA: ()},
+                              tags={TAG: (SHA, SHA)}, calls=[], shallow=False)
+    def run(argv, **options):
+        assert argv[:5] == ["git", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull]
+        assert options["shell"] is False and options["check"] is False
+        assert options["timeout"] == 30 and options["capture_output"] is True
+        assert options["stdin"] == subprocess.DEVNULL
+        env = options["env"]
+        assert env["GIT_NO_REPLACE_OBJECTS"] == env["GIT_NO_LAZY_FETCH"] == "1"
+        assert env["GIT_TERMINAL_PROMPT"] == env["GIT_OPTIONAL_LOCKS"] == "0"
+        assert env["GIT_CONFIG_GLOBAL"] == os.devnull
+        assert not any(key in env for key in ("GH_TOKEN", "GIT_DIR", "GIT_WORK_TREE", "PYTHONPATH"))
+        args = tuple(argv[5:])
+        fixture.calls.append(args)
+        if args == ("rev-parse", "--is-shallow-repository"):
+            text = "true" if fixture.shallow else "false"
+        elif args == ("rev-parse", "--verify", "--end-of-options", "HEAD"):
+            text = HEAD
+        elif args[0] == "cat-file":
+            assert args == ("cat-file", "-e", args[2])
+            assert args[2].endswith("^{commit}") and args[2][:-9] in fixture.parents
+            text = ""
+        elif args[0] == "rev-list":
+            assert args[1] == "--parents" and re.fullmatch(r"--max-count=[1-9][0-9]*", args[2])
+            assert args[3] in fixture.parents and args[4:] == ("--",)
+            text = "\n".join(" ".join((sha, *parents)) for sha, parents in fixture.parents.items())
+        elif args[:3] == ("rev-parse", "--verify", "--end-of-options"):
+            ref = args[3]
+            peeled = ref.endswith("^{commit}")
+            tag = ref[len("refs/tags/"):].removesuffix("^{commit}")
+            assert ref.startswith("refs/tags/") and tag in fixture.tags
+            text = fixture.tags[tag][int(peeled)]
+        else:
+            raise AssertionError("unreviewed Git operation: " + repr(args))
+        return SimpleNamespace(returncode=0, stdout=(text + "\n").encode(), stderr=b"")
+    monkeypatch.setattr(subprocess, "run", run)
+    return fixture
+
+
+def resolved_fixture(tmp_path, monkeypatch, *, branch="master", tag="", target="none"):
+    step = resolve_step(workflow())
+    values = {"${{ github.token }}": TOKEN, "${{ github.repository }}": REPO,
+              "${{ github.event_name }}": "workflow_dispatch", "${{ github.ref }}": "refs/heads/master",
+              "${{ github.sha }}": HEAD, "${{ inputs.release_tag }}": tag,
+              "${{ inputs.target_branch || 'master' }}": branch or "master",
+              "${{ inputs.publish_target }}": target}
+    env = {key: values[value] for key, value in step["env"].items()}
+    assert "EXPECTED_SHA" not in env
+    for key in ("EXPECTED_SHA", "TARGET_BRANCH", "REQUESTED_TAG", "REQUESTED_TARGET"):
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    output = tmp_path / "resolution-output"
+    monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+    module = load_tool("release-gate.py")
+    assert module.main(["--mode", "resolve"]) == 0
+    return dict(line.split("=", 1) for line in output.read_text().splitlines())
+
+
+def test_actual_default_resolve_uses_parent_edge_nearest_not_version_or_input_sha(tmp_path, monkeypatch, transport, local_graph):
+    transport.routes["/tags?per_page=100&page=1"] = [{"name": TAG}, {"name": "v99.0.0"}, {"name": "not-a-version"}]
+    transport.routes["/git/ref/tags/v99.0.0"] = {"ref": "refs/tags/v99.0.0", "object": {"type": "commit", "sha": SHA}}
+    local_graph.parents = {HEAD: (OTHER, SHA), OTHER: () , SHA: ()}
+    transport.routes["/git/ref/tags/" + TAG]["object"]["sha"] = OTHER
+    local_graph.tags = {TAG: (OTHER, OTHER), "v99.0.0": (SHA, SHA)}
+    # Same parent-edge distance is ambiguous, regardless of SemVer order.
+    with pytest.raises(AssertionError):
+        resolved_fixture(tmp_path, monkeypatch)
+    assert not (tmp_path / "resolution-output").exists()
+    local_graph.parents = {HEAD: (OTHER,), OTHER: (SHA,), SHA: ()}
+    result = resolved_fixture(tmp_path, monkeypatch)
+    assert result == {"sha": OTHER, "tag": TAG, "target": "none", "branch": "master", "head": HEAD}
+    assert local_graph.calls and not any("not-a-version" in path for path in transport.calls)
+
+
+@pytest.mark.parametrize("tag", ["", TAG])
+def test_actual_feature_branch_resolve_then_recheck_never_rediscover(tmp_path, monkeypatch, transport, local_graph, tag):
+    branch = "release/feature"
+    path = "/git/ref/heads/" + urllib.parse.quote(branch, safe="")
+    transport.routes[path] = {"ref": "refs/heads/" + branch, "object": {"type": "commit", "sha": HEAD}}
+    transport.routes["/tags?per_page=100&page=1"] = [{"name": TAG}]
+    result = resolved_fixture(tmp_path, monkeypatch, branch=branch, tag=tag)
+    assert result == {"sha": SHA, "tag": TAG, "target": "none", "branch": branch, "head": HEAD}
+    assert ("/tags?per_page=100&page=1" in transport.calls) is (tag == "")
+    package_fixture(tmp_path, monkeypatch)
+    transport.routes[path]["object"]["sha"] = OTHER
+    transport.calls.clear()
+    def forbidden(*args, **kwargs):
+        raise AssertionError("recheck must not execute Git or rediscover branch/tags")
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    for step in inline_steps(workflow(), "build"):
+        assert exec_inline(step)["verified"] == {"sha": SHA, "tag": TAG, "target": "none"}
+    assert path not in transport.calls
+    assert not any(p.startswith("/tags?") for p in transport.calls)
+
+
+@pytest.mark.parametrize("failure", ["shallow", "local-tag-mismatch", "non-ancestor"])
+def test_actual_resolve_local_snapshot_failures_never_emit_outputs(tmp_path, monkeypatch, transport, local_graph, failure):
+    transport.routes["/tags?per_page=100&page=1"] = [{"name": TAG}]
+    if failure == "shallow":
+        local_graph.shallow = True
+    elif failure == "local-tag-mismatch":
+        local_graph.tags[TAG] = (OTHER, SHA)
+    else:
+        local_graph.parents = {HEAD: (OTHER,), OTHER: ()}
+    with pytest.raises(AssertionError):
+        resolved_fixture(tmp_path, monkeypatch)
+    assert not (tmp_path / "resolution-output").exists()
+
+
+@pytest.mark.parametrize("role", ["build", "publish", "release"])
+def test_actual_recheck_allows_proven_master_fast_forward_without_local_git(tmp_path, monkeypatch, transport, role):
+    if role == "build":
+        package_fixture(tmp_path, monkeypatch)
+    else:
+        build_fixture(tmp_path, monkeypatch)
+    transport.routes["/git/ref/heads/master"]["object"]["sha"] = OTHER
+    path = "/compare/" + HEAD + "..." + OTHER
+    transport.routes[path] = {"status": "ahead", "ahead_by": 1, "behind_by": 0,
+                              "base_commit": {"sha": HEAD}, "merge_base_commit": {"sha": HEAD}}
+    def forbidden(*args, **kwargs):
+        raise AssertionError("privileged recheck cannot execute Git")
+    monkeypatch.setattr(subprocess, "run", forbidden)
+    for step in inline_steps(workflow(), role):
+        assert exec_inline(step)["verified"]["sha"] == SHA
+    assert transport.calls.count(path) == 2
+    assert not any(p.startswith("/tags?") for p in transport.calls)
+
+
+@pytest.mark.parametrize("field,value", [("EXPECTED_SHA", ""), ("EXPECTED_SHA", "master"),
+    ("EXPECTED_SHA", "A" * 40), ("EXPECTED_SHA", SHA + "\n"), ("REQUESTED_TAG", "")])
+def test_recheck_requires_frozen_exact_sha_and_tag_without_api(tmp_path, monkeypatch, transport, field, value):
+    env = {"GH_TOKEN": TOKEN, "REPOSITORY": REPO, "WORKFLOW_SHA": HEAD,
+           "EVENT_NAME": "workflow_dispatch", "WORKFLOW_REF": "refs/heads/master",
+           "EXPECTED_SHA": SHA, "REQUESTED_TAG": TAG, "REQUESTED_TARGET": "none"}
+    env[field] = value
+    with pytest.raises(RuntimeError):
+        load_tool("release-gate.py").verify_release(env, "recheck")
+    assert not transport.calls
+
+
+def test_actual_override_selects_existing_older_ancestor_without_tag_enumeration(tmp_path, monkeypatch, transport, local_graph):
+    transport.routes["/git/ref/tags/v0.1.0"] = {"ref": "refs/tags/v0.1.0", "object": {"type": "commit", "sha": SHA}}
+    transport.routes["/git/ref/tags/" + TAG]["object"]["sha"] = OTHER
+    local_graph.tags = {TAG: (OTHER, OTHER), "v0.1.0": (SHA, SHA)}
+    result = resolved_fixture(tmp_path, monkeypatch, tag="v0.1.0")
+    assert result["sha"] == SHA and result["tag"] == "v0.1.0"
+    assert not any(p.startswith("/tags?") for p in transport.calls)
 
 
 def package_fixture(tmp_path, monkeypatch):
@@ -730,6 +928,9 @@ def test_every_source_or_privileged_checkout_is_job_guarded(role, event, ref):
 def test_actual_trusted_tools_have_no_project_import_or_execution(filename):
     tree = ast.parse((ROOT / "scripts" / filename).read_text(encoding="utf-8"))
     allowed = {"__future__", "argparse", "json", "os", "re", "sys", "urllib", "pathlib", "typing", "stat", "email", "gzip", "hashlib", "io", "tarfile", "zipfile"}
+    if filename == "release-gate.py":
+        allowed |= {"collections", "subprocess"}
+    parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
     for node in ast.walk(tree):
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             names = [node.module] if isinstance(node, ast.ImportFrom) else [item.name for item in node.names]
@@ -737,5 +938,16 @@ def test_actual_trusted_tools_have_no_project_import_or_execution(filename):
         elif isinstance(node, ast.Call):
             name = ast.unparse(node.func)
             assert name not in {"exec", "eval", "compile", "__import__"}
-            assert not name.startswith(("subprocess.", "os.system", "os.popen", "runpy."))
+            assert not name.startswith(("os.system", "os.popen", "runpy."))
+            if name.startswith("subprocess."):
+                assert filename == "release-gate.py" and name == "subprocess.run"
+                ancestor = parents.get(node)
+                while ancestor is not None and not isinstance(ancestor, ast.FunctionDef):
+                    ancestor = parents.get(ancestor)
+                assert ancestor is not None and ancestor.name == "_run", "only reviewed metadata runner may spawn Git"
+                assert isinstance(parents.get(ancestor), ast.ClassDef) and parents[ancestor].name == "LocalGitGraph"
+                keywords = {keyword.arg: keyword.value for keyword in node.keywords}
+                assert isinstance(keywords["shell"], ast.Constant) and keywords["shell"].value is False
+                assert isinstance(node.args[0], ast.List) and isinstance(node.args[0].elts[0], ast.Constant)
+                assert node.args[0].elts[0].value == "git"
             assert not name.endswith((".extractall", ".extract"))

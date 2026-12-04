@@ -252,13 +252,15 @@ CI 使用精确哈希依赖锁，构建和 wheel 安装不二次解析依赖。�
 
 ## 手动发布
 
-在 Actions 中从 `master` 运行 [release-and-publish](<.github/workflows/publish.yml>)，输入已存在的 `release_tag`、该标签对应的完整 `expected_sha`，并选择 `publish_target`：
+在 Actions 中从可信 `master` 工作流运行 [release-and-publish](<.github/workflows/publish.yml>)，选择 `publish_target` 即可。`target_branch` 默认 `master`；`release_tag` 留空时，程序固定该分支 HEAD，沿所有提交父边寻找距离最近的合法版本标签，不按标签创建日期或版本号大小选择。不需要填写 SHA。可填写已有祖先标签作为覆盖；无标签或最近位置存在多个候选时失败。
 
 - `none`：只验证和构建，不创建 GitHub Release 或上传 PyPI；**仍会执行一次有预算的公网28项集成**。
 - `PYPI`：验证通过后上传正式 PyPI，再创建 GitHub Release。
 - `testPYPI`：上传 TestPyPI，再创建 GitHub Release。
 
-同一次运行会重新执行选定 SHA 的七组 Python、六组 LP/Java、本地真实集成和完整公网集成。全部通过并清理成功后才构建、检查包元数据和 SHA-256。发布前再次核对标签；不创建或移动标签，不复用无关提交的 CI 绿灯。构建没有发布权限，发布任务只执行可信默认分支的校验工具与制品上传，不执行标签源码。
+发现后冻结标签及其 SHA：即使目标分支 HEAD 在标签之后，也只发布标签对应的代码，不把后续未标记代码冒充该版本。整个过程不创建或移动标签。可信发布工具仍来自默认分支，与待发布源码分离。
+
+同一次运行会重新执行冻结 SHA 的七组 Python、六组 LP/Java、本地真实集成和完整公网集成。全部通过并清理成功后才构建、检查包元数据和 SHA-256。发布前再次核对标签；不创建或移动标签，不复用无关提交的 CI 绿灯。构建没有发布权限，发布任务只执行可信默认分支的校验工具与制品上传，不执行标签源码。
 
 需预先配置对应 `pypi` / `testpypi` environment 和 Trusted Publisher，工作流文件名保持 `publish.yml`。PyPI 与 GitHub Release 不是原子事务；如前者成功、后者失败，先人工核查远端版本和制品，不能盲目重传同一版本或覆盖标签。
 

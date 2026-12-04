@@ -2,13 +2,15 @@ name: release-and-publish
 'on':
   workflow_dispatch:
     inputs:
-      release_tag:
-        description: Existing version tag (not created or moved by this workflow)
-        required: true
+      target_branch:
+        description: Branch whose fixed HEAD is searched for the nearest ancestor version tag
+        default: master
+        required: false
         type: string
-      expected_sha:
-        description: Exact 40-character commit SHA resolved by the tag
-        required: true
+      release_tag:
+        description: Optional existing ancestor tag override; empty discovers the nearest tag
+        default: ''
+        required: false
         type: string
       publish_target:
         description: none validates only; PYPI/testPYPI also create a GitHub Release
@@ -21,7 +23,8 @@ name: release-and-publish
 permissions:
   contents: read
 concurrency:
-  group: manual-release-${{ inputs.release_tag }}
+  group: manual-release
+
   cancel-in-progress: false
 jobs:
   verify:
@@ -31,10 +34,14 @@ jobs:
       sha: ${{ steps.verify.outputs.sha }}
       tag: ${{ steps.verify.outputs.tag }}
       target: ${{ steps.verify.outputs.target }}
+      branch: ${{ steps.verify.outputs.branch }}
+      head: ${{ steps.verify.outputs.head }}
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       with:
         ref: ${{ github.sha }}
+        fetch-depth: 0
+        fetch-tags: true
         persist-credentials: false
     - name: Resolve existing tag using trusted default-branch verifier
       id: verify
@@ -45,7 +52,7 @@ jobs:
         WORKFLOW_REF: ${{ github.ref }}
         WORKFLOW_SHA: ${{ github.sha }}
         REQUESTED_TAG: ${{ inputs.release_tag }}
-        EXPECTED_SHA: ${{ inputs.expected_sha }}
+        TARGET_BRANCH: ${{ inputs.target_branch || 'master' }}
         REQUESTED_TARGET: ${{ inputs.publish_target }}
       run: python scripts/release-gate.py --mode resolve
   validate:

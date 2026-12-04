@@ -38,7 +38,13 @@ def test_publish_requires_current_run_validation_dependencies(job_id, required):
     config = yaml.safe_load((ROOT / '.github/workflows/publish.yml').read_text())
     triggers = config.get('on', config.get(True))
     assert set(triggers) == {'workflow_dispatch'}
-    assert 'tested_run_id' not in triggers['workflow_dispatch']['inputs']
+    inputs = triggers['workflow_dispatch']['inputs']
+    assert set(inputs) == {'target_branch', 'release_tag', 'publish_target'}
+    assert inputs['target_branch']['type'] == 'string'
+    assert inputs['target_branch']['required'] is False and inputs['target_branch']['default'] == 'master'
+    assert inputs['release_tag']['type'] == 'string'
+    assert inputs['release_tag']['required'] is False and inputs['release_tag']['default'] == ''
+    assert inputs['publish_target']['default'] == 'none'
     job = config['jobs'][job_id]
     assert set(job['needs']) == required
     # Without always()/failure()/cancelled(), GitHub's implicit success() prevents
