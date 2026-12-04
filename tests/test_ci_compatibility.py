@@ -274,6 +274,113 @@ def test_build_environment_utf8_is_child_only(monkeypatch):
     assert 'PYTHONIOENCODING' not in ci.os.environ
 
 
+def test_startup_diagnostics_source_is_phase_frozen():
+    hashes = ci.source_hashes()['orchestrators']
+    assert hashes['startup-diagnostics.py'] == ci.digest(ROOT / 'scripts/startup-diagnostics.py')
+
+
+@pytest.mark.parametrize('failure', ['startup', 'snapshot', 'cleanup'])
+async def test_runtime_observation_preserves_404_404_500_and_primary_failure(tmp_path, monkeypatch, failure):
+    import asyncio
+    from types import SimpleNamespace
+    from nonebot_plugin_onebot_luckperms.standalone import runtime, process, loader
+    cache, directory = tmp_path / 'cache', tmp_path / 'worker'
+    (cache / 'libs').mkdir(parents=True)
+    (cache / 'artifacts').mkdir()
+    directory.mkdir()
+    monkeypatch.setattr(ci, 'managed_helper', lambda: SimpleNamespace(bootstrap=lambda _: None))
+    monkeypatch.setattr(loader, 'load_bridge_resource', lambda _: SimpleNamespace(content=b'fixture'))
+    monkeypatch.setattr(ci, 'bridge_summary', lambda _: {'sha256': 'a' * 64})
+    original_process, original_loader, original_resolver = runtime.ManagedJavaProcess, runtime.load_bridge_resource, runtime.resolve_version
+    class Child:
+        pid, returncode = 123456, None
+        def __init__(self):
+            self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
+            self.stdout.feed_eof()
+            self.stderr.feed_data(b'java.lang.NullPointerException: opaqueSensitiveValue\n\tat org.oblp.editorbridge.BridgeServer.health(BridgeServer.java:123)\n')
+            self.stderr.feed_eof()
+            self.exited = asyncio.Event()
+        async def wait(self):
+            await self.exited.wait()
+            return self.returncode
+        def finish(self):
+            self.returncode = 0
+            self.exited.set()
+    child = Child()
+    async def spawn(*args, **kwargs):
+        return child
+    monkeypatch.setattr(process.asyncio, 'create_subprocess_exec', spawn)
+    responses = []
+    class Response:
+        def __init__(self, status):
+            self.status = status
+        @property
+        def content(self):
+            pytest.fail('failure body read')
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *exc):
+            return False
+    class Session:
+        def get(self, *args, **kwargs):
+            response = Response([404, 404, 500][len(responses)])
+            responses.append(response)
+            return response
+    async def fake_start(self, spec):
+        assert runtime.ManagedJavaProcess is not original_process
+        assert process.ManagedJavaProcess is original_process
+        self._process = runtime.ManagedJavaProcess()
+        monkeypatch.setattr(self._process, '_signal', lambda kill: child.finish())
+        await self._process._start_argv(('java', '-jar', 'fixture'), None, {'OBLP_EDITOR_BRIDGE_KEY': 'opaqueSensitiveValue'}, 1)
+        await asyncio.gather(*self._process._drainers)
+        self._rest_url = 'private-not-exported'
+        for i in range(2):
+            with pytest.raises(runtime._ManagedNotReady):
+                await self._health(Session(), self._rest_url, 'private-not-exported')
+        await self._health(Session(), self._rest_url, 'private-not-exported')
+    monkeypatch.setattr(runtime.ManagedStandalone, '_start', fake_start)
+    diagnostics = ci.startup_diagnostics_helper()
+    if failure == 'snapshot':
+        def fail_snapshot(_):
+            raise ValueError('private snapshot payload')
+        monkeypatch.setattr(diagnostics, 'snapshot', fail_snapshot)
+    if failure == 'cleanup':
+        original_close = ci.close_all
+        async def fail_cleanup(resources):
+            await original_close(resources)
+            return ['ValueError']
+        monkeypatch.setattr(ci, 'close_all', fail_cleanup)
+    report = {}
+    with pytest.raises(runtime.ManagedStandaloneError, match='authentication/status'):
+        await ci.runtime_case('5.5.93', cache, directory, report)
+    assert [item['status'] for item in report['health_observations']] == [404, 404, 500]
+    assert len(responses) == 3 and child.returncode is not None
+    assert runtime.ManagedJavaProcess is original_process
+    assert runtime.load_bridge_resource is original_loader and runtime.resolve_version is original_resolver
+    assert 'private' not in json.dumps(report) and 'opaqueSensitiveValue' not in json.dumps(report)
+    assert report['stages']['STARTUP'] == 'FAIL'
+    if failure == 'snapshot':
+        assert report['startup_diagnostics']['observer_failure_class'] == 'ValueError'
+    else:
+        assert report['startup_diagnostics']['stderr']['frames'][0]['line'] == 123
+        assert report['startup_diagnostics']['tested_bridge_sha256'] == 'a' * 64
+    if failure == 'cleanup':
+        assert report['cleanup_failure_class'] == 'RuntimeError'
+
+
+def test_worker_write_failure_does_not_mask_leaf_class(tmp_path, monkeypatch):
+    monkeypatch.setattr(ci, 'validate_worker_root', lambda: tmp_path)
+    async def fail(*args):
+        raise ValueError('private leaf payload')
+    monkeypatch.setattr(ci, 'runtime_case', fail)
+    output = []
+    monkeypatch.setattr(ci, 'safe_print', output.append)
+    assert ci.worker('5.5.93', tmp_path, tmp_path / 'missing/result.json') == 1
+    report = json.loads(output[0].removeprefix(ci.RESULT_PREFIX))
+    assert report['error_type'] == 'ValueError' and report['result_write_failure_class'] == 'FileNotFoundError'
+    assert 'private' not in output[0]
+
+
 def test_workflow_has_six_channels_and_always_evidence():
     source = (ROOT / ".github/workflows/compatibility.yml").read_text()
     assert "workflow_call:" in source and "max-parallel: 2" in source

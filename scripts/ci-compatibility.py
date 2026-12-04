@@ -228,6 +228,16 @@ def managed_helper():
     return helper
 
 
+def startup_diagnostics_helper():
+    name = "_oblp_ci_startup_diagnostics"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts/startup-diagnostics.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
 async def close_all(resources):
     errors = []
     for resource in resources:
@@ -287,7 +297,17 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
     # root, never mutate the parent phase's hash-bound official input directory.
     private_artifacts = directory / 'artifacts'
     shutil.copytree(cache / 'artifacts', private_artifacts)
+    diagnostics = startup_diagnostics_helper()
+    process_evidence = {}
     class ObservedStandalone(ManagedStandalone):
+        async def _start(self, spec):
+            original_process = runtime_module.ManagedJavaProcess
+            runtime_module.ManagedJavaProcess = diagnostics.observed_process_class(original_process, process_evidence)
+            try:
+                return await super()._start(spec)
+            finally:
+                runtime_module.ManagedJavaProcess = original_process
+
         async def _health(self, session, url, key):
             # Observe real response status without an extra request, payload log,
             # authentication bypass or changing production acceptance decisions.
@@ -295,13 +315,16 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
             label = "rest" if url == self._rest_url else "bridge"
             class ObservedSession:
                 def get(self, *args, **kwargs):
+                    started = time.monotonic()
                     request = session.get(*args, **kwargs)
                     class Context:
                         async def __aenter__(self):
                             response = await request.__aenter__()
                             observed = owner_report.setdefault("health_observations", [])
                             if len(observed) < 200:
-                                observed.append({"endpoint": label, "status": response.status})
+                                observed.append({"endpoint": label, "status": response.status,
+                                                 "elapsed_ms": round((time.monotonic() - started) * 1000),
+                                                 "observed_at_ms": round(time.monotonic() * 1000)})
                             return response
                         async def __aexit__(self, *exc):
                             return await request.__aexit__(*exc)
@@ -338,27 +361,42 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
         report["expiry_and_context_raw_readback"] = "PASS"
         report["stages"]["BEHAVIOR"] = "PASS"
     finally:
-        failed_stage = report.get("stage")
-        if report.get("stages", {}).get(failed_stage) == "RUNNING":
-            report["stages"][failed_stage] = "FAIL"
-        report.setdefault("stages", {})["CLEANUP"] = "RUNNING"
-        errors = await close_all((bridge, client, service))
-        pending = {task for task in _PENDING_CLEANUP if not task.done()}
-        if pending:
-            _, remaining = await asyncio.wait(pending, timeout=10)
-            assert not remaining, "Owned cleanup pending"
-        if service._process:
-            report["owned_exit_code"] = service._process.returncode
-            assert service._process.returncode is not None and not service._process.alive
-        if urls:
-            await helper.assert_closed(service, urls)
-        if errors:
-            report["cleanup_errors"] = errors
-            raise RuntimeError("Owned runtime cleanup failed")
-        report["owned_pid_reaped_ports_closed"] = "PASS"
-        report["stages"]["CLEANUP"] = "PASS"
-        runtime_module.resolve_version = original_runtime_resolver
-        runtime_module.load_bridge_resource = original_runtime_loader
+        primary_failure = sys.exc_info()[0] is not None
+        try:
+            failed_stage = report.get("stage")
+            if report.get("stages", {}).get(failed_stage) == "RUNNING":
+                report["stages"][failed_stage] = "FAIL"
+            report.setdefault("stages", {})["CLEANUP"] = "RUNNING"
+            errors = await close_all((bridge, client, service))
+            pending = {task for task in _PENDING_CLEANUP if not task.done()}
+            if pending:
+                _, remaining = await asyncio.wait(pending, timeout=10)
+                assert not remaining, "Owned cleanup pending"
+            if service._process:
+                report["owned_exit_code"] = service._process.returncode
+                assert service._process.returncode is not None and not service._process.alive
+            if urls:
+                await helper.assert_closed(service, urls)
+            if errors:
+                report["cleanup_errors"] = errors
+                raise RuntimeError("Owned runtime cleanup failed")
+            report["owned_pid_reaped_ports_closed"] = "PASS"
+            report["stages"]["CLEANUP"] = "PASS"
+        except BaseException as error:
+            report["stages"]["CLEANUP"] = "FAIL"
+            report["cleanup_failure_class"] = type(error).__name__
+            if not primary_failure:
+                raise
+        finally:
+            runtime_module.resolve_version = original_runtime_resolver
+            runtime_module.load_bridge_resource = original_runtime_loader
+            try:
+                report["startup_diagnostics"] = diagnostics.snapshot(process_evidence)
+                report["startup_diagnostics"]["stage"] = report.get("stage")
+                report["startup_diagnostics"]["tested_bridge_sha256"] = report["tested_bridge"]["sha256"]
+            except Exception as error:
+                report["startup_diagnostics"] = {"source": "JVM stream observation",
+                                                 "observer_failure_class": type(error).__name__}
 
 
 def validate_worker_root():
@@ -398,8 +436,15 @@ def worker(version, cache, result_path, fresh_bridge=None, candidate=None):
                 report["stage"] = stage
         if type(error).__name__ in {"ManagedStandaloneError", "ManagedProcessError"}:
             report["lifecycle_error"] = str(error)  # these production errors are payload-free
-    result_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    safe_print(RESULT_PREFIX + json.dumps(report))
+    try:
+        result_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    except Exception as error:
+        report["result_write_failure_class"] = type(error).__name__
+        report["status"] = "FAIL"
+    try:
+        safe_print(RESULT_PREFIX + json.dumps(report))
+    except Exception:
+        return 1  # Do not replace the leaf error with a console payload.
     return 0 if report["status"] == "PASS" else 1
 
 
@@ -472,7 +517,7 @@ def tree_hashes(root):
 def source_hashes():
     return {'src': tree_hashes(ROOT / 'java-editor-bridge/src'),
             'build': digest(ROOT / 'java-editor-bridge/build.ps1'),
-            'orchestrators': {name: digest(ROOT / 'scripts' / name) for name in ('ci-compatibility.py', 'ci-candidate.py')}}
+            'orchestrators': {name: digest(ROOT / 'scripts' / name) for name in ('ci-compatibility.py', 'ci-candidate.py', 'startup-diagnostics.py')}}
 
 
 def save_state(output, state):
