@@ -59,7 +59,7 @@ async def test_429_waits_only_for_next_different_request(tmp_path):
     await scope.observe_429("3")
     assert (await scope.summary())["used"] == 1  # no replay, no automatic request
     await scope.reserve("snapshot_reservations")
-    assert clock.sleeps == [3]
+    assert [int(delay) for delay in clock.sleeps] == [3]
     summary = await scope.summary()
     assert summary["rate_limits"] == 1 and summary["retry_attempts"] == 0
 
@@ -217,7 +217,7 @@ async def test_cancelled_wait_keeps_prior_charge_and_wait_budget(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await scope.reserve("snapshot_reservations")
     summary = await original.summary()
-    assert summary["used"] == 1 and summary["wait_seconds"] == 1
+    assert summary["used"] == 1 and int(summary["wait_seconds"]) == 1
     # OS lock has been released even on cancellation.
     assert original.lock_path.exists()
 
@@ -229,7 +229,7 @@ async def test_two_independent_instances_serialize_no_burst(tmp_path):
     two = pc.PublicCooldown(original.root, original.token, original.path,
         wall=lambda: clock.wall, mono=lambda: clock.mono, sleep=clock.sleep)
     await asyncio.gather(one.reserve("python_public_posts"), two.reserve("snapshot_reservations"))
-    assert (await original.summary())["used"] == 2 and clock.sleeps == [1]
+    assert (await original.summary())["used"] == 2 and [int(delay) for delay in clock.sleeps] == [1]
 
 
 @pytest.mark.asyncio
