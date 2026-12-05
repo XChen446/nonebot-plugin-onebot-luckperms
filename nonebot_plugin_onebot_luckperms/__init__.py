@@ -17,7 +17,7 @@ from .core.context_provider import register_context_provider, ContextProvider
 from .adapter import set_resolver, require, require_any, require_all, get_context
 from .adapter.context import LPContext
 
-__version__ = "0.2.0"
+__version__ = "0.2.2"
 plugin_config = get_plugin_config(OBLPConfig)
 PLUGIN_MESSAGE_FILE = str(localstore.get_plugin_data_file("messages.yml"))
 
