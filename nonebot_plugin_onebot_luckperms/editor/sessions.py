@@ -31,6 +31,21 @@ _DENIED = "无权执行此命令（官方权限检查拒绝或不可用）"
 _UNKNOWN = "应用结果未知，可能已有变更；此会话禁止重试，请先查询官方状态。"
 
 
+def _rate_limited_notice(result: OperationResult) -> str | None:
+    """Fixed cooldown notice; it never restates or replaces the real outcome."""
+    fault = result.fault
+    if not isinstance(fault, Fault) or fault.code != "rate_limited":
+        return None
+    wait = fault.retry_after
+    import math
+    seconds = math.ceil(wait) if wait is not None and wait > 0 else 0
+    wait_text = f"等待 {seconds} 秒后再操作。" if seconds else "等待服务解除限流后再操作。"
+    if result.outcome == "rejected" and not result.write_attempted:
+        return "官方编辑桥当前限流，本次桥请求未执行。" + wait_text
+    state = "仅部分应用" if result.outcome == "partial" else "结果未知，可能已有变更"
+    return "官方编辑桥当前限流，本次" + state + "。" + wait_text + "先查询官方状态，禁止重复应用未知变更。"
+
+
 @dataclass
 class _Execution:
     phase: str
@@ -407,9 +422,11 @@ class EditorSessionManager:
                 result = _failure(error, "trust")
             session.trust_result = result
             if result.outcome in {"partial", "unknown"}:
-                return _finish("信任结果未知，可能已生效；请查询官方状态，不要重复信任或应用。", result)
+                return _finish(_rate_limited_notice(result)
+                               or "信任结果未知，可能已生效；请查询官方状态，不要重复信任或应用。", result)
             if result.outcome == "rejected":
-                return _finish(msg(format_fault(result.fault)) if result.fault else "编辑器信任请求被拒绝；请确认当前页面及验证码。", result)
+                return _finish(_rate_limited_notice(result)
+                               or (msg(format_fault(result.fault)) if result.fault else "编辑器信任请求被拒绝；请确认当前页面及验证码。"), result)
             return _finish("编辑器信任已由官方确认；请等待页面连接后保存。", result)
 
     async def _open(self, bot, event, scope: Mapping) -> str:
@@ -465,7 +482,8 @@ class EditorSessionManager:
                 raise
             except Exception as error:
                 result = _failure(error, "open")
-                return _finish(msg('editor_failed') + " " + msg(format_fault(result.fault, result)), result)
+                notice = _rate_limited_notice(result)
+                return _finish(notice if notice else msg('editor_failed') + " " + msg(format_fault(result.fault, result)), result)
             if previous is not None:
                 previous.state = "failed"
                 del self._sessions[previous.session_id]
@@ -504,11 +522,12 @@ class EditorSessionManager:
                 return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             blocked = session.blocked_result
             if blocked is not None:
-                return _finish(msg('editor_' + blocked.outcome), blocked)
+                return _finish(_rate_limited_notice(blocked) or msg('editor_' + blocked.outcome), blocked)
             if session.state == "unknown":
                 return _finish(msg('editor_unknown'), OperationResult("unknown", True))
             if session.result is not None and session.result.outcome in {"rejected", "not_started"}:
-                return _finish(msg(format_fault(session.result.fault, session.result)) if session.result.fault else msg("editor_rejected"), session.result)
+                return _finish(_rate_limited_notice(session.result)
+                               or (msg(format_fault(session.result.fault, session.result)) if session.result.fault else msg("editor_rejected")), session.result)
             if session.state == "applying":
                 return _finish("当前会话正在应用，请勿重复提交。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             if session.state != "ready":
@@ -549,11 +568,12 @@ class EditorSessionManager:
                 session.result = result
                 session.state = "unknown" if result.outcome == "unknown" else "failed" if result.outcome in {"rejected", "not_started"} else "completed"
                 if result.outcome == "unknown":
-                    return _finish(msg('editor_unknown'), result)
+                    return _finish(_rate_limited_notice(result) or msg('editor_unknown'), result)
                 if result.outcome == "partial":
-                    return _finish(msg('editor_partial'), result)
+                    return _finish(_rate_limited_notice(result) or msg('editor_partial'), result)
                 if result.outcome != "completed":
-                    return _finish(msg(format_fault(result.fault, result)) if result.fault else msg('editor_rejected'), result)
+                    return _finish(_rate_limited_notice(result)
+                                   or (msg(format_fault(result.fault, result)) if result.fault else msg('editor_rejected')), result)
                 if data.get("followupFailed") or any(f.phase == "followup" for f in result.secondary):
                     return _finish("变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。", result)
                 if status == "no_changes":

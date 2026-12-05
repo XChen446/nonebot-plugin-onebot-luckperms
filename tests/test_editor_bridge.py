@@ -14,6 +14,7 @@ import pytest
 from aiohttp import web
 
 from nonebot_plugin_onebot_luckperms.backend.models import ContextSet
+from nonebot_plugin_onebot_luckperms.editor import bridge as bridge_module
 from nonebot_plugin_onebot_luckperms.editor.bridge import (
     BridgeError, BridgeHTTPError, BridgeProtocolError, EditorBridgeClient,
 )
@@ -766,4 +767,206 @@ async def test_new_apply_bound_response_projects_same_validated_outcome(status, 
         if status in {'partial', 'unknown'}:
             assert result.fault.category == 'unavailable' and result.fault.status is None
             assert result.secondary[0].phase == 'cleanup'
+        assert len(calls) == 1
+
+# --- Rate limit: header, typed fault, local cooldown gate (unique cases only) ---
+
+class _Clock:
+    """Exact cooldown clock: the test owns every second, no wall waiting."""
+
+    def __init__(self, value=1000.0):
+        self.value = float(value)
+
+    def __call__(self):
+        return self.value
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(bridge_module, "_monotonic", clock)
+    return clock
+
+
+def test_retry_after_parses_both_legal_forms_and_invents_nothing():
+    from datetime import datetime, timezone
+    from email.utils import format_datetime
+    now, parsed = 1700000000.0, bridge_module._retry_after
+    assert parsed("172800", now=now) == 172800.0 and parsed(" 60 ", now=now) == 60.0
+    assert parsed("9" * 128, now=now) == float("9" * 128)
+    header = format_datetime(datetime.fromtimestamp(now + 90, timezone.utc), usegmt=True)
+    assert parsed(header, now=now) == 90
+    past = format_datetime(datetime.fromtimestamp(now - 90, timezone.utc), usegmt=True)
+    assert parsed(past, now=now) == 0.0
+    for unusable in (None, "", "-1", "1.5", "soon", "9" * 129, "Fri, 31 Dec 9999 23:59:59 GMT\n",
+                     "Wed, 21 Oct 2015 07:28:00", 30, b"30"):
+        assert parsed(unusable, now=now) is None
+
+
+async def test_typed_rate_limit_parks_cooldown_then_blocks_the_next_write(clock):
+    payload = {"status": "rejected", "outcome": "rejected", "writeAttempted": False,
+               "error": {"code": "rate_limited", "phase": "apply", "retryAfterSeconds": 45}}
+    calls = []
+
+    async def handler(request):
+        calls.append(request.path)
+        if request.path.endswith("/health"):
+            return web.json_response(HEALTH)
+        return web.json_response(payload, status=429)
+
+    async with endpoint(handler) as client:
+        with pytest.raises(BridgeHTTPError) as caught:
+            await apply(client)
+        assert (caught.value.result.outcome, caught.value.result.write_attempted) == ("rejected", False)
+        assert caught.value.fault.retry_after == 45.0
+        clock.value += 10
+        with pytest.raises(BridgeHTTPError) as parked:
+            await apply(client)
+        # Zero HTTP for the parked write: no new call reached the server.
+        assert len(calls) == 1 and parked.value.fault.retry_after == 35.0
+        assert (parked.value.result.outcome, parked.value.result.write_attempted) == ("rejected", False)
+        # A real health request still succeeds on THIS cooled-down client.
+        assert await client.health() == HEALTH and calls[-1].endswith("/health") and len(calls) == 2
+        assert client._cooldown_remaining() > 0
+        assert "test-secret" not in str(parked.value) and "Code123" not in str(parked.value)
+
+
+async def test_header_and_typed_delay_use_the_longer_cooldown(clock):
+    payload = {"status": "rejected", "outcome": "rejected", "writeAttempted": False,
+               "error": {"code": "rate_limited", "phase": "apply", "retryAfterSeconds": 5}}
+    async with scripted(payload, status=429, headers={"Retry-After": "90"}) as (client, calls):
+        with pytest.raises(BridgeHTTPError) as caught:
+            await apply(client)
+        assert caught.value.fault.retry_after == 90 and client._cooldown_remaining() == pytest.approx(90)
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        assert len(calls) == 1 and caught.value.result.outcome == "rejected"
+
+
+async def test_cooldown_expiry_allows_the_next_write(clock):
+    payload = {"status": "rejected", "outcome": "rejected", "writeAttempted": False,
+               "error": {"code": "rate_limited", "phase": "apply", "retryAfterSeconds": 20}}
+    responses = [(payload, 429), ({"status": "applied", "sessionId": "FixtureKey123"}, 200)]
+    calls = []
+
+    async def handler(request):
+        calls.append(request.path)
+        body, status = responses[len(calls) - 1]
+        return web.json_response(body, status=status)
+
+    async with endpoint(handler) as client:
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        clock.value += 19
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        assert len(calls) == 1
+        clock.value += 2
+        assert await apply(client) == {"status": "applied", "sessionId": "FixtureKey123"}
+        assert len(calls) == 2
+
+
+async def test_restart_close_and_other_instances_do_not_clear_or_share(clock):
+    payload = {"status": "rejected", "outcome": "rejected", "writeAttempted": False,
+               "error": {"code": "rate_limited", "phase": "apply", "retryAfterSeconds": 30}}
+    async with scripted(payload, status=429) as (client, calls):
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        await client.start()
+        await client.close()
+        await client.start()
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        assert len(calls) == 1 and client._cooldown_remaining() == pytest.approx(30.0)
+        async with scripted({"status": "applied"}) as (other, other_calls):
+            assert await apply(other) == {"status": "applied"}
+            assert len(other_calls) == 1 and other._cooldown_remaining() == 0.0
+
+
+async def test_unproven_429_keeps_outcome_but_still_parks_a_cooldown(clock):
+    for body in ({"error": {"code": "rate_limited"}},
+                 {"status": "applied", "sessionId": "FixtureKey123"},
+                 b'not-json'):
+        clock.value += 1000
+        raw = not isinstance(body, dict)
+        async with scripted(body, status=429, raw=raw, headers={"Retry-After": "17"}) as (client, calls):
+            with pytest.raises(BridgeHTTPError) as caught:
+                await apply(client)
+            # A sent POST plus 429 is never a refusal, whatever the body says.
+            assert caught.value.result.outcome == "unknown" and caught.value.result.write_attempted
+            assert client._cooldown_remaining() == pytest.approx(17.0) and len(calls) == 1
+
+
+async def test_503_cooldown_requires_an_explicit_service_unavailable(clock):
+    async with scripted({"status": "rejected", "error": {"code": "backend_unavailable"}}, status=503,
+                        headers={"Retry-After": "9"}) as (client, _):
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        assert client._cooldown_remaining() == pytest.approx(9.0)
+    async with scripted({"status": "rejected", "error": {"code": "session_limit"}}, status=503,
+                        headers={"Retry-After": "9"}) as (client, _):
+        with pytest.raises(BridgeHTTPError):
+            await apply(client)
+        # A plain 503 keeps its own meaning and never becomes a cooldown.
+        assert client._cooldown_remaining() == 0.0
+
+
+@pytest.mark.parametrize("bound", [
+    {"sessionId": "OtherKey"}, {"extra": "TOPSECRET"},
+    {"outcome": "completed"}, {"writeAttempted": True},
+])
+async def test_typed_rate_limit_still_enforces_original_bindings(clock, bound):
+    payload = {"status": "rejected", "outcome": "rejected", "writeAttempted": False,
+               "error": {"code": "rate_limited", "phase": "apply", "retryAfterSeconds": 30}, **bound}
+    async with scripted(payload, status=429) as (client, calls):
+        with pytest.raises(BridgeHTTPError) as caught:
+            await apply(client)
+        assert caught.value.result.outcome == "unknown" and caught.value.result.write_attempted
+        assert "TOPSECRET" not in repr(vars(caught.value)) and len(calls) == 1
+
+
+@pytest.mark.parametrize("retry", [True, "30", 30.0, -1])
+async def test_retry_after_seconds_must_be_a_strict_integer(clock, retry):
+    payload = {"status": "rejected", "outcome": "rejected", "writeAttempted": False,
+               "error": {"code": "rate_limited", "phase": "apply", "retryAfterSeconds": retry}}
+    async with scripted(payload, status=429) as (client, calls):
+        with pytest.raises(BridgeHTTPError) as caught:
+            await apply(client)
+        # Unusable duration: no typed wait, but the unproven write stands.
+        assert caught.value.result.outcome == "unknown" and caught.value.fault.retry_after is None
+        assert client._cooldown_remaining() == 0.0 and len(calls) == 1
+
+
+async def test_rate_limited_applies_only_to_documented_routes(clock):
+    for route, phase in (("apply", "apply"), ("trust", "trust"), ("events", "events")):
+        clock.value += 1000
+        write = route != "events"
+        payload = {"status": "rejected", "error": {"code": "rate_limited", "phase": phase},
+                   "outcome": "rejected" if write else "not_started", "writeAttempted": False}
+        async with scripted(payload, status=429) as (client, calls):
+            with pytest.raises(BridgeHTTPError) as caught:
+                await (apply(client) if route == "apply"
+                       else client.trust("FixtureKey123", "abcd-0123", OWNER, "bot-123", CONTEXTS)
+                       if route == "trust" else client.events("FixtureKey123", OWNER, "bot-123", CONTEXTS))
+            assert caught.value.fault.code == "rate_limited" and caught.value.fault.phase == phase
+            assert len(calls) == 1
+    # A health 429 is still outside the contract.
+    clock.value += 1000
+    async with scripted({"error": {"code": "rate_limited", "phase": "health"}}, status=429) as (client, _):
+        with pytest.raises(BridgeHTTPError) as caught:
+            await client.health()
+        assert client._cooldown_remaining() == 0.0
+
+
+async def test_rate_limited_is_legal_in_event_and_followup_secondaries(clock):
+    response = event_response([{"type": "partial",
+                                "fault": {"code": "rate_limited", "phase": "verify",
+                                          "retryAfterSeconds": 12}},
+                               {"type": "followup_failed",
+                                "secondary": [{"code": "rate_limited", "phase": "followup",
+                                               "retryAfterSeconds": 3}]}])
+    async with scripted(response) as (client, calls):
+        data = await client.events("FixtureKey123", OWNER, "bot-123", CONTEXTS)
+        assert data["events"][0]["fault"]["retryAfterSeconds"] == 12
+        assert data["events"][1]["secondary"][0]["code"] == "rate_limited"
         assert len(calls) == 1

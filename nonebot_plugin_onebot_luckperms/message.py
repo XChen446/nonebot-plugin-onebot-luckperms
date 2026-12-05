@@ -282,9 +282,9 @@ def report_fault(fault: Fault, result: OperationResult | None = None) -> None:
         raise TypeError("Expected a safe fault/result")
     # A fixed field layout avoids arbitrary mapping/object formatting by loggers.
     try:
-        logger.warning("OBLP fault category={} phase={} source={} status={} code={} attempts={} requests={} outcome={} write_attempted={} delivery={}",
+        logger.warning("OBLP fault category={} phase={} source={} status={} code={} attempts={} requests={} retry_after={} outcome={} write_attempted={} delivery={}",
                        fault.category, fault.phase, fault.source, fault.status, fault.code,
-                       fault.attempts, fault.requests, result.outcome if result else None,
+                       fault.attempts, fault.requests, fault.retry_after, result.outcome if result else None,
                        result.write_attempted if result else None, result.delivery if result else None)
     except Exception:
         # Diagnostics cannot replace a source fault or confirmed business result.

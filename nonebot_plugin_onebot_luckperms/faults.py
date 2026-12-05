@@ -5,6 +5,7 @@ identities or credentials. A fault describes a failure, not proof of a write.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -19,7 +20,7 @@ BRIDGE_CODE_CATEGORIES = {
     **dict.fromkeys("unauthorized".split(), "backend_auth"),
     **dict.fromkeys("permission_denied argument_permission_denied session_identity_mismatch proposal_session_mismatch scope_expansion protected_inheritance structural_edit_forbidden node_edit_unsupported trust_meta_tampered protected_group invalid_nonce trust_rejected".split(), "authorization"),
     **dict.fromkeys("invalid_request body_too_large method_not_allowed unsupported_media_type not_found unknown_session session_expired session_not_ready holder_not_found holder_limit official_session_unavailable invalid_nonce_format stale_generation snapshot_conflict holder_missing trust_side_effect_conflict".split(), "http"),
-    **dict.fromkeys("bridge_busy bridge_closed operation_cancelled socket_unavailable trust_readback_failed backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported operation_timeout".split(), "unavailable"),
+    **dict.fromkeys("bridge_busy bridge_closed operation_cancelled socket_unavailable trust_readback_failed backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported operation_timeout rate_limited".split(), "unavailable"),
     **dict.fromkeys("internal_version_incompatible incompatible_bytebin_key".split(), "compatibility"),
     "internal_failure": "internal",
 }
@@ -41,6 +42,9 @@ class Fault:
     code: str | None = None
     attempts: int | None = None
     requests: int | None = None
+    # Advisory server cooldown in seconds. Trailing field so positional callers
+    # of the six established fields keep working unchanged.
+    retry_after: float | None = None
 
     def __post_init__(self) -> None:
         _token(self.category, CATEGORIES, "fault category")
@@ -53,6 +57,17 @@ class Fault:
         for value in (self.attempts, self.requests):
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError("Invalid fault count")
+        # Reject bool explicitly: it is an int subclass but not a duration.
+        if self.retry_after is not None and (type(self.retry_after) is bool
+                                             or not isinstance(self.retry_after, (int, float))):
+            raise ValueError("Invalid fault retry_after")
+        if self.retry_after is not None:
+            try:
+                finite = math.isfinite(self.retry_after)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("Invalid fault retry_after") from None
+            if not finite or self.retry_after < 0:
+                raise ValueError("Invalid fault retry_after")
 
 
 @dataclass(frozen=True)

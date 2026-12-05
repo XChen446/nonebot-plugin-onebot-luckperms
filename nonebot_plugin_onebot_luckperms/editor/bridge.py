@@ -12,6 +12,7 @@ import math
 import re
 import time
 import unicodedata
+from email.utils import parsedate_to_datetime
 from typing import Literal, TypedDict
 from collections.abc import Iterable, Mapping
 from urllib.parse import unquote, urlsplit
@@ -267,6 +268,48 @@ _ROUTE_PHASE = {"/health": "health", "/v1/editor/sessions": "open",
 _WRITES = frozenset(("open", "apply", "trust"))
 _RULES: dict[str, tuple[frozenset[int], dict[str, frozenset[str]], bool]] = {}
 
+_MAX_RETRY_AFTER = 128
+_RETRY_AFTER_SECONDS = re.compile(r"[0-9]{1,128}\Z", re.ASCII)
+
+
+def _monotonic() -> float:
+    """Single indirection so tests can drive the cooldown clock exactly."""
+    return time.monotonic()
+
+
+def _retry_after(value: object, *, now: float | None = None) -> float | None:
+    """Standard ``Retry-After`` as a non-negative duration, or None if unusable.
+
+    Delta-seconds and HTTP-date are both accepted. A missing or malformed value
+    returns None so no caller can mistake an unknown wait for a real one or
+    invent a duration; a legal long duration is preserved, never shortened.
+    """
+    if type(value) is not str:
+        return None
+    # Reject control characters outright rather than silently trimming them,
+    # and keep an obs-fold or embedded newline from becoming a duration.
+    if any(ord(char) < 32 or ord(char) == 127 for char in value):
+        return None
+    text = value.strip()
+    if not text or len(text) > _MAX_RETRY_AFTER:
+        return None
+    if _RETRY_AFTER_SECONDS.fullmatch(text):
+        try:
+            seconds = float(text)
+        except (ValueError, OverflowError):
+            return None
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
+    try:
+        moment = parsedate_to_datetime(text)
+        if moment.tzinfo is None:
+            return None
+        seconds = moment.timestamp() - (time.time() if now is None else now)
+    except (TypeError, ValueError, OverflowError, IndexError):
+        return None
+    if not math.isfinite(seconds):
+        return None
+    return max(0.0, seconds)
+
 
 def _rules(codes, statuses, routes, *, uncertain=False):
     for code in codes.split():
@@ -295,20 +338,36 @@ for _code, _status in (("trust_side_effect_conflict", 409), ("trust_readback_fai
     _rules(_code, (_status,), {"trust": ("verify",)}, uncertain=True)
 _rules("backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported internal_version_incompatible incompatible_bytebin_key internal_failure", (503,), {"open": ("open",), "apply": ("apply", "verify"), "trust": ("trust", "verify"), "events": ("events",), "health": ("health",)}, uncertain=True)
 _rules("operation_timeout", (504,), {r: (r,) for r in ("open", "apply", "trust", "events")}, uncertain=True)
+# New Java code. A refused request was never sent, so only the explicit typed
+# body (``rejected``/``writeAttempted:false``) may claim that; the legacy path
+# stays unknown, and only the routes Java can actually answer are accepted.
+_rules("rate_limited", (429,), {"open": ("open",), "apply": ("apply", "verify"),
+                                "trust": ("trust", "verify"), "events": ("events",)})
 del _all, _code, _status
 
 _CLEANUP_CODES = frozenset(("internal_failure", "backend_unavailable"))
-_FOLLOWUP_CODES = frozenset("permission_denied argument_permission_denied bytebin_unavailable session_limit engine_closed backend_unavailable internal_failure internal_version_incompatible".split())
-_EVENT_CODES = frozenset("backend_unavailable internal_failure internal_version_incompatible snapshot_conflict holder_missing".split())
+_FOLLOWUP_CODES = frozenset("permission_denied argument_permission_denied bytebin_unavailable session_limit engine_closed backend_unavailable internal_failure internal_version_incompatible rate_limited".split())
+_EVENT_CODES = frozenset("backend_unavailable internal_failure internal_version_incompatible snapshot_conflict holder_missing rate_limited".split())
+# A 503 may only park a cooldown when the server says it is a service-unavailable
+# pause; every other 503 keeps its own meaning and never becomes a rate limit.
+_SERVICE_UNAVAILABLE = frozenset("service_unavailable backend_unavailable backend_not_ready engine_closed internal_failure".split())
+
+
+def _retry_after_wire(value: object) -> float:
+    """Optional typed cooldown: a strict non-negative finite integer."""
+    if type(value) is not int or type(value) is bool or not 0 <= value <= 2147483647:
+        raise ValueError
+    return float(value)
 
 
 def _wire_fault(value: object, *, route: str, status: int | None = None,
                 allowed: frozenset[str] | None = None, phases: frozenset[str] | None = None) -> Fault:
-    if not isinstance(value, dict) or set(value) != {"code", "phase"}:
+    if not isinstance(value, dict) or set(value) - {"retryAfterSeconds"} != {"code", "phase"}:
         raise ValueError
     code, phase = value["code"], value["phase"]
     if type(code) is not str or code not in BRIDGE_FAULT_CODES or type(phase) is not str:
         raise ValueError
+    retry_after = _retry_after_wire(value["retryAfterSeconds"]) if "retryAfterSeconds" in value else None
     if allowed is not None:
         if code not in allowed or phase not in phases:
             raise ValueError
@@ -316,7 +375,8 @@ def _wire_fault(value: object, *, route: str, status: int | None = None,
         statuses, routes, _ = _RULES[code]
         if route not in routes or phase not in routes[route] or (status is not None and status not in statuses):
             raise ValueError
-    return Fault(BRIDGE_CODE_CATEGORIES[code], phase, "bridge", status=status, code=code)
+    return Fault(BRIDGE_CODE_CATEGORIES[code], phase, "bridge", status=status, code=code,
+                 retry_after=retry_after)
 
 
 def _secondary(value: object, route: str, *, followup: bool = False) -> tuple[Fault, ...]:
@@ -339,10 +399,14 @@ def _legacy_rejected(code: str, status: int, route: str) -> bool:
         return route == "trust" and code == "socket_unavailable" and status == 409
     if code == "argument_permission_denied" and route == "trust":
         return False
+    # A sent POST that came back 429 proves no outcome: an old-style body has no
+    # write boundary, so it may never be projected as a refusal.
+    if code == "rate_limited":
+        return False
     return route in _WRITES
 
 
-def _http_error(status: int, data: object, route: str) -> BridgeHTTPError:
+def _http_error(status: int, data: object, route: str, header_retry_after: float | None = None) -> BridgeHTTPError:
     write = route in _WRITES
     fallback = Fault("protocol", route, "bridge", status=status)
     outcome, attempted, fault, secondary = ("unknown" if write else "not_started"), write, fallback, ()
@@ -351,7 +415,7 @@ def _http_error(status: int, data: object, route: str) -> BridgeHTTPError:
             raise ValueError
         error = data["error"]
         new = bool(set(data) & {"outcome", "writeAttempted", "secondary"})
-        if not isinstance(error, dict) or set(error) - {"code", "message", "phase"} or "code" not in error:
+        if not isinstance(error, dict) or set(error) - {"code", "message", "phase", "retryAfterSeconds"} or "code" not in error:
             raise ValueError
         if "message" in error and type(error["message"]) is not str:
             raise ValueError
@@ -367,17 +431,30 @@ def _http_error(status: int, data: object, route: str) -> BridgeHTTPError:
             if status not in statuses or route not in routes:
                 raise ValueError
             phase = error.get("phase", next(iter(routes[route] - {"verify"}), "verify"))
-            fault = _wire_fault({"code": code, "phase": phase}, route=route, status=status)
+            wire = {"code": code, "phase": phase}
+            if "retryAfterSeconds" in error:
+                wire["retryAfterSeconds"] = error["retryAfterSeconds"]
+            fault = _wire_fault(wire, route=route, status=status)
+            # A plain 503 keeps its own meaning; only an explicit
+            # service-unavailable code may publish a header cooldown.
+            parked = header_retry_after if status == 429 or code in _SERVICE_UNAVAILABLE else None
+            delays = [delay for delay in (fault.retry_after, parked) if delay is not None]
+            fault = replace(fault, retry_after=max(delays) if delays else None)
             if new:
                 attempted = data["writeAttempted"]
                 outcome = data["outcome"]
                 if type(attempted) is not bool or type(outcome) is not str:
                     raise ValueError
+                # Only a documented refusal keeps "no request was sent"; a
+                # refused-after-write code can never prove that.
+                refuses = code == "rate_limited" and status == 429
                 if not write:
                     valid = outcome == "not_started" and not attempted
                 elif code == "operation_timeout" or phase == "verify":
                     valid = outcome == "unknown" and attempted
                 elif uncertain:
+                    valid = (outcome, attempted) in (("rejected", False), ("unknown", True))
+                elif refuses:
                     valid = (outcome, attempted) in (("rejected", False), ("unknown", True))
                 else:
                     valid = outcome == "rejected" and not attempted
@@ -388,6 +465,13 @@ def _http_error(status: int, data: object, route: str) -> BridgeHTTPError:
                 outcome, attempted = "rejected", False
     except (ValueError, KeyError, TypeError):
         outcome, attempted, fault, secondary = ("unknown" if write else "not_started"), write, fallback, ()
+        # A header may park the next request and a matching 429 is a rate limit,
+        # but neither rewrites the rejected body: an unparsable error stays an
+        # unproven outcome, and no arbitrary remote code is published.
+        if header_retry_after is not None and status == 429:
+            fault = replace(fault, retry_after=header_retry_after)
+        if status == 429 and route in _RULES["rate_limited"][1]:
+            fault = replace(fault, category=BRIDGE_CODE_CATEGORIES["rate_limited"], code="rate_limited")
     caught = BridgeHTTPError(status, code=fault.code, fault=fault)
     caught.result = OperationResult(outcome, attempted, fault=fault, secondary=secondary)
     return caught
@@ -413,9 +497,10 @@ def bridge_operation_result(data: dict, route: str) -> OperationResult:
         if outcome not in ("partial", "unknown"):
             raise ValueError
         fault = _wire_fault(data["fault"], route=route)
-        primary_codes = frozenset("snapshot_conflict holder_missing socket_unavailable trust_side_effect_conflict trust_readback_failed trust_rejected backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported internal_version_incompatible incompatible_bytebin_key internal_failure operation_timeout".split())
+        primary_codes = frozenset("snapshot_conflict holder_missing socket_unavailable trust_side_effect_conflict trust_readback_failed trust_rejected backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported internal_version_incompatible incompatible_bytebin_key internal_failure operation_timeout rate_limited".split())
         if (fault.code not in primary_codes or fault.phase not in ("apply", "trust", "verify")
                 or (fault.code in {"snapshot_conflict", "holder_missing", "socket_unavailable"} and fault.phase != "verify")
+                or (fault.code == "rate_limited" and (route not in ("apply", "trust") or fault.phase not in ("apply", "trust", "verify")))
                 or (fault.code == "operation_timeout" and (route != "apply" or outcome != "unknown"))):
             raise ValueError
     elif outcome in ("partial", "unknown"):
@@ -440,6 +525,11 @@ class EditorBridgeClient:
         self._session: aiohttp.ClientSession | None = None
         self._closed = False
         self._contract: tuple[str, str] | None = None
+        # Instance-wide monotonic deadline. The server's cooldown is shared by
+        # every route, so the next request is refused locally instead of sent.
+        # Deliberately not a module global: instances never leak state to each
+        # other, and start/close never clears what the server already told us.
+        self._not_before: float = 0.0
 
     async def start(self) -> None:
         if self._session is None or self._session.closed:
@@ -456,10 +546,53 @@ class EditorBridgeClient:
         if session is not None:
             await session.close()
 
+    def _cooldown_remaining(self) -> float:
+        """Seconds left on the known server cooldown; 0 when a call may go out."""
+        try:
+            remaining = self._not_before - _monotonic()
+        except (TypeError, ValueError):
+            return 0.0
+        return remaining if isinstance(remaining, float) and math.isfinite(remaining) and remaining > 0 else 0.0
+
+    def _note_retry_after(self, seconds: float | None) -> None:
+        """Extend, never shorten, the local deadline from a controlled hint."""
+        if seconds is None or type(seconds) is bool or not isinstance(seconds, (int, float)):
+            return
+        if not math.isfinite(seconds) or seconds <= 0:
+            return
+        deadline = _monotonic() + float(seconds)
+        if math.isfinite(deadline) and deadline > self._not_before:
+            self._not_before = deadline
+
+    def _note_result_cooldown(self, result: OperationResult) -> None:
+        for fault in (result.fault, *result.secondary):
+            if fault is not None and fault.code == "rate_limited":
+                self._note_retry_after(fault.retry_after)
+
+    def _local_rate_limit(self, path: str) -> BridgeError:
+        """Refuse a parked write without dispatch, replay or holding a lock.
+
+        Safety still outranks speed: the write is only ``rejected`` because the
+        gate provably stopped it before any HTTP was attempted.
+        """
+        route = _ROUTE_PHASE[path]
+        seconds = self._cooldown_remaining()
+        wait = int(math.ceil(seconds)) if seconds > 0 else 0
+        fault = Fault("unavailable", route, "bridge", code="rate_limited", retry_after=float(wait))
+        caught = BridgeHTTPError(429, code="rate_limited", fault=fault)
+        caught.result = (OperationResult("rejected", False, fault=fault) if route in _WRITES
+                         else OperationResult("not_started", False, fault=fault))
+        return caught
+
     async def _request(self, method: str, path: str, payload: dict | None = None,
                        statuses: tuple[int, ...] = (200,)) -> dict:
         if self._closed:
             raise BridgeError("Editor bridge client is closed; call start explicitly to reopen", fault=Fault("unavailable", "initialize", "bridge"))
+        # A known server cooldown parks the next *write*: no HTTP, no implicit
+        # wait under a caller's lock, and no automatic replay. Read-only probes
+        # (health) keep working so an operator can still see bridge state.
+        if _ROUTE_PHASE[path] in _WRITES and self._cooldown_remaining():
+            raise self._local_rate_limit(path)
         body = None
         if payload is not None:
             try:
@@ -481,6 +614,10 @@ class EditorBridgeClient:
             async with session.request(method, self._base_url + path, data=body,
                                        headers=headers, allow_redirects=False) as response:
                 if response.status not in statuses:
+                    # Captured before the body is judged: a documented cooldown
+                    # must survive a malformed or unparsable error payload.
+                    header_retry_after = (_retry_after(response.headers.get("Retry-After"))
+                                          if response.status in (429, 503) else None)
                     error_data = None
                     try:
                         if response.content_type == "application/json" and (response.content_length is None or response.content_length <= _MAX_BYTES):
@@ -494,7 +631,12 @@ class EditorBridgeClient:
                             _json_tree(error_data)
                     except (ValueError, UnicodeError, RecursionError, aiohttp.ClientError, asyncio.TimeoutError, OSError):
                         pass
-                    raise _http_error(response.status, error_data, _ROUTE_PHASE[path])
+                    caught = _http_error(response.status, error_data, _ROUTE_PHASE[path], header_retry_after)
+                    # Only a real cooldown parks later calls; no outcome is
+                    # rewritten here, an unproven error stays unproven.
+                    if response.status == 429 or caught.fault.code in ("rate_limited", *_SERVICE_UNAVAILABLE):
+                        self._note_retry_after(caught.fault.retry_after)
+                    raise caught
                 if response.content_type != "application/json":
                     raise BridgeProtocolError("Expected editor bridge JSON content type")
                 if response.content_length is not None and response.content_length > _MAX_BYTES:
@@ -597,9 +739,10 @@ class EditorBridgeClient:
                     or data["status"] not in {"trusted", "rejected", "partial", "unknown"}
                     or (data["status"] in {"partial", "unknown"} and "outcome" not in data)):
                 raise ValueError
-            bridge_operation_result(data, "trust")
+            result = bridge_operation_result(data, "trust")
         except (ValueError, TypeError, KeyError):
             raise BridgeProtocolError("Invalid editor bridge trust response") from None
+        self._note_result_cooldown(result)
         return data
 
     async def events(self, session_id: str, owner: str,
@@ -608,7 +751,12 @@ class EditorBridgeClient:
         if not isinstance(session_id, str) or not _CODE.fullmatch(session_id):
             raise ValueError("Invalid editor session id")
         payload.update(sessionId=session_id)
-        return validate_events(await self._request("POST", "/v1/editor/events", payload), session_id)
+        data = validate_events(await self._request("POST", "/v1/editor/events", payload), session_id)
+        for item in data["events"]:
+            for fault in ([item["fault"]] if "fault" in item else []) + item.get("secondary", []):
+                if fault["code"] == "rate_limited":
+                    self._note_retry_after(_retry_after_wire(fault["retryAfterSeconds"]) if "retryAfterSeconds" in fault else None)
+        return data
 
     async def apply(self, session_id: str, code: str, owner: str,
                     bot_id: str, contexts: ContextSet) -> dict:
@@ -645,6 +793,7 @@ class EditorBridgeClient:
                 raise ValueError
         except (ValueError, TypeError, KeyError):
             raise BridgeProtocolError("Invalid editor bridge apply response") from None
+        self._note_result_cooldown(result)
         return data
 
 

@@ -23,7 +23,161 @@ public final class BridgeTests {
   public LuckPermsPlugin getPlugin(){return null;}public String getName(){return "test";}public UUID getUniqueId(){return UUID.fromString("12345678-1234-1234-1234-123456789012");}
   public void sendMessage(Component c){}public Tristate getPermissionValue(String p){checked=p;return grants.contains(p)?Tristate.TRUE:Tristate.FALSE;}public boolean hasPermission(String p){return getPermissionValue(p)==Tristate.TRUE;}public boolean hasPermission(CommandPermission p){return hasPermission(p.getPermission());}public void performCommand(String c){throw new UnsupportedOperationException();}public boolean isConsole(){return false;}
  }
+ // ---- bytebin 429 contract: shared cooldown, bounded retry, real HTTP 429 plus header ----
+ // Real remapped okhttp Response; only the two members the engine reads are populated.
+ static me.lucko.luckperms.common.http.UnsuccessfulRequestException official(int code,String retryAfter){
+  me.lucko.luckperms.lib.okhttp3.Response.Builder builder=new me.lucko.luckperms.lib.okhttp3.Response.Builder()
+    .request(new me.lucko.luckperms.lib.okhttp3.Request.Builder().url("https://bytebin.invalid/post").build())
+    .protocol(me.lucko.luckperms.lib.okhttp3.Protocol.HTTP_1_1).code(code).message("status");
+  if(retryAfter!=null)builder.header("Retry-After",retryAfter);
+  return new me.lucko.luckperms.common.http.UnsuccessfulRequestException(builder.build());
+ }
+ static void rateLimitChecks(){
+  // Monotonic nanos only: the injected clock is immune to any wall-clock jump.
+  long[] now={1_000_000_000_000L};RateLimit clock=new RateLimit(()->now[0]);
+  check(clock.seconds("120")==120);check(clock.seconds(" 45 ")==45);
+  long wall=System.currentTimeMillis();
+  String date=java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(java.time.ZonedDateTime.ofInstant(java.time.Instant.ofEpochMilli(wall+90_000),java.time.ZoneOffset.UTC));
+  check(clock.seconds(date)==90);
+  // A date is measured from "now", so sub-second remainder is rounded up, never down.
+  String edge=java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(java.time.ZonedDateTime.ofInstant(java.time.Instant.ofEpochMilli(wall+2_400),java.time.ZoneOffset.UTC));
+  check(RateLimit.parse(edge)>=2);
+  String past=java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME.format(java.time.ZonedDateTime.ofInstant(java.time.Instant.ofEpochMilli(wall-90_000),java.time.ZoneOffset.UTC));
+  check(clock.seconds(past)==0);
+  for(String unusable:Arrays.asList(null,"","   ","abc","-5","1.5","Wed, 21 Oct 2015 07:28:00","x".repeat(129))){check(clock.seconds(unusable)==RateLimit.FALLBACK_SECONDS);}
+  // A huge but well-formed delta saturates instead of degrading to the shorter fallback.
+  check(RateLimit.parse("9".repeat(30))==RateLimit.MAX_SECONDS);
+  check(RateLimit.parse("999999999999")==RateLimit.MAX_SECONDS);
+  // Leading zeros are stripped before range checking: this is 0, not a saturated 68 years.
+  check(RateLimit.parse("00000000000")==0L);
+  check(RateLimit.parse("0000000000000000000000000000005")==5L);
+  check(clock.seconds("00000000000")==0L);
+  check(clock.seconds("9".repeat(30))==RateLimit.MAX_SECONDS);
+  check(RateLimit.waitMillis(null,1)==RateLimit.BACKOFF_MILLIS);check(RateLimit.waitMillis(null,2)==2*RateLimit.BACKOFF_MILLIS);
+  check(RateLimit.waitMillis(null,9)==RateLimit.BACKOFF_CAP_MILLIS);check(RateLimit.waitMillis("30",1)==30_000);check(RateLimit.waitMillis("0",1)==0);
+  check(RateLimit.waitMillis("9".repeat(30),1)==RateLimit.MAX_SECONDS*1000);check(RateLimit.waitMillis(null,1,RateLimit.MAX_SECONDS)==RateLimit.MAX_SECONDS*1000);
+  clock.cooldown(60);clock.cooldown(600);check(clock.remainingSeconds()==600);clock.cooldown(5);check(clock.remainingSeconds()==600);
+  now[0]+=599_000_000_000L;check(clock.remainingSeconds()==1);
+  try{clock.check();throw new AssertionError("active cooldown must refuse");}catch(RateLimit.Limited limited){check(limited.seconds==1);}
+  now[0]+=1_000_000_000L;clock.check();check(clock.remainingSeconds()==0);
+  // Saturating arithmetic: an extreme cooldown must not wrap into an expired one.
+  clock.cooldown(Long.MAX_VALUE);check(clock.remainingSeconds()==RateLimit.MAX_SECONDS);
+  clock.cooldown(0);check(clock.remainingSeconds()==RateLimit.MAX_SECONDS);
+  check(OfficialEditorEngine.officialLimited(official(429,"30")));check(!OfficialEditorEngine.officialLimited(official(503,null)));
+  check(!OfficialEditorEngine.officialLimited(official(403,"30")));
+  // Real okhttp trims header values, so " 30 " is read back as "30".
+  check(OfficialEditorEngine.officialRetryAfter(official(429," 30 ")).equals("30"));
+  check(OfficialEditorEngine.officialRetryAfter(official(429,null))==null);
+  check(RateLimit.await(0));check(!RateLimit.await(-1));
+  RateLimit.enter(1_500L);
+  try{check(RateLimit.await(1_000L));check(!RateLimit.await(120_000L));check(RateLimit.remaining()>0);}finally{RateLimit.exit();}
+  BridgeError refused=RateLimit.refused(42);
+  check(refused.http==429&&refused.code.equals("rate_limited")&&refused.retryAfterSeconds==42);
+  check(!refused.classified("apply").writeAttempted&&refused.classified("apply").phase.equals("apply"));
+  check(!BridgeError.fault("bytebin_unavailable","apply").has("retryAfterSeconds"));
+  check(BridgeError.fault("rate_limited","apply",60L).get("retryAfterSeconds").getAsLong()==60);
+  check(BridgeError.reason(refused,"followup").get("retryAfterSeconds").getAsLong()==42);
+  check(BridgeError.reason(refused,"verify").get("code").getAsString().equals("rate_limited"));
+  check(BridgeError.reason(official(429,"30"),"verify").get("code").getAsString().equals("internal_failure"));
+  // The wire never carries an out-of-range cooldown.
+  check(RateLimit.refused(Long.MAX_VALUE).retryAfterSeconds<=Integer.MAX_VALUE);
+ }
+ static void rateLimitHttpChecks()throws Exception {
+  BridgeServer.Engine engine=new BridgeServer.Engine(){
+   public JsonObject create(JsonObject body){throw RateLimit.refused(120);}
+   public JsonObject apply(JsonObject body){BridgeError.writing();BridgeError.verifying();throw RateLimit.refused(30);}
+  };
+  try(BridgeServer server=new BridgeServer(engine,new BridgeServer.Config("127.0.0.1",0,"rate-test-key",5))){
+   server.start();HttpClient client=HttpClient.newHttpClient();String base="http://127.0.0.1:"+server.port();
+   var create=send(client,base,"/v1/editor/sessions","POST","Bearer rate-test-key","{}");
+   check(create.statusCode()==429);check("120".equals(create.headers().firstValue("Retry-After").orElse(null)));
+   JsonObject body=json(create.body());
+   check(body.getAsJsonObject("error").get("code").getAsString().equals("rate_limited"));
+   check(body.getAsJsonObject("error").get("retryAfterSeconds").getAsLong()==120);
+   check(body.get("outcome").getAsString().equals("rejected")&&!body.get("writeAttempted").getAsBoolean());
+   check(!create.body().contains("bytebin.invalid"));
+   var apply=send(client,base,"/v1/editor/apply","POST","Bearer rate-test-key","{}");
+   check(apply.statusCode()==429);
+   JsonObject applied=json(apply.body());
+   check(applied.get("outcome").getAsString().equals("unknown")&&applied.get("writeAttempted").getAsBoolean());
+  }
+ }
+ /**
+  * Exercises the REAL production retry core (OfficialEditorEngine.publicRetry) with a
+  * Callable that throws real remapped okhttp 429s. Deleting the production retry, or
+  * changing its cap/wait policy, must fail these assertions.
+  */
+ static void retryPolicyChecks()throws Exception {
+  RateLimit noWait=new RateLimit(()->0L);
+  // Success after two 429s, header "0" so no real sleeping occurs.
+  int[] calls={0};
+  String ok=OfficialEditorEngine.publicRetry(()->{
+   if(++calls[0]<=2)throw official(429,"0");
+   return "done";
+  },noWait);
+  check(ok.equals("done")&&calls[0]==3);
+  check(noWait.remainingSeconds()==0);
+  // All four attempts 429: stops at the cap and publishes a cooldown.
+  int[] exhausted={0};
+  try{
+   OfficialEditorEngine.publicRetry(()->{exhausted[0]++;throw official(429,"0");},new RateLimit(()->0L));
+   throw new AssertionError("exhaustion must throw");
+  }catch(BridgeError rateLimited){
+   check(rateLimited.http==429&&rateLimited.code.equals("rate_limited"));
+   check(exhausted[0]==RateLimit.ATTEMPTS&&exhausted[0]==4);
+   // Header "0" is a usable zero delay, so the published cooldown is 0, not the fallback.
+   check(rateLimited.retryAfterSeconds!=null&&rateLimited.retryAfterSeconds==0L);
+  }
+  // A non-429 status is terminal on the very first attempt, and is not rate_limited.
+  int[] once={0};
+  try{
+   OfficialEditorEngine.publicRetry(()->{once[0]++;throw official(503,"0");},new RateLimit(()->0L));
+   throw new AssertionError("503 must throw");
+  }catch(BridgeError unavailable){
+   check(unavailable.http==503&&unavailable.code.equals("bytebin_unavailable"));
+   check(once[0]==1);
+  }
+  // A Retry-After beyond the observation budget ends the call after ONE attempt.
+  int[] longWait={0};RateLimit longClock=new RateLimit(()->0L);
+  RateLimit.enter(1_000L);
+  try{
+   OfficialEditorEngine.publicRetry(()->{longWait[0]++;throw official(429,"10");},longClock);
+   throw new AssertionError("over-budget wait must throw");
+  }catch(BridgeError budget){
+   check(longWait[0]==1);
+   check(budget.retryAfterSeconds==10L);
+  }finally{RateLimit.exit();}
+  // A usable header is honoured exactly as the shared cooldown (budget forces a fast give-up).
+  RateLimit header=new RateLimit(()->0L);
+  RateLimit.enter(1_000L);
+  try{
+   try{OfficialEditorEngine.publicRetry(()->{throw official(429,"7");},header);throw new AssertionError();}
+   catch(BridgeError limited){check(limited.retryAfterSeconds==7L);}
+  }finally{RateLimit.exit();}
+  check(header.remainingSeconds()==7);
+  // A 429 carrying no usable delay ends with the conservative local fallback.
+  RateLimit missing=new RateLimit(()->0L);
+  RateLimit.enter(1_000L);
+  try{
+   try{OfficialEditorEngine.publicRetry(()->{throw official(429,null);},missing);throw new AssertionError();}
+   catch(BridgeError limited){check(limited.retryAfterSeconds==RateLimit.FALLBACK_SECONDS);}
+  }finally{RateLimit.exit();}
+  check(missing.remainingSeconds()==RateLimit.FALLBACK_SECONDS);
+  // An already-published cooldown is consumed instead of re-spending the same header.
+  RateLimit reused=new RateLimit(()->0L);
+  reused.cooldown(5);
+  check(RateLimit.waitMillis("60",1,reused.remainingSeconds())==5_000L);
+  check(RateLimit.waitMillis("60",1,0)==60_000L);
+   check(RateLimit.remaining()==0);
+   int[] socketCalls={0};
+   try{
+    OfficialEditorEngine.publicRetry(()->{socketCalls[0]++;throw official(429,"3600");},new RateLimit(()->0L));
+    throw new AssertionError("unbudgeted wait must refuse");
+   }catch(BridgeError limited){check(socketCalls[0]==1&&limited.retryAfterSeconds==3600L);}
+
+ }
  public static void main(String[] args)throws Exception {
+  rateLimitChecks();rateLimitHttpChecks();retryPolicyChecks();
   int[] lifecycle={0,0};
   RealtimeEditor.closeInitialized(false,()->{throw new AssertionError("Half-initialized socket must not close");},()->lifecycle[1]++);check(lifecycle[1]==1);
   RealtimeEditor.closeInitialized(true,()->lifecycle[0]++,()->lifecycle[1]++);check(lifecycle[0]==1&&lifecycle[1]==2);

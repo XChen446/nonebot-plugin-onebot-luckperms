@@ -27,6 +27,8 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     private final Map<String,Session> sessions=new ConcurrentHashMap<>();
     private final Object applyLock=new Object();
     private final Object lifecycleGate=new Object();
+    /** One deadline shared by every public bytebin entry point of this engine. */
+    private final RateLimit publicCooldown;
     private final int cap=256;
 
     private volatile boolean closed;
@@ -44,7 +46,59 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
         Session(UUID owner,String bot,ImmutableContextSet contexts,JsonObject scope,Map<PermissionHolderIdentifier,Set<Node>> baseline) {this.owner=owner;this.bot=bot;this.contexts=contexts;this.scope=scope.deepCopy();this.wireBaseline=new LinkedHashMap<>(baseline);this.baseline=new LinkedHashMap<>(baseline);expires=Instant.now().getEpochSecond()+900;}
         Binding binding(){return new Binding(owner,bot);}
     }
-    OfficialEditorEngine(LuckPerms api) {this.api=api;expiry.scheduleWithFixedDelay(()->{synchronized(applyLock){long now=Instant.now().getEpochSecond();for(Session s:sessions.values())if(s.expires<now&&!s.status.equals("applying")){if(currentSessions.get(s.binding())==s&&s.realtime!=null)s.realtime.close();currentSessions.remove(s.binding(),s);sessions.remove(s.code,s);}}},15,15,TimeUnit.SECONDS);}
+    OfficialEditorEngine(LuckPerms api) {this(api,new RateLimit(RateLimit.SYSTEM));}
+    OfficialEditorEngine(LuckPerms api,RateLimit publicCooldown) {this.api=api;this.publicCooldown=publicCooldown;expiry.scheduleWithFixedDelay(()->{synchronized(applyLock){long now=Instant.now().getEpochSecond();for(Session s:sessions.values())if(s.expires<now&&!s.status.equals("applying")){if(currentSessions.get(s.binding())==s&&s.realtime!=null)s.realtime.close();currentSessions.remove(s.binding(),s);sessions.remove(s.code,s);}}},15,15,TimeUnit.SECONDS);}
+    /** Refuses the next public call while the shared cooldown holds; never sleeps under a lock. */
+    private void publicGate(){try{publicCooldown.check();}catch(RateLimit.Limited limited){throw RateLimit.refused(limited.seconds);}}
+
+    /**
+     * The ONE bounded 429 retry implementation, shared by production and tests.
+     * Retries only a real official 429 of this single request; the surrounding operation
+     * is never re-run, and every wait is bounded by the remaining observation budget.
+     */
+    static <T>T publicRetry(java.util.concurrent.Callable<T> request,RateLimit cooldown){
+        for(int attempt=1;;attempt++){
+            try{
+                return request.call();
+            }catch(me.lucko.luckperms.common.http.UnsuccessfulRequestException failed){
+                if(!officialLimited(failed))throw new BridgeError(503,"bytebin_unavailable","Official bytebin request was rejected");
+                String header=officialRetryAfter(failed);
+                Long delay=RateLimit.parse(header);
+                if(delay!=null)cooldown.cooldown(delay);
+                if(attempt<RateLimit.ATTEMPTS&&RateLimit.await(RateLimit.waitMillis(header,attempt,cooldown.remainingSeconds())))continue;
+                // Give up: only now publish the conservative local fallback for a missing delay.
+                long seconds=delay!=null?delay:RateLimit.FALLBACK_SECONDS;
+                cooldown.cooldown(seconds);
+                throw RateLimit.refused(Math.max(seconds,cooldown.remainingSeconds()));
+            }catch(RateLimit.Limited limited){
+                throw RateLimit.refused(limited.seconds);
+            }catch(BridgeError controlled){
+                throw controlled;
+            }catch(RuntimeException|LinkageError unexpected){
+                throw unexpected;
+            }catch(Exception other){
+                throw new BridgeError(503,"bytebin_unavailable","Official bytebin request failed");
+            }
+        }
+    }
+    /** Production entry for every official bytebin call: gate a new operation, then retry. */
+    private <T>T publicCall(java.util.concurrent.Callable<T> request){
+        publicGate();
+        return publicRetry(request,publicCooldown);
+    }
+    /** Real official status and Retry-After header; never the exception's own text. */
+    static String officialRetryAfter(me.lucko.luckperms.common.http.UnsuccessfulRequestException failure){
+        try{
+            var response=failure.getResponse();
+            return response==null?null:response.header("Retry-After");
+        }catch(RuntimeException|LinkageError unavailable){BridgeError.diagnostic("unavailable","bytebin");return null;}
+    }
+    static boolean officialLimited(me.lucko.luckperms.common.http.UnsuccessfulRequestException failure){
+        try{
+            var response=failure.getResponse();
+            return response!=null&&response.code()==429;
+        }catch(RuntimeException|LinkageError unavailable){BridgeError.diagnostic("unavailable","bytebin");return false;}
+    }
     private boolean valid(Session s){return !closed&&s.expires>=Instant.now().getEpochSecond()&&currentSessions.get(s.binding())==s&&s.status.equals("ready");}
     private void event(Session s,String type,String nonce,String browser,String newCode,int changes){JsonObject e=new JsonObject();e.addProperty("type",type);if(nonce!=null)e.addProperty("nonce",nonce);if(browser!=null)e.addProperty("browser",RealtimeEditor.cleanBrowser(browser));if(newCode!=null)e.addProperty("newSessionId",newCode);if(changes>=0)e.addProperty("changes",changes);e.addProperty("expiresAt",s.successor==null?s.expires:s.successor.expires);if((type.equals("partial")||type.equals("unknown"))&&s.result!=null&&s.result.has("fault"))e.add("fault",s.result.get("fault").deepCopy());
         if(type.equals("followup_failed")&&s.result!=null&&s.result.has("secondary")){JsonArray reasons=new JsonArray();for(var reason:s.result.getAsJsonArray("secondary"))if(reason.getAsJsonObject().get("phase").getAsString().equals("followup"))reasons.add(reason.deepCopy());e.add("secondary",reasons);}
@@ -115,7 +169,7 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             if(useRealtime){session.realtime=new RealtimeEditor(plugin,s,request,applyLock,new RealtimeEditor.Boundary(){public boolean valid(){return OfficialEditorEngine.this.valid(active());}private Session active(){Session x=session;while(x.successor!=null)x=x.successor;return x;}public String currentCode(){return active().code;}public void hello(String nonce,String browser){event(active(),"trust_required",nonce,browser,null,-1);}public void connected(){event(active(),"connected",null,null,null,-1);}public void rejected(){event(active(),"rejected",null,null,null,-1);}
                 public void failed(Throwable failure){Session x=active();if(failure instanceof BridgeError b&&Set.of("permission_denied","argument_permission_denied").contains(b.code)){event(x,"rejected",null,null,null,-1);x.events.getLast().add("fault",BridgeError.fault(b.code,"apply"));}else{event(x,"closed",null,null,null,-1);BridgeError.secondary(x.events.getLast(),BridgeError.fault("internal_failure","close"));}}
                 public void cleanupFailed(){Session x=active();event(x,"closed",null,null,null,-1);BridgeError.secondary(x.events.getLast(),BridgeError.fault("internal_failure","cleanup"));}
-                public void closed(){event(active(),"closed",null,null,null,-1);}public void change(String proposalCode){Session x=active();JsonObject b=new JsonObject();b.addProperty("sessionId",x.code);b.addProperty("code",proposalCode);b.addProperty("owner",x.owner.toString());b.addProperty("botId",x.bot);b.add("contexts",contextJson(x.contexts));apply(b);}});try{session.realtime.initialize(plugin);session.realtime.append(request);}catch(Exception|LinkageError e){session.realtime.close();throw new BridgeError(503,"socket_unavailable","Official socket initialization failed");}}
+                public void closed(){event(active(),"closed",null,null,null,-1);}public void change(String proposalCode){Session x=active();JsonObject b=new JsonObject();b.addProperty("sessionId",x.code);b.addProperty("code",proposalCode);b.addProperty("owner",x.owner.toString());b.addProperty("botId",x.bot);b.add("contexts",contextJson(x.contexts));apply(b);}});try{publicGate();session.realtime.initialize(plugin);session.realtime.append(request);}catch(RateLimit.Limited limited){session.realtime.close();throw RateLimit.refused(limited.seconds);}catch(Exception|LinkageError e){session.realtime.close();throw e instanceof BridgeError b&&b.code.equals("rate_limited")?b:new BridgeError(503,"socket_unavailable","Official socket initialization failed");}}
             String code;try{BridgeError.writing();code=upload(request);}catch(RuntimeException|LinkageError e){if(session.realtime!=null)session.realtime.close();throw e;}
             synchronized(lifecycleGate){
                 if(closed){if(session.realtime!=null)session.realtime.stopAdmission();throw new BridgeError(503,"engine_closed","Bridge closed during create");}
@@ -132,7 +186,7 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             if(!session.owner.equals(owner)||!session.bot.equals(bot))throw new BridgeError(403,"session_identity_mismatch","Session identity/context mismatch");if(Instant.now().getEpochSecond()>session.expires)throw new BridgeError(410,"session_expired","Session expired");if(!valid(session))throw new BridgeError(409,"session_not_ready","Replay, stale generation or uncertain outcome; no automatic retry");
             var s=sender(owner,ctx);require(s,"luckperms.applyedits");
             var remote=plugin.getWebEditorStore().sessions().getSession(id);if(remote==null||remote.isCompleted())throw new BridgeError(409,"official_session_unavailable","Official session absent or completed");
-            JsonObject proposal;try{proposal=plugin.getBytebin().getJsonContent(code).getAsJsonObject();}catch(Exception e){throw new BridgeError(503,"bytebin_unavailable","Unable to fetch official proposal");}
+            JsonObject proposal;try{proposal=publicCall(()->plugin.getBytebin().getJsonContent(code).getAsJsonObject());}catch(RuntimeException e){if(e instanceof BridgeError b)throw b;throw new BridgeError(503,"bytebin_unavailable","Unable to fetch official proposal");}
             fields(proposal,"sessionId","changes","userDeletions","groupDeletions","trackDeletions");if(!id.equals(string(proposal,"sessionId")))throw new BridgeError(403,"proposal_session_mismatch","Proposal session mismatch");for(String k:List.of("userDeletions","groupDeletions","trackDeletions"))if(proposal.has(k)&&(!proposal.get(k).isJsonArray()||proposal.getAsJsonArray(k).size()!=0))throw new BridgeError(403,"structural_edit_forbidden","All holder/track deletions forbidden");
             if(proposal.has("changes")&&!proposal.get("changes").isJsonArray())throw BridgeError.bad("Proposal changes array required");JsonArray changes=proposal.has("changes")?proposal.getAsJsonArray("changes"):new JsonArray();if(changes.size()>500)throw BridgeError.bad("Too many changes");
             Map<PermissionHolderIdentifier,Set<Node>> expected=new LinkedHashMap<>();Map<PermissionHolderIdentifier,PermissionHolder> current=new LinkedHashMap<>();int count=0;
@@ -161,7 +215,14 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             } catch(RuntimeException|LinkageError e) {if(session.result!=null){BridgeError.secondary(session.result,BridgeError.fault("internal_failure","cleanup"));BridgeError.diagnostic("internal","cleanup");return session.result;}session.status=invoked?"unknown":"failed";if(invoked){session.result=outcome(id,"unknown",count);session.result.add("fault",BridgeError.reason(e,"verify"));}event(session,invoked?"unknown":"rejected",null,null,null,count);if(session.realtime!=null)session.realtime.close();if(!invoked)throw e;JsonObject result=outcome(id,"unknown",count);result.add("fault",BridgeError.reason(e,"verify"));session.result=result;return result;}
         }}
     }
-    private String upload(WebEditorRequest request){try{String code=plugin.getBytebin().postContent(request.encode(),AbstractHttpClient.JSON_TYPE,"editor").key();if(!code.matches("[A-Za-z0-9]{1,128}")||sessions.containsKey(code))throw new BridgeError(503,"incompatible_bytebin_key","Unexpected session key");return code;}catch(BridgeError e){throw e;}catch(Exception e){throw new BridgeError(503,"bytebin_unavailable","Official bytebin upload failed");}}
+    private String upload(WebEditorRequest request){
+        byte[] payload=request.encode();
+        String code=publicCall(()->plugin.getBytebin().postContent(payload,AbstractHttpClient.JSON_TYPE,"editor").key());
+        try{
+            if(!code.matches("[A-Za-z0-9]{1,128}")||sessions.containsKey(code))throw new BridgeError(503,"incompatible_bytebin_key","Unexpected session key");
+            return code;
+        }catch(RuntimeException e){throw e;}
+    }
     private Session followup(Session previous){if(closed)throw new BridgeError(503,"engine_closed","Bridge closed before followup");if(sessions.size()>=cap)throw new BridgeError(503,"session_limit","Session capacity reached");DelegatedSender sender=sender(previous.owner,previous.contexts);require(sender,"luckperms.editor");List<PermissionHolder> holders=new ArrayList<>();for(var e:previous.baseline.entrySet())holders.add(load(e.getKey()));String type=string(previous.scope,"type");CommandPermission editor=type.equals("user")?CommandPermission.USER_EDITOR:type.equals("group")?CommandPermission.GROUP_EDITOR:CommandPermission.EDITOR;require(sender,editor.getPermission());for(var h:holders)if(ArgumentPermissions.checkViewPerms(plugin,sender,editor,h)||ArgumentPermissions.checkGroup(plugin,sender,h,ImmutableContextSet.empty()))throw new BridgeError(403,"argument_permission_denied","Followup scope no longer authorized");WebEditorRequest request=WebEditorRequest.generate(holders,List.of(),sender,"lp",plugin);previous.realtime.append(request);String code=upload(request);Map<PermissionHolderIdentifier,Set<Node>> baseline=new LinkedHashMap<>();request.getHolders().forEach((id,n)->baseline.put(id,Set.copyOf(n)));Session next=new Session(previous.owner,previous.bot,previous.contexts,previous.scope,baseline);next.code=code;next.currentCode=code;next.generation=previous.generation+1;next.realtime=previous.realtime;sender.session=next;synchronized(lifecycleGate){if(closed)throw new BridgeError(503,"engine_closed","Bridge closed during followup");plugin.getWebEditorStore().sessions().addNewSession(code,request);sessions.put(code,next);previous.successor=next;previous.currentCode=code;currentSessions.put(next.binding(),next);}return next;}
     static JsonArray contextJson(ImmutableContextSet contexts){JsonArray a=new JsonArray();for(var c:contexts){JsonObject o=new JsonObject();o.addProperty("key",c.getKey());o.addProperty("value",c.getValue());a.add(o);}return a;}
     /** Post-official-write confirmation only. Seams cannot bypass any apply authorization. */

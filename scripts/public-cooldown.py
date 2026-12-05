@@ -361,6 +361,7 @@ class PublicCooldown:
             self._write(state)
             if exceeded:
                 raise CooldownStop("PUBLIC_WAIT_EXCEEDS_BOUND")
+            return delay
 
     async def abort(self):
         """Stop admission without refunding attempts or killing active writes."""

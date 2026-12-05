@@ -165,7 +165,9 @@ def install_public_pacing():
     from nonebot_plugin_onebot_luckperms.editor.bridge import EditorBridgeClient
     pacing = cooldown_helper()
     cooldown = pacing.PublicCooldown.from_environment()
-    observed = {"snapshot_requests": 0, "python_public_posts": 0, "retry_attempts": 0}
+    observed = {"snapshot_requests": 0, "python_public_posts": 0, "retry_attempts": 0,
+                "rate_limit_observations": []}
+    pacing_started = time.monotonic()
     request = aiohttp.ClientSession._request
     async def paced_request(self, method, url, *args, **kwargs):
         parts = urlsplit(str(url))
@@ -184,7 +186,13 @@ def install_public_pacing():
             # All observed 429, including bridge/local responses. Never inspect or
             # publish raw bodies; a bridge-hidden upstream 429 needs typed proof.
             try:
-                await cooldown.observe_429(response.headers.get("Retry-After"))
+                header = response.headers.get("Retry-After")
+                delay = await cooldown.observe_429(header)
+                observations = observed["rate_limit_observations"]
+                if len(observations) < 32:
+                    observations.append({"source": "public_upload" if direct_post else "bridge" if parts.hostname in {"127.0.0.1", "localhost"} else "other",
+                        "header_present": header is not None, "retry_after_seconds": delay,
+                        "elapsed_seconds": round(time.monotonic() - pacing_started, 3)})
             except BaseException:
                 response.release()
                 raise

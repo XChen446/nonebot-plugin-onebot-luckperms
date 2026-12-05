@@ -437,3 +437,89 @@ async def test_state_unknown_without_result_still_blocks_apply(harness):
     result = await manager.apply_result(bot, event, 'Code')
     assert result.outcome == 'unknown' and result.write_attempted
     bridge.apply.assert_not_awaited()
+
+
+async def test_local_cooldown_reaches_consumer_as_fixed_notice(harness):
+    """A parked write keeps the real outcome and never replays or sleeps."""
+    from tests.test_editor_bridge import scripted
+    manager, bridge, _, _, bot, event = harness
+    await opened(harness)
+    payload = {'status': 'rejected', 'outcome': 'rejected', 'writeAttempted': False,
+               'error': {'code': 'rate_limited', 'phase': 'apply', 'retryAfterSeconds': 30}}
+    try:
+        async with scripted(payload, status=429) as (client, calls):
+            bridge.apply.side_effect = client.apply
+            text = await manager.apply(bot, event, 'Code')
+            assert '限流' in text and '桥请求未执行' in text and '30' in text
+            assert 'SECRET' not in text and 'test-secret' not in text
+            result = manager.get_result()
+            assert (result.outcome, result.write_attempted) == ('rejected', False)
+            assert result.fault.code == 'rate_limited' and len(calls) == 1
+            # A second attempt sends nothing and reuses the same safe wording.
+            again = await manager.apply(bot, event, 'Code')
+            assert '限流' in again and len(calls) == 1
+            assert manager._sessions['abc123'].result.outcome == 'rejected'
+    finally:
+        await manager.close()
+
+
+async def test_authoritative_unknown_rate_limit_is_not_downgraded(harness):
+    """A 429 after a real POST keeps unknown and forbids the repeat."""
+    from tests.test_editor_bridge import scripted
+    manager, bridge, _, _, bot, event = harness
+    await opened(harness)
+    payload = {'status': 'rejected', 'error': {'code': 'rate_limited', 'phase': 'apply'}}
+    try:
+        async with scripted(payload, status=429) as (client, calls):
+            bridge.apply.side_effect = client.apply
+            text = await manager.apply(bot, event, 'Code')
+            result = manager.get_result()
+            assert result.outcome == 'unknown' and result.write_attempted
+            assert '限流' in text and '未知' in text and '禁止重复应用未知变更' in text
+            assert manager._sessions['abc123'].blocked_result is result
+            await manager.apply(bot, event, 'Code')
+            assert len(calls) == 1 and bridge.apply.await_count == 1
+    finally:
+        await manager.close()
+
+
+async def test_trust_and_open_cooldowns_stay_non_destructive(harness):
+    from tests.test_editor_bridge import scripted
+    manager, bridge, bot, event = await realtime_open(harness)
+    payload = {'status': 'rejected', 'outcome': 'rejected', 'writeAttempted': False,
+               'error': {'code': 'rate_limited', 'phase': 'trust', 'retryAfterSeconds': 12}}
+    payload['error']['phase'] = 'trust'
+    try:
+        async with scripted(payload, status=429) as (client, calls):
+            bridge.trust.side_effect = client.trust
+            text = await manager.trust(bot, event, 'abcd-0123')
+            assert '限流' in text and '12' in text and 'abcd-0123' not in text
+            assert manager._sessions['abc123'].trust_result.outcome == 'rejected'
+            assert len(calls) == 1
+    finally:
+        await manager.close()
+
+
+async def test_open_cooldown_keeps_existing_session_untouched(harness):
+    from tests.test_editor_bridge import scripted
+    manager, bridge, _, _, bot, event = harness
+    payload = {'status': 'rejected', 'outcome': 'rejected', 'writeAttempted': False,
+               'error': {'code': 'rate_limited', 'phase': 'open', 'retryAfterSeconds': 5}}
+    async with scripted(payload, status=429) as (client, calls):
+        bridge.create_session.side_effect = client.create_session
+        text = await manager.open(bot, event, {'type': 'global'})
+        assert '限流' in text and '5' in text and 'luckperms.net' not in text
+        assert manager.get_result().outcome == 'rejected' and len(calls) == 1
+        assert not manager._sessions
+
+
+async def test_close_event_does_not_overwrite_rate_limited_result(harness):
+    manager, bridge, bot, event = await realtime_open(
+        harness, [{'type': 'closed'}, {'type': 'closed'}])
+    try:
+        await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
+        session = manager._sessions['abc123']
+        assert session.result is None or session.result.outcome != 'completed'
+        assert all('SECRET' not in c.args[1] for c in bot.send.await_args_list)
+    finally:
+        await manager.close()

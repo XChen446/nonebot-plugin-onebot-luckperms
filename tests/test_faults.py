@@ -3,8 +3,15 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from nonebot_plugin_onebot_luckperms.faults import Fault, CheckResult, OperationResult
+from nonebot_plugin_onebot_luckperms.faults import (
+    Fault, CheckResult, OperationResult, BRIDGE_CODE_CATEGORIES,
+)
 from nonebot_plugin_onebot_luckperms.message import format_fault, report_fault
+
+
+def test_rate_limited_is_a_registered_bridge_code():
+    assert BRIDGE_CODE_CATEGORIES['rate_limited'] == 'unavailable'
+    assert format_fault(Fault('unavailable', 'apply', 'bridge', 429, 'rate_limited')) == 'backend_unavailable'
 
 
 @pytest.mark.parametrize('kwargs', [
@@ -16,6 +23,21 @@ from nonebot_plugin_onebot_luckperms.message import format_fault, report_fault
 def test_fault_rejects_uncontrolled_fields(kwargs):
     with pytest.raises(ValueError):
         Fault(**dict({'category': 'transport', 'phase': 'read', 'source': 'rest'}, **kwargs))
+
+
+@pytest.mark.parametrize('retry_after', [True, False, -1, -0.5, float('nan'), float('inf'),
+                                         float('-inf'), '30', [], {}, 1 + 0j])
+def test_fault_rejects_uncontrolled_retry_after(retry_after):
+    with pytest.raises(ValueError):
+        Fault('unavailable', 'apply', 'bridge', retry_after=retry_after)
+
+
+@pytest.mark.parametrize('retry_after', [0, 0.0, 1, 2.5, 30.0, 172800, 2147483647])
+def test_fault_accepts_finite_non_negative_retry_after(retry_after):
+    assert Fault('unavailable', 'apply', 'bridge', retry_after=retry_after).retry_after == retry_after
+    # The advisory field is trailing, so the six established fields stay positional.
+    assert Fault('unavailable', 'apply', 'bridge', 429, 'rate_limited', 1, 2).retry_after is None
+    assert Fault('unavailable', 'apply', 'bridge').retry_after is None
 
 
 def test_snapshots_copy_collections_and_are_immutable():

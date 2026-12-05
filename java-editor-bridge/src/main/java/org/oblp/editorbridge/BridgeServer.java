@@ -83,16 +83,20 @@ final class BridgeServer implements AutoCloseable {
     }
     static String route(String path){return switch(path){case "/health"->"health";case "/v1/editor/sessions"->"open";case "/v1/editor/apply"->"apply";case "/v1/editor/trust"->"trust";case "/v1/editor/events"->"events";default->"initialize";};}
     static void sendError(HttpExchange x,BridgeError error,String route)throws IOException{
-        JsonObject out=new JsonObject(),fault=BridgeError.fault(error.code,error.phase);out.addProperty("status","rejected");out.add("error",fault);
+        JsonObject out=new JsonObject(),fault=BridgeError.fault(error.code,error.phase,error.retryAfterSeconds);out.addProperty("status","rejected");out.add("error",fault);
         boolean write=java.util.Set.of("open","apply","trust").contains(route);
-        out.addProperty("outcome",write?(error.writeAttempted?"unknown":"rejected"):"not_started");out.addProperty("writeAttempted",write&&error.writeAttempted);send(x,error.http,out);
+        out.addProperty("outcome",write?(error.writeAttempted?"unknown":"rejected"):"not_started");out.addProperty("writeAttempted",write&&error.writeAttempted);
+        if(error.retryAfterSeconds!=null)x.getResponseHeaders().set("Retry-After",Long.toString(Math.max(0,error.retryAfterSeconds)));
+        send(x,error.http,out);
     }
     Future<JsonObject> submitOperation(String path,JsonObject body){return operations.submit(()->{
         String route=route(path);BridgeError.begin(route);
+        // Any public retry must fit this observation window; it is never extended.
+        RateLimit.enter(TimeUnit.SECONDS.toMillis(config.timeoutSeconds()));
         try{return switch(path){case "/v1/editor/sessions"->engine.create(body);case "/v1/editor/apply"->engine.apply(body);case "/v1/editor/trust"->engine.trust(body);case "/v1/editor/events"->engine.events(body);default->throw new BridgeError(404,"not_found","Unknown endpoint");};}
         catch(BridgeError error){throw error.classified(route);}
         catch(RuntimeException|LinkageError error){throw new BridgeError(503,error instanceof LinkageError?"internal_version_incompatible":"internal_failure","Worker failed").classified(route);}
-        finally{BridgeError.end();}
+        finally{BridgeError.end();RateLimit.exit();}
     });}
     boolean operationsTerminated(){return operations.terminated();}
     static JsonObject awaitOperation(Future<JsonObject> future,String path,JsonObject body,long timeout,TimeUnit unit) throws InterruptedException,ExecutionException {

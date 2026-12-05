@@ -174,7 +174,13 @@ def test_direct_public_response_is_released_and_never_replayed(monkeypatch, stat
     assert caught.value.http_status == status and caught.value.__cause__ is None
     assert response.released and len(observed_calls) == 1 and charges == ["python_public_posts"]
     assert rate_limits == ([None] if status == 429 else [])
-    assert observed == {"snapshot_requests": 0, "python_public_posts": 1, "retry_attempts": 0}
+    assert {key: observed[key] for key in ("snapshot_requests", "python_public_posts", "retry_attempts")} == {
+        "snapshot_requests": 0, "python_public_posts": 1, "retry_attempts": 0}
+    observations = observed["rate_limit_observations"]
+    assert len(observations) == (1 if status == 429 else 0)
+    if observations:
+        assert observations[0]["source"] == "public_upload"
+        assert observations[0]["header_present"] is False
 
 
 @pytest.mark.parametrize("method,url,status", [
