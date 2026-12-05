@@ -1,42 +1,19 @@
 # nonebot-plugin-onebot-luckperms（OBLP）
 
+[![Total downloads](https://api.pepy.tech/personalized-badge/nonebot-plugin-onebot-luckperms?period=TOTAL&units=NONE&left_text=Total%20downloads&left_color=GREY&right_color=BLUE)](https://pepy.tech/projects/nonebot-plugin-onebot-luckperms)
+
 NoneBot2 + OneBot v11 的 **官方 LuckPerms REST 适配插件**。权限解析、继承、上下文匹配、临时节点和持久化由官方 Standalone 完成，Python 不实现另一套权限引擎。
 
 > **0.2 是破坏性重构。** 不再提供 memory/SQLite/Redis 权限后端、`get_store`、`User/Group` 本地求值或默认角色授权。旧数据不会自动读取、删除或迁移。先备份旧数据，再在隔离环境核对原版语义。
 >
-> 配置官方 NoneBot `SUPERUSERS`（复数JSON数组）即可自动引导管理权限。每次启动会删除重建保留组 `_oblp_builtin_envsuperusers`，清理旧用户继承后，只为当前名单添加无上下文继承。该组专属插件，不保留手动修改。权限仍由原版判定，不设置 `role=superuser`。
+> 初始管理员与服务连接配置见[配置样例](<.env.example>)。
 
 English: [README_EN.md](./README_EN.md)
 
-## 选择后端运行方式
+## 快速开始
 
-### 插件下载并托管启动
-
-本机需要 **Java 21 或更高版本**。Git、wheel 和源码包都不内嵌 Java 二进制。托管模式从官方 GHCR 读取固定版本 Standalone／REST，逐层验哈希后缓存；编辑桥从本插件版本对应的正式 GitHub Release 下载。只使用已验证的版本，未知版本在下载前拒绝，不自动跟踪上游latest。
-
-```dotenv
-OBLP_BACKEND_MODE=managed
-# 可省略：默认使用本插件最新已验证版本，目前为5.5.93。
-OBLP_STANDALONE_VERSION=5.5.93
-OBLP_JAVA_COMMAND=java
-```
-
-`5.5.15`也可选择；`latest-compatible`是本插件清单的离线别名。下载失败、哈希不符或版本错配会阻止初始化，不静默切换版本。插件自己生成私密REST/编辑桥凭据、监听loopback，并只关闭自己启动的JVM。无需Docker或GitHub PAT；首次启动仍需网络取得官方制品及原版运行时依赖。
-
-| 托管配置 | 默认 | 作用 |
-|---|---|---|
-| `OBLP_STANDALONE_CACHE_DIR` | localstore插件缓存 | 经校验的内容寻址缓存 |
-| `OBLP_STANDALONE_DATA_DIR` | localstore插件数据下standalone | 独立运行目录，含版本标记与排他租约 |
-| `OBLP_STANDALONE_STARTUP_TIMEOUT` | 60秒 | 排他租约、JVM启动和健康检查截止 |
-| `OBLP_STANDALONE_SHUTDOWN_TIMEOUT` | 10秒 | 前台关闭截止，未确认退出时保留清理观察与租约 |
-
-版本标记表示目录归属，不表示启动成功。不能自动接管已有未标记数据目录或未知扩展；换版本应使用另一个数据目录并核验迁移结果，不自动迁移生产数据库。编辑桥按两个精确 LP profile 单独发布为 Release 资产；运行时以固定仓库、版本标签的 GitHub HTTPS API 资产摘要与大小校验，缓存命中也重新验证。指定的本地桥存在时校验后使用，缺失时由同一获取函数下载；正式运行和测试运行使用相同逻辑。工作流为下载请求提供 `GH_TOKEN`，下载鉴权仅发送给固定 GitHub API，不发送给镜像或资产下载域名。下载不设总时间截止，不因网络慢取消仍在进行的传输。网络断连和 RST 纳入重试；403／429 最多重试三次，依次等待20／40／60秒，遵守更长的 `Retry-After`。桥资产优先尝试 `gh-proxy.org` 镜像，失败后回到官方源；镜像只提供文件字节，摘要仍由官方 API 确认，凭据不发送给镜像。此信任来源由 GitHub 和仓库维护者控制，不是独立签名或包内哈希固定；缺少正式资产或摘要时失败，不回退到内嵌文件。
-
-### 连接外部官方后端
-
-`OBLP_BACKEND_MODE=external`为默认值，保留现有外部部署；此模式不下载、不启动、不关闭外部服务。
-
-按[官方 REST 文档](https://github.com/LuckPerms/rest-api)运行 Standalone 与 REST extension。当前核查的 REST 构建要求 Java 21；Docker 只是运行方式，不是 Minecraft 服务依赖。使用持久化的数据目录，固定并验证你实际使用的发行版或镜像。
+默认连接已运行的官方 LuckPerms 服务。
+后端部署参考[官方 REST 文档](https://github.com/LuckPerms/rest-api)。
 
 ```bash
 pip install nonebot-plugin-onebot-luckperms
@@ -47,51 +24,24 @@ pip install nonebot-plugin-onebot-luckperms
 plugins = ["nonebot_plugin_onebot_luckperms"]
 ```
 
-```ini
-OBLP_REST_URL=http://127.0.0.1:8080
-OBLP_REST_API_KEY=
-OBLP_REQUEST_TIMEOUT=10
-OBLP_CONTEXT_TIMEOUT=5
-```
+1. 打开[配置样例](<.env.example>)。
+2. 将所需配置复制到私有环境文件。
+3. 替换示例账号和服务凭据。
+4. 启动 NoneBot。
 
-| 配置 | 默认 | 说明 |
-|---|---|---|
-| `OBLP_REST_URL` | `http://127.0.0.1:8080` | REST 根URL，可含反代路径前缀 |
-| `OBLP_REST_API_KEY` | 空 | 后端启用鉴权时使用Bearer凭据，私下配置，不写进仓库 |
-| `OBLP_REQUEST_TIMEOUT` | 10秒 | 请求截止时间 |
-| `OBLP_CONTEXT_TIMEOUT` | 5秒 | 身份解析和业务上下文总截止时间 |
+配置样例说明全部运行环境变量、默认值和适用条件。
+样例也包含初始管理员、编辑桥和可选托管配置。
 
-远程连接应使用 HTTPS 与鉴权。插件不跟随重定向，不重试未知结果的写操作，不缓存授权结果。启动健康检查失败会阻止初始化；运行中超时、未定义权限、错误响应和上下文失败都拒绝访问。
+插件将 OneBot 账号映射为稳定 UUID。
+群聊和私聊使用同一主体，群号和角色作为上下文。
+使用 `/lp whoami` 查看自己的主体。
+官方控制台使用映射 UUID，不能直接使用 QQ 号。
 
-官方缓存与跨实例 messaging 仍需按[同步文档](https://github.com/LuckPerms/wiki/blob/master/pages/Syncing-data-between-servers.md)配置。没有Python缓存不等于跨实例自动强一致。
-
-## 配置初始管理员
-
-```dotenv
-SUPERUSERS=["123456","onebot:987654"]
-```
-
-插件读取NoneBot已解析的 `get_driver().config.superusers`，支持多个QQ号；其他适配器前缀不作为OneBot账号授权。启动时先移除旧 `group._oblp_builtin_envsuperusers` 用户继承（删组本身不保证清理引用），删除组，再建立只有 `luckperms.*=true` 的组并赋给当前名单。节点无上下文、无expiry；群聊私聊均适用，原版显式拒绝仍照常裁决。
-
-名单变更下一次启动生效。移出者仅失去这条受管组授权，其他手动权限不删除。空名单也会重建空成员组。失败阻止初始化，部分REST写入不是事务；下次启动重新清理重建，不用本地账本或权限兜底。共享同一后端的实例必须使用相同名单并避免并发启动，否则会互相覆盖；不要手动引用、使用或编辑这个保留组。插件命令拒绝该组写入、手动增删其继承，以及会删除该继承的parent clear/set、用户删除或晋升降级。批量操作命中保护时整次拒绝；启动重建走独立内部路径。该保护不拦截绕过插件的官方控制台、原版编辑器或直接REST写入。
-
-REST凭据需有管理写权限，用户不用手动进控制台初始化。普通用户手动授权仍可用聊天命令或官方控制台。外部OneBot ID映射为稳定UUID，私聊群聊共用主体：
-
-```python
-import nonebot
-nonebot.init(driver="~aiohttp")
-assert nonebot.load_plugin("nonebot_plugin_onebot_luckperms") is not None
-from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user
-print(subject_for_user("123456"))
-```
-
-将输出UUID用于官方控制台：
-
-```text
-lp user <映射UUID> permission set luckperms.* true
-```
-
-不要把QQ号直接传给原版作为UUID。插件生成的username仅是长度受限的展示标识，不是身份认证依据。显式原版主体使用聊天目标 `uuid:<UUID>`。`SUPERUSERS` 仅作为启动名单使用，不参与运行时角色判定。
+远程服务使用 HTTPS 和鉴权。
+启动健康检查失败会阻止初始化。
+未定义权限或检查故障会拒绝访问。
+插件不缓存授权结果，也不重放未知写入。
+跨实例同步参考[官方同步文档](https://github.com/LuckPerms/wiki/blob/master/pages/Syncing-data-between-servers.md)。
 
 ## 使用权限入口
 
@@ -185,15 +135,9 @@ if ctx:
 
 ### 安装编辑桥
 
-按[Java扩展构建与配置说明](./java-editor-bridge/README.md)构建，将扩展JAR放到官方Standalone的 `data/extensions` 后重启。支持已验证5.5.15与5.5.93，分别构建对应 `lp-5.5.15`／`lp-5.5.93` 扩展。每个JAR只接受自己的确切原版版本，不能混装；未知版本或错配拒绝加载，不自动反射回退。
-
-```dotenv
-OBLP_EDITOR_BRIDGE_URL=http://127.0.0.1:8081
-OBLP_EDITOR_BRIDGE_KEY=
-OBLP_EDITOR_TIMEOUT=30
-```
-
-NoneBot与扩展配置同一私密key。扩展监听默认127.0.0.1、端口8081；Docker内需显式 `OBLP_EDITOR_BRIDGE_LISTEN=0.0.0.0`，宿主端口仅绑定127.0.0.1。跨网络须TLS反代、鉴权与网络限制，不向用户暴露服务密钥。未配置桥不影响普通REST命令，会明确提示编辑桥未启用。
+按[Java 扩展指南](<java-editor-bridge/README.md>)安装匹配版本的扩展。
+连接配置和凭据说明见[配置样例](<.env.example>)。
+未启用编辑桥时，普通 REST 命令仍可用。
 
 ### 会话与应用边界
 
@@ -226,10 +170,10 @@ python -m pytest tests -v
 
 真实验收使用空 default 组、默认计算器配置与 H2/SQL 存储的隔离后端。仅测试随机主体与组，并精确清理，不允许指向生产服务。
 
-```powershell
-$env:OBLP_INTEGRATION_URL = 'http://127.0.0.1:18080'
-# 在本地私下设置 OBLP_INTEGRATION_API_KEY，与隔离后端一致。
-$env:OBLP_INTEGRATION_ALLOW_WRITES = '1'
+测试环境变量和隔离前提见[配置样例](<.env.example>)的隔离测试段。
+准备好隔离后端后，执行：
+
+```bash
 python -m pytest tests/test_official_integration.py -v
 ```
 
