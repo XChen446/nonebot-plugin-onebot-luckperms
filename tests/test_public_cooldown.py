@@ -262,6 +262,49 @@ async def test_two_independent_instances_serialize_no_burst(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_concurrent_waiters_charge_shared_window_once(tmp_path):
+    original = await pc.PublicCooldown.create(tmp_path, 2)
+    one, clock = clock_scope(original)
+    waiting, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    async def sleep(delay):
+        calls.append(delay)
+        if len(calls) == 2:
+            waiting.set()
+        await release.wait()
+    one.sleep = sleep
+    two = pc.PublicCooldown(original.root, original.token, original.path,
+        wall=lambda: clock.wall, mono=lambda: clock.mono, sleep=sleep)
+    await one.observe_429("400")
+    tasks = [asyncio.create_task(scope.reserve(kind)) for scope, kind in
+             ((one, "snapshot_reservations"), (two, "python_public_posts"))]
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        summary = await original.summary()
+        assert summary["wait_seconds"] == 400 and summary["used"] == 0
+        assert not any(task.done() for task in tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+        release.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    assert pc.LOCK_WAIT == 120 and pc.MAX_WAIT == 660
+
+
+@pytest.mark.asyncio
+async def test_older_scope_retains_cooldown_and_charges(monkeypatch, tmp_path):
+    scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
+    await scope.reserve("python_public_posts")
+    await scope.observe_429("30")
+    state = scope._read()
+    for key in ("pacing_seconds", "cooldown_until_wall", "cooldown_until_mono", "cooldown_charged_until_mono"):
+        state.pop(key)
+    scope._write(state)
+    await scope.reserve("snapshot_reservations")
+    assert int(clock.sleeps[0]) == 30 and (await scope.summary())["used"] == 2
+
+
+@pytest.mark.asyncio
 async def test_fresh_subprocesses_share_budget_and_lock_byte(tmp_path):
     scope = await pc.PublicCooldown.create(tmp_path, 2)
     code = '''import asyncio, importlib.util, os

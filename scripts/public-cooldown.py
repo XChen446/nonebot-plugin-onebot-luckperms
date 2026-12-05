@@ -31,6 +31,7 @@ import time
 SCOPE_KEYS = ("OBLP_PUBLIC_RUN_ROOT", "OBLP_PUBLIC_RUN_TOKEN", "OBLP_PUBLIC_RUN_STATE")
 MAX_BUDGET = 48
 MAX_WAIT = 660.0
+LOCK_WAIT = 120.0
 TOTAL_DEADLINE = 900.0
 MAX_ATTEMPTS = 4  # includes initial dispatch; POST has exactly one permitted dispatch
 CLOCK_TOLERANCE = 2.0
@@ -153,6 +154,7 @@ class PublicCooldown:
                 "python_public_posts": 0, "rate_limits": 0, "retry_attempts": 0,
                 "wait_events": 0, "wait_seconds": 0.0, "pacing_seconds": 0.0,
                 "cooldown_until_wall": now, "cooldown_until_mono": mono,
+                "cooldown_charged_until_mono": mono,
                 "created_wall": now, "deadline_wall": now + TOTAL_DEADLINE,
                 "created_mono": mono, "deadline_mono": mono + TOTAL_DEADLINE,
                 "last_wall": now, "last_mono": mono,
@@ -210,7 +212,7 @@ class PublicCooldown:
                     except OSError as error:
                         if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                             raise
-                        if self.mono() - started >= MAX_WAIT:
+                        if self.mono() - started >= LOCK_WAIT:
                             raise CooldownStop("PUBLIC_LOCK_WAIT_EXCEEDED") from None
                         await self.sleep(0.05)
                 if os.fstat(fd).st_size == 0:
@@ -241,9 +243,13 @@ class PublicCooldown:
                     or type(state["budget"]) is not int or not 0 <= state["budget"] <= MAX_BUDGET
                     or type(state["used"]) is not int or not 0 <= state["used"] <= state["budget"]):
                 raise ValueError
+            state.setdefault("pacing_seconds", 0.0)
+            state.setdefault("cooldown_until_wall", state["not_before_wall"])
+            state.setdefault("cooldown_until_mono", state["not_before_mono"])
+            state.setdefault("cooldown_charged_until_mono", state["last_mono"])
             for field in ("created_wall", "deadline_wall", "created_mono", "deadline_mono",
                           "last_wall", "last_mono", "not_before_wall", "not_before_mono",
-                          "cooldown_until_wall", "cooldown_until_mono"):
+                          "cooldown_until_wall", "cooldown_until_mono", "cooldown_charged_until_mono"):
                 if type(state[field]) not in (int, float) or not math.isfinite(state[field]):
                     raise ValueError
             if (abs(state["deadline_wall"] - state["created_wall"] - TOTAL_DEADLINE) > .001
@@ -321,12 +327,13 @@ class PublicCooldown:
                 delay = max(0.0, state["not_before_wall"] - now, state["not_before_mono"] - mono)
                 cooldown_delay = max(0.0, state.get("cooldown_until_wall", now) - now,
                                      state.get("cooldown_until_mono", mono) - mono)
+                uncharged_cooldown = max(0.0, mono + cooldown_delay - max(mono, state["cooldown_charged_until_mono"]))
                 reason = state["stop_reason"]
                 if remaining <= 0:
                     reason = "PUBLIC_TOTAL_DEADLINE"
                 elif state["used"] >= state["budget"]:
                     reason = "PUBLIC_BUDGET_EXHAUSTED"
-                elif cooldown_delay > MAX_WAIT - state["wait_seconds"] or delay >= remaining:
+                elif uncharged_cooldown > MAX_WAIT - state["wait_seconds"] or delay >= remaining:
                     reason = "PUBLIC_WAIT_EXCEEDS_BOUND"
                 if reason:
                     state["last_stop_reason"] = reason
@@ -341,7 +348,8 @@ class PublicCooldown:
                     self._write(state)
                     return remaining
                 state["wait_events"] += 1
-                state["wait_seconds"] += cooldown_delay
+                state["wait_seconds"] += uncharged_cooldown
+                state["cooldown_charged_until_mono"] = max(state["cooldown_charged_until_mono"], mono + cooldown_delay)
                 state["pacing_seconds"] = state.get("pacing_seconds", 0.0) + max(0.0, delay - cooldown_delay)
                 self._write(state)
             await self.sleep(delay)  # cancelled wait leaves all prior charges intact
@@ -369,7 +377,9 @@ class PublicCooldown:
             state["not_before_mono"] = max(state["not_before_mono"], mono + delay)
             state["cooldown_until_wall"] = max(state.get("cooldown_until_wall", now), now + delay)
             state["cooldown_until_mono"] = max(state.get("cooldown_until_mono", mono), mono + delay)
-            exceeded = delay > MAX_WAIT - state["wait_seconds"] or delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
+            cooldown_delay = max(0.0, state["cooldown_until_wall"] - now, state["cooldown_until_mono"] - mono)
+            increment = max(0.0, mono + cooldown_delay - max(mono, state["cooldown_charged_until_mono"]))
+            exceeded = increment > MAX_WAIT - state["wait_seconds"] or cooldown_delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
             if exceeded and not final:
                 state["last_stop_reason"] = "PUBLIC_WAIT_EXCEEDS_BOUND"
             self._write(state)
