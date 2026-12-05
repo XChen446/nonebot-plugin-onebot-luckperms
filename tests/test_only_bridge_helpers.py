@@ -116,7 +116,13 @@ async def test_async_exact_version_loader_restores_on_exception(tmp_path, monkey
     with pytest.raises(RuntimeError, match="fake startup failure"):
         with bridge.activate("5.5.93", env) as local:
             assert runtime.ensure_bridge_resource is not original
-            resource = await runtime.ensure_bridge_resource("5.5.93", tmp_path / "cache", timeout=120)
+            import inspect
+            from nonebot_plugin_onebot_luckperms.standalone.loader import LocalBridge
+            assert "timeout" not in inspect.signature(runtime.ensure_bridge_resource).parameters
+            with pytest.raises(ValueError, match="receipt"):
+                await runtime.ensure_bridge_resource("5.5.93", tmp_path / "cache",
+                    local=LocalBridge(local.path, "0" * 64, local.size))
+            resource = await runtime.ensure_bridge_resource("5.5.93", tmp_path / "cache")
             assert resource.sha256 == local.sha256 and resource.content == local.path.read_bytes()
             assert resource.filename == "editor-bridge-lp-5.5.93.jar"
             with pytest.raises(ValueError, match="exact reviewed"):
@@ -254,14 +260,14 @@ async def test_missing_inputs_use_original_loader_without_fabricating_receipt(tm
     env = bridge.environment(path)
     env.update(mark(tmp_path / "managed-worker", monkeypatch))
     calls = []
-    async def download(selected, cache, *, timeout=240, local=None):
-        calls.append((selected, cache, timeout, local))
+    async def download(selected, cache, *, local=None):
+        calls.append((selected, cache, local))
         raise RuntimeError("fake Release asset absent")
     monkeypatch.setattr(runtime, "ensure_bridge_resource", download)
     with bridge.activate("5.5.93", env) as local:
         with pytest.raises(RuntimeError, match="Release asset absent"):
-            await runtime.ensure_bridge_resource("5.5.93", tmp_path / "cache", timeout=87)
-    assert calls == [("5.5.93", tmp_path / "cache", 87, local)]
+            await runtime.ensure_bridge_resource("5.5.93", tmp_path / "cache")
+    assert calls == [("5.5.93", tmp_path / "cache", local)]
     if missing == "manifest":
         assert local is None and not any(key in env for key in bridge.ENV_KEYS)
     else:

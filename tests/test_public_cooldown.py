@@ -281,11 +281,13 @@ async def test_integration_wrapper_counts_post_and_snapshot_no_retry(monkeypatch
     class Response:
         status = 429
         headers = {"Retry-After": "1"}
+        released = False
         def release(self):
-            pass
+            self.released = True
+    response = Response()
     async def request(self, method, url, *args, **kwargs):
         calls.append(method)
-        return Response()
+        return response
     async def create(self, *args, **kwargs):
         return {"snapshot": "offline"}
     monkeypatch.setattr(aiohttp.ClientSession, "_request", request)
@@ -295,9 +297,13 @@ async def test_integration_wrapper_counts_post_and_snapshot_no_retry(monkeypatch
     wrapped_request = aiohttp.ClientSession._request
     wrapped_create = EditorBridgeClient.create_session
     dummy = type("Dummy", (), {})()
-    response = await wrapped_request(dummy, "POST", "https://usercontent.luckperms.net/post")
-    assert response.status == 429 and calls == ["POST"]
+    # Charge a distinct snapshot before the public response blocks the run.
+    # The rejected POST is not replayed, and no subsequent snapshot is started.
     await wrapped_create(dummy)
+    from tests.official.harness import PublicServiceBlocked
+    with pytest.raises(PublicServiceBlocked) as caught:
+        await wrapped_request(dummy, "POST", "https://usercontent.luckperms.net/post")
+    assert caught.value.http_status == 429 and response.released and calls == ["POST"]
     summary = await scope.summary()
     assert summary["used"] == 2 and summary["rate_limits"] == 1
     assert summary["python_public_posts"] == 1 and summary["snapshot_reservations"] == 1

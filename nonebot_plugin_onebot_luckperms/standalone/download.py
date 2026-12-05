@@ -2,7 +2,7 @@
 
 Only the index, selected manifest and selected gzip layer are requested. All
 three raw digests and the selected regular-file digest are independently checked.
-Transient GET failures use a shared, bounded read retry budget.
+Transient GET failures use shared request/attempt limits, with no total deadline.
 """
 from __future__ import annotations
 
@@ -189,13 +189,31 @@ async def _blob(session, url, pin, layer, *, token, budget):
             count, digest = 0, hashlib.sha256()
             # Every full-body retry truncates the invocation-owned unique temp;
             # never append/resume or reuse the partial digest state.
-            with layer.open("wb") as output:
+            try:
+                output = layer.open("wb")
+            except OSError as exc:
+                raise ArtifactError("artifact filesystem failure") from exc
+            primary_error = None
+            try:
                 async for chunk in response.content.iter_chunked(_CHUNK):
                     count += len(chunk)
                     if count > pin.compressed_size:
                         raise ArtifactError("layer size limit exceeded")
-                    output.write(chunk)
+                    try:
+                        output.write(chunk)
+                    except OSError as exc:
+                        # Local writes must never become a transport retry.
+                        raise ArtifactError("artifact filesystem failure") from exc
                     digest.update(chunk)
+            except BaseException as exc:
+                primary_error = exc
+                raise
+            finally:
+                try:
+                    output.close()
+                except OSError as exc:
+                    if primary_error is None:
+                        raise ArtifactError("artifact filesystem failure") from exc
             if count != pin.compressed_size or "sha256:" + digest.hexdigest() != pin.layer_digest:
                 raise ArtifactError("layer digest or size mismatch")
         finally:
@@ -335,7 +353,8 @@ async def _download(pin, destination, budget):
         os.close(jar_fd)
         jar_fd = -1
         async with aiohttp.ClientSession(auto_decompress=False, trust_env=False,
-                                         timeout=aiohttp.ClientTimeout(total=None)) as session:
+                                         timeout=aiohttp.ClientTimeout(total=None, connect=None,
+                                                                       sock_connect=None, sock_read=None)) as session:
             session._retry_connection = False
             raw = await _bytes(session, "https://ghcr.io/token?service=ghcr.io&scope=repository:" + pin.repository + ":pull", limit=64 * 1024, budget=budget)
             try:
@@ -367,6 +386,7 @@ async def _download(pin, destination, budget):
             await _blob(session, base + "/blobs/" + pin.layer_digest, pin, layer,
                         token=token, budget=budget)
             await _extract(layer, pin, jar)
+            await asyncio.sleep(0)
             os.replace(jar, destination)
     except ReadRetryExhausted as exc:
         raise ArtifactError(str(exc)) from None
@@ -389,12 +409,10 @@ async def _download(pin, destination, budget):
                         jar.unlink(missing_ok=True)
 
 
-async def download_artifact(pin: ArtifactPin, destination: Path, *, timeout: float = 120.0) -> Path:
+async def download_artifact(pin: ArtifactPin, destination: Path) -> Path:
     """Write a verified JAR atomically; preserve any previous destination on failure."""
     validate_pin(pin)
-    if not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
-        raise ValueError("artifact timeout must be within (0, 3600]")
     destination = Path(destination)
-    budget = ReadRetryBudgetAsync(timeout=timeout)
-    await asyncio.wait_for(_download(pin, destination, budget), timeout=budget.remaining)
+    budget = ReadRetryBudgetAsync(timeout=None)
+    await _download(pin, destination, budget)
     return destination

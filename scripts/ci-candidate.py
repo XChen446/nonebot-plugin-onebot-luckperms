@@ -114,9 +114,14 @@ def discover_latest():
     """Resolve official metadata anew on every run; no latest-compatible alias."""
     async def run():
         import aiohttp
+        # Candidate discovery/preparation is download IO, not the independent
+        # bounded readonly check-upstream feature. Never inherit its probe budget.
+        u = upstream()
+        budget = u.ReadRetryBudgetAsync(timeout=None)
         async with aiohttp.ClientSession(trust_env=False, auto_decompress=False,
-                timeout=aiohttp.ClientTimeout(total=30, connect=10), cookie_jar=aiohttp.DummyCookieJar()) as session:
-            return await asyncio.wait_for(_discover(upstream().Transport(session)), 180)
+                timeout=aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None),
+                cookie_jar=aiohttp.DummyCookieJar()) as session:
+            return await _discover(u.Transport(session, budget=budget))
     return asyncio.run(run())
 
 
@@ -126,7 +131,7 @@ def _copy_candidate(snapshot, outer, libs, executor):
     try:
         info = json.loads(executor(["docker", "image", "inspect", image]))[0]
     except RuntimeError:
-        executor(["docker", "pull", "--platform", "linux/amd64", image], timeout=600)
+        executor(["docker", "pull", "--platform", "linux/amd64", image], timeout=None)
         info = json.loads(executor(["docker", "image", "inspect", image]))[0]
     # Docker classic store IDs are config digests; containerd image-store IDs
     # can be index digests. In the latter case independently match config's
@@ -322,7 +327,7 @@ def validate_worker_candidate(path):
 
 @contextmanager
 def activate_candidate(manifest, prepared, fresh_bridge):
-    """Worker-only context; restores both seams on exit, no production registry edit.
+    """Worker-only context; restores all resolver/loader seams on exit, no production registry edit.
 
     Parent copies candidate.json into .ci-runtime-owner root and sets
     OBLP_CI_CANDIDATE_SHA256 to its SHA256 along with existing worker root/token.
@@ -346,16 +351,16 @@ def activate_candidate(manifest, prepared, fresh_bridge):
         if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
             raise ValueError("Fresh candidate Jar does not match parent-attested build")
         helper.validate_jar(raw)
-    local = LocalBridge(path, sha, size)
+    approved_local = LocalBridge(path, sha, size)
     resolver, loader = runtime.resolve_version, runtime.ensure_bridge_resource
     version_resolver = versions.resolve_version
     # Only this marked CI exact candidate is approved here, never production pins.
     versions.resolve_version = lambda selected: spec if selected == spec.version else version_resolver(selected)
     runtime.resolve_version = lambda selected: spec if selected == spec.version else resolver(selected)
-    async def ensure_bridge_resource(selected, cache_dir, timeout=240):
-        if selected != spec.version:
-            raise ValueError("Candidate bridge requires exact attested version")
-        return await loader(selected, cache_dir, timeout=timeout, local=local)
+    async def ensure_bridge_resource(selected, cache_dir, *, local=None):
+        if selected != spec.version or local is not None and local != approved_local:
+            raise ValueError("Candidate bridge requires exact attested version and receipt")
+        return await loader(selected, cache_dir, local=approved_local)
     runtime.ensure_bridge_resource = ensure_bridge_resource
     try:
         yield spec

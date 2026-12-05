@@ -35,14 +35,24 @@ def test_defaults_and_child_env(monkeypatch, tmp_path):
     assert env["HOME"] == str(tmp_path) and env["OBLP_STRESS_ALLOW_WRITES"] == "1"
 
 
-async def test_bounded_admission_pacing_no_unbounded_queue():
-    meter = stress.Meter(12, time.monotonic() + 1)
+async def test_bounded_admission_pacing_no_unbounded_queue(monkeypatch):
+    # Cooperative fake clock avoids Windows short-sleep rounding at deadline.
+    clock = [100.0]
+    real_sleep = asyncio.sleep
+    async def sleep(delay):
+        clock[0] += delay
+        await real_sleep(0)
+    monkeypatch.setattr(stress, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(stress, "asyncio", SimpleNamespace(
+        sleep=sleep, Lock=asyncio.Lock, gather=asyncio.gather,
+        wait_for=asyncio.wait_for, CancelledError=asyncio.CancelledError, TimeoutError=asyncio.TimeoutError))
+    meter = stress.Meter(12)
     active = peak = 0
     async def request():
         nonlocal active, peak
         active += 1
         peak = max(peak, active)
-        await asyncio.sleep(.004)
+        await real_sleep(0)
         active -= 1
     elapsed = await stress.pressure(meter, [("fake_health", request)], .06, 3, reserve=2)
     assert 1 <= meter.count == meter.success <= 10 and meter.errors == 0
@@ -79,7 +89,7 @@ async def test_unknown_write_and_429_stop_without_retry(kind):
     assert meter.stop_reason and meter.count == 1
 
 
-@pytest.mark.parametrize("corrupt", [False, True, "startup"])
+@pytest.mark.parametrize("corrupt", [False, True, "startup", "slow_provision"])
 async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_path, corrupt):
     from nonebot_plugin_onebot_luckperms.backend import client as clients
     from nonebot_plugin_onebot_luckperms.backend.models import PermissionDecision
@@ -87,6 +97,15 @@ async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_pa
     from nonebot_plugin_onebot_luckperms.standalone import runtime
     nodes = {}
     owned = []
+    offset = [100.0]
+    real_sleep = asyncio.sleep
+    async def sleep(delay):
+        offset[0] += delay
+        await real_sleep(0)
+    monkeypatch.setattr(stress, "time", SimpleNamespace(monotonic=lambda: offset[0]))
+    monkeypatch.setattr(stress, "asyncio", SimpleNamespace(
+        sleep=sleep, Lock=asyncio.Lock, gather=asyncio.gather,
+        wait_for=asyncio.wait_for, CancelledError=asyncio.CancelledError, TimeoutError=asyncio.TimeoutError))
     class FakeOwner:
         def __init__(self, *args, **kwargs):
             self.rest_url = self._rest_url = "http://127.0.0.1:1"
@@ -95,6 +114,9 @@ async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_pa
             self._process = SimpleNamespace(pid=None)
             owned.append(self)
         async def start(self):
+            assert meter.started is None and meter.deadline is None
+            if corrupt == "slow_provision":
+                offset[0] += 10000  # Slow downloads cannot consume pressure time.
             if corrupt == "startup":
                 raise runtime.ManagedStandaloneError("Managed data directory belongs to another version")
             return self
@@ -118,7 +140,7 @@ async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_pa
             nodes[subject] = [node for node in nodes[subject] if node not in removed]
         async def get_nodes(self, kind, subject):
             result = nodes.get(subject, [])
-            return result + result if corrupt else result
+            return result + result if corrupt is True else result
     class FakeBridge(FakeClient):
         async def health(self):
             return {"healthy": True, "luckPermsVersion": "5.5.93"}
@@ -136,7 +158,7 @@ async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_pa
     args = stress.parser().parse_args(['--version', '5.5.93'])
     args.duration = .02
     report = {}
-    meter = stress.Meter(45, time.monotonic() + 2)
+    meter = stress.Meter(45)
     if corrupt == "startup":
         with pytest.raises(runtime.ManagedStandaloneError):
             await stress.cycle(args, tmp_path, report, meter)
@@ -144,7 +166,7 @@ async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_pa
         assert report["primary_error_reason"] == "managed_version_marker_mismatch"
         assert report["finally_pid_reaped_ports_closed_lease_released"] == "PASS"
         return
-    if corrupt:
+    if corrupt is True:
         with pytest.raises(AssertionError):
             await stress.cycle(args, tmp_path, report, meter)
         assert owned[0].closed and "all_changed_nodes_final_oracle" not in report
@@ -155,6 +177,12 @@ async def test_permission_oracle_and_owned_cleanup_fake_only(monkeypatch, tmp_pa
     assert owned[0].closed and meter.count <= 45 and meter.errors == 0
     assert meter.operations["bridge_health"] > 0
     assert not any("editor" in label for label in meter.operations)
+    assert meter.started is None and meter.deadline is None
+    assert 0 < meter.measured_seconds < 2
+    if corrupt == "slow_provision":
+        assert report["provisioning_seconds"] >= 10000
+        assert 0 < report["pressure_seconds"] < 1
+        assert meter.summary(meter.measured_seconds)["throughput_requests_per_second"] < 100000
 
 
 def test_missing_authorization_fails_before_process(monkeypatch, tmp_path):
@@ -425,3 +453,46 @@ async def test_readiness_observation_preserves_authentication_and_failure(monkey
 
 def test_unknown_platform_resource_not_fabricated():
     assert stress.process_resources(-99999) == {"source": "not_available", "peak_rss_kib": None, "cpu": "not_available"}
+
+
+async def test_pressure_five_seconds_is_independent_of_slow_preparation(monkeypatch):
+    clock = [0.0]
+    timeouts = []
+    async def sleep(delay):
+        clock[0] += delay
+    async def wait_for(operation, timeout):
+        timeouts.append(timeout)
+        return await operation
+    monkeypatch.setattr(stress, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(stress, "asyncio", SimpleNamespace(
+        sleep=sleep, wait_for=wait_for, Lock=asyncio.Lock, gather=asyncio.gather,
+        CancelledError=asyncio.CancelledError))
+    meter = stress.Meter(100)
+    clock[0] = 10000  # Provisioning never arms a pressure deadline or stats clock.
+    assert meter.deadline is None and meter.started is None and meter.measured_seconds == 0
+    meter.start()  # Owner ready.
+    calls = []
+    async def operation():
+        calls.append(clock[0])
+        clock[0] += .1
+    elapsed = await stress.pressure(meter, [("fake_health", operation)], 5, 1, reserve=0)
+    meter.stop()
+    assert calls and max(calls) < 10005 and 5 <= elapsed <= 5.1
+    assert all(0 < timeout <= 5 for timeout in timeouts)
+    assert timeouts[0] == 5
+    assert meter.deadline is None and meter.started is None
+    assert 5 <= meter.measured_seconds <= 5.1
+    assert meter.summary(meter.measured_seconds)["throughput_requests_per_second"] == round(len(calls) / elapsed, 3)
+
+
+async def test_non_pressure_correctness_request_stays_five_second_bounded(monkeypatch):
+    recorded = []
+    async def wait_for(operation, timeout):
+        recorded.append(timeout)
+        return await operation
+    monkeypatch.setattr(stress, "asyncio", SimpleNamespace(wait_for=wait_for, CancelledError=asyncio.CancelledError))
+    async def operation():
+        return "fake result"
+    meter = stress.Meter(2)
+    assert await meter.call("fake_oracle", operation) == "fake result"
+    assert recorded == [5] and meter.deadline is None

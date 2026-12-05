@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock
 import pytest
 from tests.official.harness import (
     configuration, EntityLedger, MissingOfficialEnvironment,
-    UnsafeOfficialTarget, CleanupResidualError, PageSessionLease,
+    UnsafeOfficialTarget, CleanupResidualError, PageSessionLease, PublicServiceBlocked,
 )
 from nonebot_plugin_onebot_luckperms.backend import BackendHTTPError, PermissionNode
 from tests.official.builtin import builtin_preflight, ExactBootstrapClient
@@ -195,3 +195,35 @@ async def test_retained_session_cleanup_failure_is_not_success():
     with pytest.raises(RuntimeError):
         await lease.cleanup()
     assert not lease.cleaned
+
+
+@pytest.mark.parametrize('status,reason', [
+    (429, 'PUBLIC_RATE_LIMIT_429'), (502, 'PUBLIC_SERVICE_UNAVAILABLE'),
+    (503, 'PUBLIC_SERVICE_UNAVAILABLE'), (504, 'PUBLIC_SERVICE_UNAVAILABLE'),
+])
+def test_public_service_blocked_has_only_static_safe_status_evidence(status, reason):
+    error = PublicServiceBlocked(status)
+    assert type(error) is PublicServiceBlocked and isinstance(error, RuntimeError)
+    assert type(error).__module__ == 'tests.official.harness'
+    assert vars(error) == {'http_status': status, 'reason': reason}
+    assert error.evidence == {'reason': reason, 'http_status': status}
+    evidence = error.evidence
+    evidence['reason'] = 'private-payload'
+    assert error.evidence['reason'] == reason
+    assert error.args == ('Official public service blocked',)
+    assert str(error) == 'Official public service blocked'
+    assert not hasattr(error, 'unknown_outcome')
+
+
+class StatusIntSubclass(int):
+    pass
+
+
+@pytest.mark.parametrize('status', [True, False, 429.0, '429', None, 200, 401, 403, 404,
+                                    500, 501, 505, -1, StatusIntSubclass(503),
+                                    {'status': 503, 'body': 'private-payload'}])
+def test_public_service_blocked_constructor_rejects_nonexact_or_disallowed_status(status):
+    with pytest.raises(ValueError) as error:
+        PublicServiceBlocked(status)
+    assert str(error.value) == 'Invalid public service blocked status'
+    assert 'private' not in str(error.value)

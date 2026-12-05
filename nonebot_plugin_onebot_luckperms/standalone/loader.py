@@ -3,12 +3,14 @@
 Trust the fixed GitHub HTTPS API's asset digest, not wheel metadata or a cache
 sidecar. GitHub/repository maintainers can replace releases: this is an online
 GitHub authority, not an independently signed or package-pinned artifact.
+The fixed gh-proxy.org mirror is a byte transport only, never digest authority.
 No embedded bridge or official LuckPerms engine is read as a fallback.
 """
 from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from contextlib import contextmanager
 import hashlib
 from importlib import metadata
 import io
@@ -17,6 +19,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import tempfile
 from urllib.parse import urljoin, urlsplit
 import zipfile
@@ -27,10 +30,37 @@ _MAX_METADATA = 1024 * 1024
 _MAX_JAR = 8 * 1024 * 1024
 _ASSET_HOSTS = frozenset({"github.com", "release-assets.githubusercontent.com",
                           "objects.githubusercontent.com"})
+_MIRROR_HOSTS = frozenset({"gh-proxy.org", "gh-proxy.com"})
+_MIRROR = "https://gh-proxy.org/"
 
 
 class BridgeResourceError(RuntimeError):
     """Invalid release bridge; never includes response bodies or signed URLs."""
+
+
+class _BridgeFilesystemError(BridgeResourceError):
+    """Local I/O failures never retry a transport or select another byte source."""
+
+
+def _file_io(action, *args):
+    try:
+        return action(*args)
+    except OSError:
+        raise _BridgeFilesystemError("Bridge filesystem failure") from None
+
+
+@contextmanager
+def _output(fd):
+    output = os.fdopen(fd, "w+b")
+    try:
+        yield output
+    finally:
+        primary = sys.exc_info()[1]
+        try:
+            output.close()
+        except OSError:
+            if primary is None:
+                raise _BridgeFilesystemError("Bridge filesystem failure") from None
 
 
 @dataclass(frozen=True)
@@ -154,12 +184,33 @@ def _asset(raw, tag, filename):
         raise BridgeResourceError("Release metadata or required asset digest is invalid") from None
 
 
-def _url(url, *, asset):
+def _original_asset_url(url):
+    # Only the generated public Release asset is an entry point. CDN URLs and
+    # arbitrary API/proxy paths may not become initial byte sources.
+    from .versions import resolve_version
+    if not isinstance(url, str):
+        raise BridgeResourceError("Unapproved bridge asset entry point")
+    match = re.fullmatch(re.escape("https://github.com/" + _REPO)
+        + r"/releases/download/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+        + r"/editor-bridge-lp-([0-9]+\.[0-9]+\.[0-9]+)\.jar", url)
+    try:
+        if not match or resolve_version(match[4]).version != match[4]:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise BridgeResourceError("Unapproved bridge asset entry point") from None
+    return url
+
+
+def _url(url, *, asset, original=None):
     try:
         if not isinstance(url, str) or any(ord(c) < 33 or ord(c) == 127 for c in url) or "\\" in url:
             raise ValueError
         parsed = urlsplit(url)
         hosts = _ASSET_HOSTS if asset else {"api.github.com"}
+        if asset and parsed.netloc in _MIRROR_HOSTS:
+            if original is None or url != "https://" + parsed.netloc + "/" + original:
+                raise ValueError
+            hosts = _MIRROR_HOSTS
         if (parsed.scheme != "https" or parsed.netloc not in hosts or parsed.username is not None
                 or parsed.password is not None or parsed.port is not None or "#" in url):
             raise ValueError
@@ -168,13 +219,17 @@ def _url(url, *, asset):
         raise BridgeResourceError("Unapproved bridge download URL") from None
 
 
-async def _response(session, initial_url, operation, *, asset, token=None):
+async def _response(session, initial_url, operation, *, asset, token=None, original=None):
     from .retry import RETRY_STATUSES
     url = initial_url
+    if asset:
+        original = _original_asset_url(original if original is not None else initial_url)
+        if initial_url not in (original, _MIRROR + original):
+            raise BridgeResourceError("Unapproved bridge asset entry point")
     if not asset and not re.fullmatch(re.escape(_API) + r"/releases/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", url):
         raise BridgeResourceError("Unapproved bridge API path")
     for hop in range(4):
-        _url(url, asset=asset)
+        _url(url, asset=asset, original=original)
         headers = {"Accept-Encoding": "identity",
                    "Accept": "application/octet-stream" if asset else "application/vnd.github+json"}
         if not asset and token is not None:
@@ -194,7 +249,7 @@ async def _response(session, initial_url, operation, *, asset, token=None):
             if not asset or hop == 3 or not location:
                 raise BridgeResourceError("Bridge redirect rejected")
             # Validate before urljoin, which would otherwise strip control bytes.
-            _url(location, asset=True)
+            _url(location, asset=True, original=original)
             url = urljoin(url, location)
             continue
         if response.status != 200 or response.headers.get("Content-Encoding", "identity").lower() != "identity":
@@ -204,11 +259,11 @@ async def _response(session, initial_url, operation, *, asset, token=None):
     raise BridgeResourceError("Bridge redirect limit exceeded")
 
 
-async def _read(session, url, operation, *, limit, output=None, token=None):
+async def _read(session, url, operation, *, limit, output=None, token=None, original=None):
     from .retry import retryable_transport
     while True:
         try:
-            response = await _response(session, url, operation, asset=output is not None, token=token)
+            response = await _response(session, url, operation, asset=output is not None, token=token, original=original)
             try:
                 if response.content_length is not None and (response.content_length > limit
                         or output is not None and response.content_length != limit):
@@ -216,14 +271,14 @@ async def _read(session, url, operation, *, limit, output=None, token=None):
                 raw = bytearray()
                 # The invocation owns this exclusive temp; body retries truncate it.
                 if output is not None:
-                    output.seek(0)
-                    output.truncate()
+                    _file_io(output.seek, 0)
+                    _file_io(output.truncate)
                 async for chunk in response.content.iter_chunked(64 * 1024):
                     if len(raw) + len(chunk) > limit:
                         raise BridgeResourceError("Bridge response exceeds size limit")
                     raw.extend(chunk)
                     if output is not None:
-                        output.write(chunk)
+                        _file_io(output.write, chunk)
                 return bytes(raw)
             finally:
                 response.close()
@@ -282,7 +337,10 @@ async def _local_bytes(local):
 async def _ensure(version, cache_dir, operation, local, credentials):
     filename = "editor-bridge-lp-" + version + ".jar"
     if local is not None:
-        raw = await _local_bytes(local)
+        try:
+            raw = await _local_bytes(local)
+        except OSError:
+            raise _BridgeFilesystemError("Bridge filesystem failure") from None
         if raw is not None:
             return BridgeResource(filename, local.sha256, raw)
     if not credentials:
@@ -291,56 +349,80 @@ async def _ensure(version, cache_dir, operation, local, credentials):
     import aiohttp
     from .cache import (_async_lock, _ProcessLock, _sync_directory, _validate_cache_directory)
     async with aiohttp.ClientSession(auto_decompress=False, trust_env=False,
-            cookie_jar=aiohttp.DummyCookieJar(), timeout=aiohttp.ClientTimeout(total=None)) as session:
+            cookie_jar=aiohttp.DummyCookieJar(), timeout=aiohttp.ClientTimeout(
+                total=None, connect=None, sock_connect=None, sock_read=None)) as session:
         session._retry_connection = False
         raw = await _read(session, _API + "/releases/tags/" + tag, operation, limit=_MAX_METADATA, token=token)
         digest, size, url = _asset(raw, tag, filename)
         if local is not None and (digest != local.sha256 or size != local.size):
             raise BridgeResourceError("Release bridge does not match expected local source digest or size")
-        _validate_cache_directory(root)
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        _validate_cache_directory(root)
-        target = root / (digest + ".jar")
-        async with _async_lock(target):
-            async with _ProcessLock(root / (digest + ".lock")):
-                raw = await _cached(target, digest, size)
-                if raw is not None:
-                    return BridgeResource(filename, digest, raw)
-                fd, name = tempfile.mkstemp(prefix=".bridge-", dir=root)
-                attempt = Path(name)
-                try:
-                    with os.fdopen(fd, "w+b") as output:
-                        raw = await _read(session, url, operation, limit=size, output=output)
-                        if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
-                            raise BridgeResourceError("Release bridge digest or size mismatch")
-                        _validate_jar(raw)
-                        output.flush()
-                        os.fsync(output.fileno())
-                    if not operation.budget.remaining:
-                        from .retry import ReadRetryExhausted
-                        raise ReadRetryExhausted("read_deadline")
-                    os.replace(attempt, target)
-                    _sync_directory(root)
-                    return BridgeResource(filename, digest, raw)
-                finally:
-                    attempt.unlink(missing_ok=True)
+        try:
+            _validate_cache_directory(root)
+            root.mkdir(parents=True, exist_ok=True, mode=0o700)
+            _validate_cache_directory(root)
+            target = root / (digest + ".jar")
+            async with _async_lock(target):
+                async with _ProcessLock(root / (digest + ".lock")):
+                    raw = await _cached(target, digest, size)
+                    if raw is not None:
+                        return BridgeResource(filename, digest, raw)
+                    from .retry import ReadRetryExhausted
+                    # Each byte source has its own <=4 tries; metadata and both byte
+                    # operations share the <=32 wire-request budget and retry stats.
+                    for source in (_MIRROR + url, url):
+                        fd, name = tempfile.mkstemp(prefix=".bridge-", dir=root)
+                        attempt = Path(name)
+                        try:
+                            try:
+                                with _output(fd) as output:
+                                    raw = await _read(session, source, operation.budget.operation(),
+                                        limit=size, output=output, original=url)
+                                    if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
+                                        raise BridgeResourceError("Release bridge digest or size mismatch")
+                                    _validate_jar(raw)
+                                    _file_io(output.flush)
+                                    _file_io(os.fsync, output.fileno())
+                            except _BridgeFilesystemError:
+                                raise
+                            except (BridgeResourceError, ReadRetryExhausted,
+                                    aiohttp.ClientError, ConnectionResetError):
+                                if source == url:
+                                    raise
+                                # Failed mirror bytes never survive into the
+                                # official attempt, nor can they authorize it.
+                                continue
+                            # Honour pending cancellation before publishing verified bytes.
+                            await asyncio.sleep(0)
+                            os.replace(attempt, target)
+                            _sync_directory(root)
+                            return BridgeResource(filename, digest, raw)
+                        finally:
+                            primary = sys.exc_info()[1]
+                            try:
+                                attempt.unlink(missing_ok=True)
+                            except OSError:
+                                if primary is None:
+                                    raise _BridgeFilesystemError("Bridge filesystem failure") from None
+        except OSError:
+            raise _BridgeFilesystemError("Bridge filesystem failure") from None
 
 
-def _budget(timeout):
+def _budget():
     from .retry import ReadRetryBudgetAsync
-    return ReadRetryBudgetAsync(timeout=timeout, rate_limit_delays=(20, 40, 60), deadline_cap=600.0)
+    return ReadRetryBudgetAsync(rate_limit_delays=(20, 40, 60), timeout=None)
 
 
-async def ensure_bridge_resource(version: str, cache_dir: Path, *, timeout: float = 240.0,
+async def ensure_bridge_resource(version: str, cache_dir: Path, *,
                                  local: LocalBridge | None = None) -> BridgeResource:
     """Use a verified explicit local bridge, or the same fresh Release authority.
 
     Reject unsupported LP versions and invalid descriptors before I/O. Missing
     local files use Release with the descriptor's expected source digest/size;
     bad present files never fall back. Without a descriptor cache hits still
-    require fresh API metadata. All work shares <=4 transient attempts, <=32
-    GET calls and one deadline (default 240s, cap 600s). GitHub GET rate limits
-    wait 20/40/60s, or longer valid Retry-After values, never clipped to time left.
+    require fresh official API metadata. Try the exact gh-proxy.org wrapped
+    asset first; failed remote mirror bytes fall back to the fixed GitHub asset.
+    Metadata and each byte source get <=4 attempts, sharing <=32 GET calls but
+    no elapsed-time cap. GET rate limits wait 20/40/60s or valid Retry-After.
     """
     from .versions import resolve_version
     try:
@@ -353,7 +435,7 @@ async def ensure_bridge_resource(version: str, cache_dir: Path, *, timeout: floa
     from .download import ArtifactError
     from .retry import ReadRetryExhausted
     try:
-        budget = _budget(timeout)
+        budget = _budget()
         credentials = []  # Lazy read once, even if the session-open operation retries.
         return await budget.run(lambda op: _ensure(version, cache_dir, op, local, credentials))
     except ReadRetryExhausted as error:

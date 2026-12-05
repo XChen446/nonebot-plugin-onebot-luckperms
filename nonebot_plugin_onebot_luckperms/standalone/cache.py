@@ -166,7 +166,7 @@ def _sync_directory(path):
             os.close(fd)
 
 
-async def _ensure(pin, root, timeout):
+async def _ensure(pin, root):
     _validate_cache_directory(root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     _validate_cache_directory(root)
@@ -180,11 +180,12 @@ async def _ensure(pin, root, timeout):
             os.close(fd)
             attempt = Path(name)
             try:
-                await download_artifact(pin, attempt, timeout=timeout)
+                await download_artifact(pin, attempt)
                 if not await verify_cached_artifact(attempt, pin):
                     raise ArtifactError("downloaded cache artifact failed validation")
                 with _regular_open(attempt, writable=True) as file:
                     os.fsync(file.fileno())
+                await asyncio.sleep(0)
                 os.replace(attempt, target)
                 _sync_directory(root)
                 return target
@@ -192,9 +193,7 @@ async def _ensure(pin, root, timeout):
                 attempt.unlink(missing_ok=True)
 
 
-async def ensure_cached_artifact(pin: ArtifactPin, cache_dir: Path, *, timeout: float = 120.0) -> Path:
-    """Resolve only verified bytes, with one deadline including both lock waits."""
+async def ensure_cached_artifact(pin: ArtifactPin, cache_dir: Path) -> Path:
+    """Resolve verified bytes without a deadline; lock waits remain cancellable."""
     validate_pin(pin)
-    if not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
-        raise ValueError("artifact timeout must be within (0, 3600]")
-    return await asyncio.wait_for(_ensure(pin, Path(cache_dir), timeout), timeout=timeout)
+    return await _ensure(pin, Path(cache_dir))

@@ -1,4 +1,8 @@
-"""Fail-closed owned integration gate. LOCAL_E2E is nine tests, not full-project verification.
+"""Owned integration gate: hard errors fail; typed public availability is WARN.
+
+WARN is incomplete verification, never a pytest PASS. Formal release uses
+--require-complete to require all 28 actual passed calls and owned cleanup.
+LOCAL_E2E is nine tests, not full-project verification.
 
 FULL_EDITOR_E2E covers all 28 original tests; realtime coverage is session creation
 and typed denials, NOT browser trust/signature/socket E2E. Public uploads are a
@@ -22,6 +26,14 @@ import subprocess
 import sys
 import tempfile
 import time
+import warnings
+
+PUBLIC_REASONS = {429: "PUBLIC_RATE_LIMIT_429", 502: "PUBLIC_SERVICE_UNAVAILABLE",
+                  503: "PUBLIC_SERVICE_UNAVAILABLE", 504: "PUBLIC_SERVICE_UNAVAILABLE"}
+
+
+class PublicIntegrationWarning(RuntimeWarning):
+    """Incomplete public integration, never acceptance or a pytest pass."""
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
@@ -149,6 +161,9 @@ def install_public_pacing():
     async def paced_request(self, method, url, *args, **kwargs):
         parts = urlsplit(str(url))
         public = parts.scheme == "https" and parts.hostname == "usercontent.luckperms.net"
+        direct_post = (public and method.upper() == "POST" and parts.path == "/post"
+                       and parts.port in (None, 443) and parts.username is None
+                       and parts.password is None and not parts.query and not parts.fragment)
         remaining = None
         if public and method.upper() == "POST":
             remaining = await cooldown.reserve("python_public_posts")
@@ -164,6 +179,13 @@ def install_public_pacing():
             except BaseException:
                 response.release()
                 raise
+        # Only an observed response to the exact direct official POST is typed
+        # availability evidence, NOT no-write proof. Stop; never replay the POST.
+        # Timeout/reset is an unknown write; bridge 503 is not upstream proof.
+        if direct_post and type(response.status) is int and response.status in PUBLIC_REASONS:
+            response.release()
+            from tests.official.harness import PublicServiceBlocked
+            raise PublicServiceBlocked(response.status) from None
         return response
     create = EditorBridgeClient.create_session
     async def paced_create(self, *args, **kwargs):
@@ -173,6 +195,158 @@ def install_public_pacing():
     aiohttp.ClientSession._request = paced_request
     EditorBridgeClient.create_session = paced_create
     return observed
+
+
+def public_warning_entry(nodeid, value):
+    """Project only reviewed, typed public evidence; never parse exception text."""
+    if (not isinstance(nodeid, str) or nodeid not in COSTS or COSTS[nodeid] <= 0 or not isinstance(value, dict)
+            or set(value) != {"reason", "http_status"}
+            or type(value.get("http_status")) is not int
+            or value["http_status"] not in PUBLIC_REASONS
+            or value.get("reason") != PUBLIC_REASONS[value["http_status"]]):
+        return None
+    return {"nodeid": nodeid, "phase": "call", **value}
+
+
+def managed_public_warning(nodeid, result):
+    if (not isinstance(result, dict) or nodeid != MANAGED[2] or result.get("mode") != "editor"
+            or result.get("status") != "actualBlocked"
+            or result.get("error_type") != "PublicServiceBlocked"
+            or result.get("blocked_stage") != "proposal_upload"
+            or result.get("stage") != "behavior"
+            or result.get("finally_all_owned_resources_closed") != "PASS"
+            or result.get("cleanup_errors") != [] or result.get("reasons")
+            or type(result.get("retained_root_cleanup_pending")) is not int
+            or result["retained_root_cleanup_pending"] != 0
+            or not isinstance(result.get("cycles"), list) or len(result["cycles"]) != 1):
+        return None
+    for cycle in result.get("cycles", []):
+        if (not isinstance(cycle, dict) or cycle.get("status") != "actualBlocked"
+                or cycle.get("cleanup") != "PASS" or cycle.get("stages", {}).get("cleanup") != "PASS"
+                or any(state == "FAIL" and stage != "behavior"
+                       for stage, state in cycle.get("stages", {}).items())
+                or cycle.get("diagnostic", {}).get("cleanup_errors")
+                or cycle.get("diagnostic", {}).get("failure_class") not in (None, "PublicServiceBlocked")):
+            return None
+    entry = public_warning_entry(nodeid, result.get("public_warning"))
+    return entry if entry is not None and result.get("http_status") == entry["http_status"] else None
+
+
+def _node_list(value):
+    return (isinstance(value, list) and all(isinstance(n, str) for n in value)
+            and len(value) == len(set(value)))
+
+
+def _warning_claims(result, expected):
+    claims = result.get("public_warnings")
+    if not isinstance(claims, list) or not claims or result.get("failures") != []:
+        return False
+    nodes = []
+    for claim in claims:
+        if (not isinstance(claim, dict) or set(claim) != {"nodeid", "phase", "reason", "http_status"}
+                or claim.get("phase") != "call" or not isinstance(claim.get("nodeid"), str)
+                or claim.get("nodeid") not in expected):
+            return False
+        selected = public_warning_entry(claim["nodeid"], {k: claim[k] for k in ("reason", "http_status")})
+        if selected != claim:
+            return False
+        nodes.append(claim["nodeid"])
+    passed, unverified, not_run = (result.get(k) for k in ("passed", "unverified", "not_run"))
+    return (all(_node_list(v) for v in (passed, unverified, not_run))
+            and len(nodes) == len(set(nodes)) and set(unverified) == set(nodes)
+            and set(passed).isdisjoint(unverified) and set(not_run).isdisjoint(passed + unverified)
+            and set(passed + unverified + not_run) == set(expected))
+
+
+def is_public_warning_result(result):
+    """Data-only final WARN contract, usable without importing integration tests."""
+    if (not isinstance(result, dict) or result.get("status") != "WARN"
+            or result.get("collection_only") is not False
+            or result.get("private_directory_cleanup") != "PASS"
+            or result.get("cleanup_errors") or result.get("cleanup_error_type")
+            or result.get("error_type") or result.get("reasons")
+            or result.get("verified_complete") is not False
+            or not isinstance(result.get("scope"), str)):
+        return False
+    expected = result.get("expected_nodes")
+    scope = {"LOCAL_E2E": "local", "FULL_EDITOR_E2E": "full", "EDITOR-CORE": "editor-core",
+             "EDITOR-SAFETY": "editor-safety", "EDITOR-SECURITY": "editor-security"}.get(result.get("scope"))
+    if scope is None or not _node_list(expected):
+        return False
+    selection = [n for _, nodes in plan(scope)[0] for n in nodes]
+    if set(expected) != set(selection) or not _warning_claims(result, expected):
+        return False
+    phases = result.get("phases")
+    if not isinstance(phases, list) or not phases:
+        return False
+    claims, passed = [], []
+    planned = plan(scope)[0]
+    if len(phases) > len(planned):
+        return False
+    for index, phase_result in enumerate(phases):
+        nodes = planned[index][1]
+        if (not isinstance(phase_result, dict) or phase_result.get("owned_cleanup") != "PASS"
+                or phase_result.get("cleanup_errors") or phase_result.get("error_type") or phase_result.get("reasons")
+                or phase_result.get("failures") != [] or phase_result.get("collection_only") is not False
+                or not _node_list(phase_result.get("collected"))
+                or set(phase_result["collected"]) != set(nodes)):
+            return False
+        if phase_result.get("status") == "WARN":
+            if index != len(phases) - 1 or not _warning_claims(phase_result, nodes):
+                return False
+            for claim in phase_result["public_warnings"]:
+                if claim["nodeid"] == MANAGED[2]:
+                    managed = phase_result.get("managed_results", {})
+                    if not isinstance(managed, dict):
+                        return False
+                    validated = helper().sanitize_managed_result(managed.get(MANAGED[2]))
+                    if managed_public_warning(MANAGED[2], validated) != claim:
+                        return False
+            claims.extend(phase_result["public_warnings"])
+        elif phase_result.get("status") == "PASS":
+            if (not _node_list(phase_result.get("passed")) or set(phase_result["passed"]) != set(nodes)
+                    or phase_result.get("public_warnings", []) or phase_result.get("unverified", [])):
+                return False
+        else:
+            return False
+        passed.extend(phase_result["passed"])
+    return claims == result["public_warnings"] and passed == result["passed"]
+
+
+def integration_exit_code(result, require_complete=False):
+    if not isinstance(result, dict):
+        return 1
+    if result.get("status") == "WARN":
+        return 0 if not require_complete and is_public_warning_result(result) else 1
+    if result.get("status") == "COLLECTION_VERIFIED":
+        return 1 if require_complete else 0
+    if result.get("status") != "PASS":
+        return 1
+    # Compatibility for local fake-PASS unit fixtures; actual reports declare
+    # exact selectors and may not claim PASS with missing call counts.
+    expected = result.get("expected_nodes")
+    if expected is not None and (not _node_list(expected) or not _node_list(result.get("passed"))
+                                or set(expected) != set(result["passed"])):
+        return 1
+    if result.get("failures") or result.get("public_warnings") or result.get("error_type") or result.get("cleanup_errors"):
+        return 1
+    if require_complete:
+        phases = result.get("phases")
+        if (result.get("scope") != "FULL_EDITOR_E2E" or expected is None
+                or set(expected) != set(COSTS) or result.get("collection_only") is not False
+                or result.get("private_directory_cleanup") != "PASS"
+                or result.get("failures") != [] or not isinstance(phases, list) or len(phases) != 5):
+            return 1
+        for phase_result, (_, nodes) in zip(phases, plan("full")[0]):
+            if (not isinstance(phase_result, dict) or phase_result.get("status") != "PASS"
+                    or phase_result.get("owned_cleanup") != "PASS"
+                    or phase_result.get("failures") != [] or phase_result.get("cleanup_errors")
+                    or phase_result.get("error_type") or phase_result.get("public_warnings")
+                    or phase_result.get("collection_only") is not False
+                    or not _node_list(phase_result.get("passed")) or set(phase_result["passed"]) != set(nodes)
+                    or not _node_list(phase_result.get("collected")) or set(phase_result["collected"]) != set(nodes)):
+                return 1
+    return 0
 
 
 class ExactGate:
@@ -185,6 +359,28 @@ class ExactGate:
         self.failure_evidence = []
         self.managed_results = {}
         self.managed_helper = helper()
+        self.typedblock_call = {}
+        self.public_warnings = []
+        self.unverified = set()
+        self.hard_failed = set()
+        # Keep plan/CLI imports independent of pytest; only workers create gates.
+        import pytest
+        pytest.hookimpl(hookwrapper=True)(type(self).pytest_runtest_makereport)
+
+    def pytest_runtest_makereport(self, item, call):
+        outcome = yield
+        report = outcome.get_result()
+        if (item.nodeid not in self.nodes or call.when != "call" or call.excinfo is None
+                or not report.failed or hasattr(report, "wasxfail")):
+            return
+        from tests.official.harness import PublicServiceBlocked
+        error = call.excinfo.value
+        if type(error) is PublicServiceBlocked:
+            entry = public_warning_entry(item.nodeid, error.evidence)
+            if entry is not None:
+                self.typedblock_call[item.nodeid] = entry
+                report.user_properties.append(("public_service_warning", error.evidence))
+        # The actual pytest outcome is deliberately still FAILED (-x stops).
 
     def owned_cleanup(self, collect=False):
         if collect:
@@ -226,10 +422,33 @@ class ExactGate:
                 if previous is not None and previous != managed:
                     managed = self.managed_helper.sanitize_managed_result(None)
                 self.managed_results[report.nodeid] = managed
-                if managed["status"] != "PASS":
-                    self.failed = True
-        if report.failed or report.skipped or hasattr(report, "wasxfail"):
+        claim = None
+        if (report.nodeid in self.nodes and report.when == "call" and report.failed
+                and not report.skipped and not hasattr(report, "wasxfail")):
+            claim = managed_public_warning(report.nodeid, self.managed_results.get(report.nodeid, {}))
+            if claim is None and report.nodeid not in MANAGED:
+                properties = [value for key, value in getattr(report, "user_properties", ())
+                              if key == "public_service_warning"]
+                if len(properties) == 1:
+                    selected = public_warning_entry(report.nodeid, properties[0])
+                    if selected is not None and self.typedblock_call.get(report.nodeid) == selected:
+                        claim = selected
+        if claim is not None:
+            if report.nodeid not in self.unverified:
+                self.public_warnings.append(claim)
+                self.unverified.add(report.nodeid)
+            return
+        if (report.failed or report.skipped or hasattr(report, "wasxfail")
+                or managed is not None and managed["status"] != "PASS"
+                and managed_public_warning(report.nodeid, managed) is None):
             self.failed = True
+            self.hard_failed.add(report.nodeid)
+            if not report.failed and not report.skipped and not hasattr(report, "wasxfail"):
+                self.failure_evidence.append({"nodeid": report.nodeid, "phase": report.when,
+                                              "reason": "MANAGED_EVIDENCE_MISSING_OR_INVALID"})
+        if report.skipped or hasattr(report, "wasxfail"):
+            self.failure_evidence.append({"nodeid": report.nodeid, "phase": report.when,
+                                          "reason": "SKIP_OR_XFAIL_NOT_ACCEPTANCE"})
         if report.failed and report.nodeid in MANAGED:
             managed = self.managed_results.get(report.nodeid, {})
             stage = managed.get("stage")
@@ -282,13 +501,23 @@ def pytest_worker(nodes, collect=False):
         gate.pytest_sessionfinish = lambda session, exitstatus: None
     arguments += [str(ROOT / n.split("::")[0]) + "::" + n.split("::", 1)[1] for n in nodes]
     code = pytest.main(arguments, plugins=[gate])
-    result = {"status": "PASS" if code == 0 else "INFRA_FAILURE" if gate.infrastructure_failure else "FAIL", "collected": sorted(gate.collected),
-              "passed": sorted(gate.passed), "failures": gate.failure_evidence,
-              "observed_python_only": observed, "collection_only": collect,
-              "managed_results": gate.managed_results,
-              "owned_cleanup": gate.owned_cleanup(collect)}
+    warning_only = (not collect and code == pytest.ExitCode.TESTS_FAILED and not gate.failed
+                    and not gate.failure_evidence and bool(gate.public_warnings)
+                    and gate.collected == gate.nodes and gate.passed.isdisjoint(gate.unverified)
+                    and all(gate.managed_results.get(node, {}).get("status") == "PASS"
+                            or managed_public_warning(node, gate.managed_results.get(node, {})) is not None
+                            for node in gate.nodes.intersection(MANAGED)))
+    result = {"status": "WARN" if warning_only else "PASS" if code == 0 else "INFRA_FAILURE" if gate.infrastructure_failure else "FAIL",
+               "expected_nodes": list(nodes), "collected": sorted(gate.collected),
+               "passed": sorted(gate.passed), "failures": gate.failure_evidence,
+               "public_warnings": gate.public_warnings, "unverified": sorted(gate.unverified),
+               "not_run": sorted(gate.nodes - gate.passed - gate.unverified - gate.hard_failed),
+               "observed_python_only": observed, "collection_only": collect,
+               "managed_results": gate.managed_results,
+               "owned_cleanup": gate.owned_cleanup(collect)}
     print(PREFIX + json.dumps(result))
-    return int(code)
+    # Pytest remains FAILED and stopped at -x. Parent cleanup gates final WARN.
+    return 0 if warning_only else int(code)
 
 
 async def phase(directory, kind, nodes, collect=False):
@@ -336,7 +565,7 @@ async def phase(directory, kind, nodes, collect=False):
                 oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=3),
                 data_dir=directory / "owned", cache_dir=directory / "artifacts")
             current_stage = "startup"
-            await asyncio.wait_for(service.start(), 450)
+            await service.start()  # Download provisioning has no outer deadline.
             current_stage = "behavior"
             assert service.rest_url == "http://127.0.0.1:18080"
             assert service.bridge_url == "http://127.0.0.1:18081"
@@ -361,7 +590,7 @@ async def phase(directory, kind, nodes, collect=False):
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
         # Never cancel/kill the worker while it may own a JVM. Cancellation stops
         # new public admission, retains the observer and waits for original
-        # bounded worker cleanup before closing service/removing private roots.
+        # owned worker cleanup before closing service/removing private roots.
         observer = asyncio.create_task(process.communicate())
         try:
             stdout, stderr = await asyncio.shield(observer)
@@ -390,7 +619,13 @@ async def phase(directory, kind, nodes, collect=False):
             result = {"status": "INFRA_FAILURE", "error_type": "MissingStructuredWorkerEvidence", "passed": []}
             return result
         result = json.loads(lines[0])
-        if process.returncode != 0 and result["status"] == "PASS":
+        if not isinstance(result, dict):
+            raise ValueError("Invalid structured worker evidence")
+        if result.get("status") == "WARN" and (collect
+                or not _node_list(result.get("collected")) or set(result["collected"]) != set(nodes)
+                or not _warning_claims(result, nodes)):
+            result["status"] = "INFRA_FAILURE"
+        if process.returncode != 0 and result["status"] in {"PASS", "WARN"}:
             result["status"] = "INFRA_FAILURE"
         return result
     except BaseException as error:
@@ -443,10 +678,13 @@ async def phase(directory, kind, nodes, collect=False):
 
 async def execute(scope, budget, collect=False, bridge_env=None):
     phases, reservation = plan(scope, budget)
+    expected = [node for _, nodes in phases for node in nodes]
     report = {"status": "NOT_RUN", "scope": "LOCAL_E2E" if scope == "local" else
               "FULL_EDITOR_E2E" if scope == "full" else scope.upper(),
               "version": VERSION, "profile": "lp-5.5.93", "public_upload_upper_bound": reservation,
-              "public_budget": budget, "collection_only": collect, "phases": [], "passed": []}
+              "public_budget": budget, "collection_only": collect, "phases": [], "passed": [],
+              "expected_nodes": expected, "public_warnings": [], "unverified": [],
+              "not_run": list(expected), "failures": [], "verified_complete": False}
     home = helper().cache_home()
     home.mkdir(parents=True, exist_ok=True)
     # Deliberately outside TemporaryDirectory: cleanup/cancellation does not
@@ -460,7 +698,9 @@ async def execute(scope, budget, collect=False, bridge_env=None):
             os.environ.clear()
             os.environ.update(previous_env)
             try:
-                return super().__exit__(*args)
+                outcome = super().__exit__(*args)
+                report["private_directory_cleanup"] = "PASS"
+                return outcome
             except BaseException as error:
                 report.update(status="INFRA_FAILURE", private_directory_cleanup="UNCONFIRMED",
                               cleanup_error_type=type(error).__name__)
@@ -488,16 +728,28 @@ async def execute(scope, budget, collect=False, bridge_env=None):
                 result = {"status": "INFRA_FAILURE", "error_type": type(error).__name__,
                           "passed": [], "owned_cleanup": "UNCONFIRMED"}
             report["phases"].append(result)
-            report["passed"] += result["passed"]
+            report["passed"] += result.get("passed", [])
+            report["public_warnings"] += result.get("public_warnings", [])
+            report["unverified"] += result.get("unverified", [])
+            report["failures"] += result.get("failures", [])
             report["public_attempt_budget"] = await public_scope.summary()
             if result["status"] != "PASS":
                 report["status"] = result["status"]
-                os.chdir(previous_cwd)
-                return report
+                break  # do not return before the actual private-directory cleanup
         os.chdir(previous_cwd)
+    hard_failed = {item["nodeid"] for item in report["failures"] if "nodeid" in item}
+    report["not_run"] = [node for node in expected if node not in
+                         set(report["passed"] + report["unverified"]) | hard_failed]
     if report["status"] == "NOT_RUN":
         report["status"] = "COLLECTION_VERIFIED" if collect else "PASS"
-        report["private_directory_cleanup"] = "PASS"
+    if report["status"] == "PASS" and (not collect and set(report["passed"]) != set(expected)
+            or report["failures"] or report["public_warnings"]
+            or not collect and any(p.get("owned_cleanup") != "PASS" for p in report["phases"])):
+        report["status"] = "INFRA_FAILURE"
+    if report["status"] == "WARN" and not is_public_warning_result(report):
+        report["status"] = "INFRA_FAILURE"
+    report["verified_complete"] = (report["status"] == "PASS" and not collect
+                                    and set(report["passed"]) == set(COSTS))
     return report
 
 
@@ -507,6 +759,8 @@ def main():
     parser.add_argument("--public-budget", type=int, default=MAX_PUBLIC_BUDGET)
     parser.add_argument("--report", type=Path, default=Path("required-integration-report.json"))
     parser.add_argument("--collect-only", action="store_true")
+    parser.add_argument("--require-complete", action="store_true",
+                        help="Release policy: require all 28 actual passed calls, not WARN or partial selection")
     parser.add_argument("--bridge-build", type=Path, help="Explicit checked source bridge-build.json; never package or production loader config")
     parser.add_argument("--pytest-worker", help=argparse.SUPPRESS)
     parser.add_argument("--worker", choices=("unknown", "lifecycle", "editor"), help=argparse.SUPPRESS)
@@ -538,8 +792,16 @@ def main():
     except BaseException as error:
         result = {"status": "INFRA_FAILURE", "scope": args.scope, "error_type": type(error).__name__, "passed": []}
     output.write_text(json.dumps(result, indent=2), encoding="utf-8")
-    print(PREFIX + json.dumps(result))
-    return 0 if result["status"] in {"PASS", "COLLECTION_VERIFIED"} else 1
+    print(PREFIX + json.dumps(result), flush=True)
+    if is_public_warning_result(result):
+        reasons = sorted({entry["reason"] for entry in result["public_warnings"]})
+        message = ("Public integration WARN: " + str(len(result["unverified"]))
+                   + " unverified, " + str(len(result["not_run"])) + " not run; " + ", ".join(reasons))
+        if os.environ.get("GITHUB_ACTIONS", "").lower() == "true":
+            print("::warning::" + message, flush=True)
+        # -Werror naturally fails the process, but the written evidence stays WARN.
+        warnings.warn(message, PublicIntegrationWarning, stacklevel=2)
+    return integration_exit_code(result, args.require_complete)
 
 
 if __name__ == "__main__":

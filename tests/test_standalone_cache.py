@@ -82,9 +82,10 @@ async def test_cancel_attempt_only_and_release_locks(monkeypatch, tmp_path):
     monkeypatch.setattr(cache, "download_artifact", stuck)
     task = asyncio.create_task(cache.ensure_cached_artifact(pin, tmp_path))
     await entered.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    task.cancel("user cancelled held cache lock")
+    with pytest.raises(asyncio.CancelledError) as error:
         await task
+    assert error.value.args == ("user cancelled held cache lock",)
     assert unrelated.read_bytes() == b"other"
     assert list(tmp_path.glob(".attempt-*")) == [unrelated]
     async def valid(pin, path, **kwargs):
@@ -93,21 +94,43 @@ async def test_cancel_attempt_only_and_release_locks(monkeypatch, tmp_path):
     assert (await cache.ensure_cached_artifact(pin, tmp_path)).read_bytes() == JAR
 
 
-async def test_async_lock_wait_deadline(monkeypatch, tmp_path):
+async def test_async_lock_wait_no_timer_cancel_then_success(monkeypatch, tmp_path):
     pin, *_ = artifact()
     target = tmp_path / (pin.sha256 + ".jar")
     lock = cache._async_lock(target)
+    calls = []
+    async def download(pin, path):
+        calls.append(path)
+        path.write_bytes(JAR)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("cache lock waits must not create a timeout wrapper")
+    monkeypatch.setattr(cache, "download_artifact", download)
+    monkeypatch.setattr(cache.asyncio, "wait_for", forbidden)
     async with lock:
-        with pytest.raises(asyncio.TimeoutError):
-            await cache.ensure_cached_artifact(pin, tmp_path, timeout=0.01)
+        waiter = asyncio.create_task(cache.ensure_cached_artifact(pin, tmp_path))
+        await asyncio.sleep(0.02)
+        assert not waiter.done() and not calls
+        waiter.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        assert lock.locked()  # Cancelling a waiter must not release the holder.
     assert not list(tmp_path.glob(".attempt-*"))
+    assert (await cache.ensure_cached_artifact(pin, tmp_path)).read_bytes() == JAR
+    assert len(calls) == 1 and not lock.locked()
 
 
 async def test_process_lock_wait_cancel_and_release(tmp_path):
     lockpath = tmp_path / "artifact.lock"
     async with cache._ProcessLock(lockpath):
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(cache._ProcessLock(lockpath).__aenter__(), 0.08)
+        contender = cache._ProcessLock(lockpath)
+        waiter = asyncio.create_task(contender.__aenter__())
+        await asyncio.sleep(0.08)
+        assert not waiter.done()
+        waiter.cancel("user cancelled process lock wait")
+        with pytest.raises(asyncio.CancelledError) as error:
+            await waiter
+        assert error.value.args == ("user cancelled process lock wait",)
+        assert contender.file is None and not contender.locked
     async with cache._ProcessLock(lockpath):
         pass
     assert lockpath.exists()
@@ -125,8 +148,15 @@ async def test_empty_lock_initialization_race(monkeypatch, tmp_path):
             return SimpleNamespace(st_mode=info.st_mode, st_dev=info.st_dev,
                                    st_ino=info.st_ino, st_size=0)
         monkeypatch.setattr(cache.os, "fstat", stale_size)
-        with pytest.raises(asyncio.TimeoutError):
-            await asyncio.wait_for(cache._ProcessLock(lockpath).__aenter__(), 0.08)
+        contender = cache._ProcessLock(lockpath)
+        waiter = asyncio.create_task(contender.__aenter__())
+        await asyncio.sleep(0.08)
+        assert not waiter.done()
+        waiter.cancel("user cancelled empty lock contender")
+        with pytest.raises(asyncio.CancelledError) as error:
+            await waiter
+        assert error.value.args == ("user cancelled empty lock contender",)
+        assert contender.file is None and not contender.locked
 
 
 async def test_symlink_cache_not_trusted(monkeypatch, tmp_path):
@@ -230,7 +260,7 @@ async def download(pin, path, **kwargs):
     await asyncio.sleep(0.15)
     path.write_bytes(body)
 cache.download_artifact = download
-asyncio.run(cache.ensure_cached_artifact(pin, root, timeout=10))
+asyncio.run(cache.ensure_cached_artifact(pin, root))
 '''
 
 
@@ -257,3 +287,62 @@ async def test_concurrent_processes_one_publish(tmp_path):
                 process.wait()
         for stream in streams:
             stream.close()
+
+
+async def test_cache_public_interface_has_no_timeout(tmp_path):
+    pin, *_ = artifact()
+    with pytest.raises(TypeError, match="timeout"):
+        await cache.ensure_cached_artifact(pin, tmp_path, timeout=240)
+    assert not list(tmp_path.iterdir())
+
+
+async def test_cache_default_waits_long_verification_without_timer(monkeypatch, tmp_path):
+    pin, *_ = artifact()
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+    async def download(pin, path):
+        calls.append(path)
+        entered.set()
+        await release.wait()
+        path.write_bytes(JAR)
+    async def forbidden(*args, **kwargs):
+        pytest.fail("cache default must not create a deadline")
+    monkeypatch.setattr(cache, "download_artifact", download)
+    monkeypatch.setattr(asyncio, "wait_for", forbidden)
+    task = asyncio.create_task(cache.ensure_cached_artifact(pin, tmp_path))
+    await entered.wait()
+    await asyncio.sleep(0.02)
+    assert not task.done()
+    release.set()
+    target = await task
+    assert target.read_bytes() == JAR and len(calls) == 1
+    assert not list(tmp_path.glob(".attempt-*"))
+
+
+async def test_cache_cancel_at_final_fsync_no_publish_releases_locks(monkeypatch, tmp_path):
+    pin, *_ = artifact()
+    target = tmp_path / (pin.sha256 + ".jar")
+    target.write_bytes(b"OLD")
+    unrelated = tmp_path / ".attempt-other-owner"
+    unrelated.write_bytes(b"OTHER")
+    async def download(pin, path):
+        path.write_bytes(JAR)
+    monkeypatch.setattr(cache, "download_artifact", download)
+    original_fsync = cache.os.fsync
+    synced = []
+    def cancel_at_fsync(fd):
+        original_fsync(fd)
+        synced.append(fd)
+        asyncio.current_task().cancel("keep")
+    monkeypatch.setattr(cache.os, "fsync", cancel_at_fsync)
+    task = asyncio.create_task(cache.ensure_cached_artifact(pin, tmp_path))
+    with pytest.raises(asyncio.CancelledError) as error:
+        await task
+    assert error.value.args == ("keep",) and len(synced) == 1
+    assert target.read_bytes() == b"OLD" and unrelated.read_bytes() == b"OTHER"
+    assert list(tmp_path.glob(".attempt-*")) == [unrelated]
+    assert not cache._async_lock(target).locked()
+    async with cache._ProcessLock(tmp_path / (pin.sha256 + ".lock")):
+        pass
+    monkeypatch.setattr(cache.os, "fsync", original_fsync)
+    assert (await cache.ensure_cached_artifact(pin, tmp_path)).read_bytes() == JAR

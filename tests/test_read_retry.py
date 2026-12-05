@@ -3,6 +3,8 @@ import asyncio
 import errno
 from email.utils import formatdate
 import importlib.util
+import math
+import socket
 from pathlib import Path
 import ssl
 
@@ -25,6 +27,8 @@ class Clock:
         self.sleeps.append(delay)
         self.now += delay
     def budget(self, **kwargs):
+        # Historical deadline cases model the explicit 120-second Probe policy.
+        kwargs.setdefault("timeout", 120)
         return ReadRetryBudgetAsync(clock=self, wall_clock=lambda: 1700000000,
                                     sleep=self.sleep, rng=lambda: 0, **kwargs)
 
@@ -356,7 +360,7 @@ async def test_transient_status_exhaustion_exact_four(status):
 async def test_body_filesystem_failure_not_retried(tmp_path):
     pin, _, _, layer = artifact()
     session = Session([Response(layer)])
-    with pytest.raises(OSError):
+    with pytest.raises(dl.ArtifactError, match="filesystem failure"):
         await dl._blob(session, "https://ghcr.io/blob", pin, tmp_path / "missing" / "temp",
                        token="secret", budget=Clock().budget())
     assert len(session.calls) == 1
@@ -401,12 +405,13 @@ async def test_past_valid_http_date_zero_delay():
     assert clock.sleeps == [0]
 
 
+@pytest.mark.parametrize("timeout", [None, 120])
 @pytest.mark.parametrize("cleanup_error", [ValueError("cleanup"), aiohttp.ClientPayloadError("cleanup")])
-async def test_cancel_child_cleanup_error_preserves_caller_cancel(cleanup_error):
+async def test_cancel_child_cleanup_error_preserves_caller_cancel(cleanup_error, timeout):
     entered = asyncio.Event()
     cleaned = asyncio.Event()
     calls = []
-    budget = Clock().budget()
+    budget = Clock().budget(timeout=timeout)
     async def action(operation):
         calls.append(operation)
         try:
@@ -424,12 +429,13 @@ async def test_cancel_child_cleanup_error_preserves_caller_cancel(cleanup_error)
     assert len(calls) == 1 and budget.retries == 0
 
 
+@pytest.mark.parametrize("timeout", [None, 120])
 @pytest.mark.parametrize("child_error", [ValueError("terminal"), aiohttp.ClientPayloadError("terminal")])
-async def test_same_tick_cancel_already_failed_child_retrieves_exception(child_error):
+async def test_same_tick_cancel_already_failed_child_retrieves_exception(child_error, timeout):
     loop = asyncio.get_running_loop()
     previous = loop.get_exception_handler()
     unhandled, children, calls = [], [], []
-    budget = Clock().budget()
+    budget = Clock().budget(timeout=timeout)
     caller = None
     async def action(operation):
         calls.append(operation)
@@ -553,3 +559,212 @@ async def test_opt_in_rate_cancel_drain_cleanup_error_retains_cancel():
     caller.cancel()
     with pytest.raises(asyncio.CancelledError): await caller
     assert cleaned.is_set() and budget.retries == 1
+
+
+@pytest.mark.parametrize("elapsed", [3601, 7 * 86400])
+async def test_default_budget_has_no_timer_or_clock_postcheck(monkeypatch, elapsed):
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    assert budget.deadline is None and budget.remaining == math.inf
+    original_wait = asyncio.wait
+    async def wait(tasks, **kwargs):
+        assert "timeout" not in kwargs
+        return await original_wait(tasks, **kwargs)
+    monkeypatch.setattr(asyncio, "wait", wait)
+    class Slow(Response):
+        async def iter_chunked(self, _):
+            clock.now = elapsed
+            yield b"done"
+    assert await dl._bytes(Session([Slow()]), "https://ghcr.io/token", budget=budget) == b"done"
+    assert budget.remaining == math.inf and budget.requests == 1
+    # No deadline means even remaining/request/run cannot read elapsed time.
+    budget.clock = lambda: pytest.fail("default download must not compare time")
+    assert budget.remaining == math.inf
+    assert await dl._bytes(Session([Response()]), "https://ghcr.io/token", budget=budget) == b"ok"
+
+
+async def test_default_retry_after_days_not_capped_and_schedule_opt_in():
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    session = Session([Response(status=429, headers={"Retry-After": "172800"}), Response()])
+    assert await dl._bytes(session, "https://ghcr.io/token", budget=budget) == b"ok"
+    assert clock.sleeps == [172800] and budget.deadline is None
+    scheduled = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rate_limit_delays=(20, 40, 60))
+    operation = scheduled.operation()
+    for status in (403, 429, 403):
+        await operation.retry(status=status)
+    assert clock.sleeps == [172800, 20, 40, 60] and scheduled.deadline is None
+
+
+_RESET_ERRORS = [
+    ConnectionResetError(errno.ECONNRESET, "reset"),
+    ConnectionAbortedError(errno.ECONNABORTED, "aborted"),
+    BrokenPipeError(errno.EPIPE, "broken pipe"),
+    OSError(errno.ECONNRESET, "reset"),
+    aiohttp.ClientConnectionResetError(),
+    aiohttp.ClientOSError(errno.ECONNRESET, "reset"),
+    aiohttp.ClientOSError(errno.ECONNABORTED, "aborted"),
+    aiohttp.ClientConnectorError(None, OSError(errno.ECONNRESET, "reset")),
+]
+_windows_reset = getattr(errno, "WSAECONNRESET", getattr(socket, "WSAECONNRESET", None))
+if _windows_reset is not None:
+    _RESET_ERRORS.extend([ConnectionResetError(_windows_reset, "windows reset"),
+                          aiohttp.ClientOSError(_windows_reset, "windows reset")])
+
+
+@pytest.mark.parametrize("error", _RESET_ERRORS)
+@pytest.mark.parametrize("phase", ["connect", "read"])
+@pytest.mark.parametrize("blob", [False, True])
+async def test_reset_retry_connect_read_whole_body_then_success(error, phase, blob, tmp_path):
+    pin, _, _, layer = artifact()
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    first = error if phase == "connect" else Response(layer[:5], error=error)
+    session = Session([first, Response(layer)])
+    if blob:
+        path = tmp_path / "layer"
+        path.write_bytes(b"stale much longer data" * 100)
+        await dl._blob(session, "https://ghcr.io/blob", pin, path, token=None, budget=budget)
+        assert path.read_bytes() == layer
+    else:
+        assert await dl._bytes(session, "https://ghcr.io/token", budget=budget) == layer
+    assert len(session.calls) == 2 and clock.sleeps == [1]
+    assert budget.stats == {"requests": 2, "retries": 1, "reasons": {"transport": 1}}
+    if phase == "read":
+        assert first.closed
+
+
+@pytest.mark.parametrize("phase", ["connect", "read"])
+@pytest.mark.parametrize("blob", [False, True])
+async def test_reset_exact_four_attempt_limit(phase, blob, tmp_path):
+    pin, _, _, layer = artifact()
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    responses = [ConnectionResetError(errno.ECONNRESET, "private exception payload")
+                 if phase == "connect" else Response(layer[:5], error=ConnectionResetError(errno.ECONNRESET, "private"))
+                 for _ in range(4)]
+    session = Session(responses)
+    with pytest.raises(ReadRetryExhausted, match="^read_attempt_budget$"):
+        if blob:
+            await dl._blob(session, "https://ghcr.io/blob", pin, tmp_path / "layer", token=None, budget=budget)
+        else:
+            await dl._bytes(session, "https://ghcr.io/token", budget=budget)
+    assert len(session.calls) == 4 and clock.sleeps == [1, 2, 4]
+    assert budget.stats == {"requests": 4, "retries": 3, "reasons": {"transport": 3}}
+    if phase == "read":
+        assert all(response.closed for response in responses)
+        if blob:
+            assert (tmp_path / "layer").read_bytes() == layer[:5]
+
+
+@pytest.mark.parametrize("wrapper", [lambda error: error,
+    lambda error: aiohttp.ClientConnectorError(None, error),
+    lambda error: aiohttp.ClientConnectorDNSError(None, error)])
+@pytest.mark.parametrize("code,retry", [(socket.EAI_AGAIN, True), (socket.EAI_NONAME, False)])
+async def test_dns_temporary_only_retry(wrapper, code, retry):
+    error = wrapper(socket.gaierror(code, "dns"))
+    assert retryable_transport(error) is retry
+    session = Session([error, Response()])
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    if retry:
+        assert await dl._bytes(session, "https://ghcr.io/token", budget=budget) == b"ok"
+        assert len(session.calls) == 2 and clock.sleeps == [1]
+    else:
+        with pytest.raises(type(error)):
+            await dl._bytes(session, "https://ghcr.io/token", budget=budget)
+        assert len(session.calls) == 1 and not clock.sleeps
+
+
+@pytest.mark.parametrize("code", [errno.EACCES, errno.ENOSPC, errno.EPIPE, errno.ECONNRESET])
+async def test_local_blob_write_oserror_never_retries(code, tmp_path):
+    pin, _, _, layer = artifact()
+    session = Session([Response(layer)])
+    class Output:
+        def write(self, _):
+            raise OSError(code, "local file, not the network")
+        def close(self):
+            pass
+    class Destination:
+        def open(self, _):
+            return Output()
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    with pytest.raises(dl.ArtifactError, match="^artifact filesystem failure$"):
+        await dl._blob(session, "https://ghcr.io/blob", pin, Destination(), token=None, budget=budget)
+    assert len(session.calls) == 1 and not clock.sleeps and budget.retries == 0
+
+
+async def test_default_active_read_after_days_cancel_message_and_drain():
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock)
+    class Stalled(Response):
+        async def iter_chunked(self, _):
+            clock.now = 14 * 86400
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+                yield b"not reached"
+            finally:
+                cleaned.set()
+    response = Stalled()
+    caller = asyncio.create_task(dl._bytes(Session([response]), "https://ghcr.io/token", budget=budget))
+    await entered.wait()
+    assert budget.remaining == math.inf and not caller.done()
+    caller.cancel("user stopped long download")
+    with pytest.raises(asyncio.CancelledError) as error:
+        await caller
+    assert error.value.args == ("user stopped long download",)
+    assert response.closed and cleaned.is_set() and budget.retries == 0
+
+
+@pytest.mark.parametrize("timeout", [None, 120])
+async def test_repeated_cancel_during_drain_preserves_first_cancel(timeout):
+    entered, cleanup, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    budget = ReadRetryBudgetAsync(timeout=timeout)
+    children = []
+    async def action(operation):
+        children.append(asyncio.current_task())
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            cleanup.set()
+            await release.wait()
+            raise ValueError("secondary cleanup error")
+    caller = asyncio.create_task(budget.run(action))
+    await entered.wait()
+    caller.cancel("first user cancellation")
+    await cleanup.wait()
+    caller.cancel("second cancellation")
+    release.set()
+    with pytest.raises(asyncio.CancelledError) as error:
+        await caller
+    assert error.value.args == ("first user cancellation",)
+    assert children[0].done() and children[0]._log_traceback is False
+    assert budget.retries == 0
+
+
+@pytest.mark.parametrize("primary", [ValueError("primary body failure"), None])
+async def test_blob_close_error_not_retryable_or_mask_primary(primary):
+    pin, _, _, layer = artifact()
+    session = Session([Response(layer, error=primary)])
+    class Output:
+        def write(self, _):
+            pass
+        def close(self):
+            raise OSError(errno.EPIPE, "local close")
+    class Destination:
+        def open(self, _):
+            return Output()
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    if primary is not None:
+        with pytest.raises(ValueError) as error:
+            await dl._blob(session, "https://ghcr.io/blob", pin, Destination(), token=None, budget=budget)
+        assert error.value is primary
+    else:
+        with pytest.raises(dl.ArtifactError, match="^artifact filesystem failure$"):
+            await dl._blob(session, "https://ghcr.io/blob", pin, Destination(), token=None, budget=budget)
+    assert len(session.calls) == 1 and not clock.sleeps and budget.retries == 0

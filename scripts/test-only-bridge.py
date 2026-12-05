@@ -167,14 +167,14 @@ def activate(version, env=None):
     from nonebot_plugin_onebot_luckperms.standalone import runtime
     from nonebot_plugin_onebot_luckperms.standalone.loader import LocalBridge
     item = obj["profiles"][version]
-    local = LocalBridge(path.parent / item["file"], item["sha256"], item["size"])
+    approved_local = LocalBridge(path.parent / item["file"], item["sha256"], item["size"])
     loader = runtime.ensure_bridge_resource
-    async def ensure_bridge_resource(selected, cache_dir, timeout=240):
-        if selected != version:
-            raise ValueError("Test bridge requires exact reviewed version")
-        return await loader(selected, cache_dir, timeout=timeout, local=local)
+    async def ensure_bridge_resource(selected, cache_dir, *, local=None):
+        if selected != version or local is not None and local != approved_local:
+            raise ValueError("Test bridge requires exact reviewed version and receipt")
+        return await loader(selected, cache_dir, local=approved_local)
     runtime.ensure_bridge_resource = ensure_bridge_resource
     try:
-        yield local
+        yield approved_local
     finally:
         runtime.ensure_bridge_resource = loader

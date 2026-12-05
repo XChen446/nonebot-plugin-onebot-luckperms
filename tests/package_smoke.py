@@ -61,6 +61,7 @@ def main():
     assert plugin.metadata.config is module.OBLPConfig
     from pydantic import ValidationError
     config = module.OBLPConfig()
+    assert not hasattr(config, "oblp_standalone_download_timeout")
     assert config.oblp_rest_url.startswith("http://127.0.0.1:")
     # Enable these exact assertions when the managed contract lands. Construct
     # and resolve only; never call the startup service even in managed mode.

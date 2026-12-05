@@ -419,13 +419,13 @@ async def test_runtime_missing_bridge_calls_same_loader_without_source_proof_fab
         monkeypatch.setenv("OBLP_CI_FRESH_BRIDGE_SIZE", "123")
         monkeypatch.setenv("OBLP_CI_SOURCE_SHA256", ci.test_bridge_helper().source_sha256())
     calls = []
-    async def download(selected, cache_dir, *, timeout, local):
+    async def download(selected, cache_dir, *, local=None):
         calls.append(local)
         assert selected == "5.5.93" and cache_dir == directory / "artifacts"
         raise loader.BridgeResourceError("fake Release asset missing")
     monkeypatch.setattr(runtime, "ensure_bridge_resource", download)
     async def start(self):
-        await runtime.ensure_bridge_resource("5.5.93", directory / "artifacts", timeout=240)
+        await runtime.ensure_bridge_resource("5.5.93", directory / "artifacts")
     async def close(self):
         pass
     monkeypatch.setattr(runtime.ManagedStandalone, "start", start)
@@ -475,3 +475,33 @@ async def test_existing_ci_build_filename_uses_real_loader_without_network(tmp_p
         local=LocalBridge(fresh, hashlib.sha256(raw).hexdigest(), len(raw)))
     assert resource.content == raw and resource.filename == "editor-bridge-lp-5.5.93.jar"
     assert not (tmp_path / "cache").exists()
+
+
+def test_runtime_worker_never_wraps_download_or_entire_runtime_in_deadline(tmp_path, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace
+    monkeypatch.setattr(ci, "validate_worker_root", lambda: tmp_path)
+    called = []
+    async def runtime(*args):
+        called.append(args[0])
+    monkeypatch.setattr(ci, "runtime_case", runtime)
+    monkeypatch.setattr(ci, "asyncio", SimpleNamespace(run=asyncio.run,
+        wait_for=lambda *a, **k: pytest.fail("runtime download wrapped in deadline")))
+    monkeypatch.setattr(ci, "safe_print", lambda _: None)
+    assert ci.worker("5.5.93", tmp_path, tmp_path / "result.json") == 0
+    assert called == ["5.5.93"]
+
+
+def test_official_docker_pull_has_no_total_download_timeout(tmp_path):
+    calls = []
+    pin = ci.versions_module().resolve_version("5.5.93").standalone
+    def executor(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[1:3] == ["image", "inspect"]:
+            if len(calls) == 1:
+                raise RuntimeError("not cached")
+            return json.dumps([{"Architecture": "arm64", "Os": "linux", "RepoDigests": [ci.image_reference(pin)]}])
+        assert argv[1] == "pull" and kwargs == {"timeout": None}
+    with pytest.raises(ValueError, match="linux/amd64"):
+        ci.copy_official(pin, tmp_path / "jar", None, executor)
+    assert [argv[1] for argv, _ in calls] == ["image", "pull", "image"]

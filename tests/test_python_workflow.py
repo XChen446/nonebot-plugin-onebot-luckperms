@@ -59,6 +59,7 @@ def test_publish_requires_current_run_validation_dependencies(job_id, required):
         assert job['uses'] == './.github/workflows/integration.yml'
         assert job['with']['ref'] == '${{ needs.verify.outputs.sha }}'
         assert job['with']['scope'] == 'full'
+        assert job['with']['require_complete'] is True
         assert job['with']['bridge_artifact_id'] == '${{ needs.build.outputs.bridge_artifact_id }}'
 
 

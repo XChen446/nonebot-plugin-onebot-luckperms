@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections.abc import Mapping
 import gzip
 import importlib.util
 import json
@@ -39,7 +40,7 @@ ERROR_TYPES = frozenset({"AssertionError", "RuntimeError", "ValueError", "TypeEr
     "BackendProtocolError", "BridgeError", "BridgeHTTPError", "BridgeProtocolError",
     "ClientError", "ClientConnectionError", "ClientConnectorError", "ClientPayloadError",
     "ServerDisconnectedError", "ServerTimeoutError", "CooldownStop", "ReadRetryExhausted",
-    "UnexpectedError", "InvalidManagedResult", "ObserverError"})
+    "UnexpectedError", "InvalidManagedResult", "ObserverError", "PublicServiceBlocked"})
 PASS_FIELDS = frozenset({"unknown_version_before_download_java_directory_io", "official_rest_bridge_profile",
     "permission_set_revoke_context_inheritance_raw_readback", "repeated_start_no_extra_process",
     "second_owned_cycle_no_extra_process", "shutdown_publication_clear_pid_reaped_ports_closed",
@@ -197,6 +198,36 @@ def _sanitize_managed_result(value):
             result["cycles"].append(selected)
     except (ValueError, TypeError, KeyError, AttributeError):
         return invalid
+    if "public_warning" in value:
+        warning = value["public_warning"]
+        if not isinstance(warning, Mapping) or set(warning) != {"reason", "http_status"}:
+            return invalid
+        http_status = warning["http_status"]
+        if type(http_status) is not int or http_status not in {429, 502, 503, 504}:
+            return invalid
+        reason = "PUBLIC_RATE_LIMIT_429" if http_status == 429 else "PUBLIC_SERVICE_UNAVAILABLE"
+        if type(warning["reason"]) is not str or warning["reason"] != reason:
+            return invalid
+        if (value["mode"] != "editor" or value["status"] != "actualBlocked"
+                or value.get("stage") != "behavior"
+                or value.get("blocked_stage") != "proposal_upload"
+                or value.get("error_type") != "PublicServiceBlocked"
+                or type(value.get("http_status")) is not int or value["http_status"] != http_status
+                or value.get("finally_all_owned_resources_closed") != "PASS"
+                or type(value.get("retained_root_cleanup_pending")) is not int
+                or value["retained_root_cleanup_pending"] != 0
+                or value.get("cleanup_errors", []) != []
+                or value.get("reasons") == ["DIAGNOSTIC_INVALID"]):
+            return invalid
+        # Non-vacuous owned cleanup: the editor allocated one actual owner.
+        cycles = value.get("cycles")
+        if (not isinstance(cycles, list) or len(cycles) != 1
+                or cycles[0].get("stage") != "behavior"
+                or cycles[0].get("cleanup") != "PASS"
+                or cycles[0].get("stages", {}).get("cleanup") != "PASS"
+                or cycles[0].get("status") != "actualBlocked"):
+            return invalid
+        result["public_warning"] = {"reason": reason, "http_status": http_status}
     return result
 
 
@@ -377,7 +408,7 @@ async def manual_editor(client, bridge, report):
     import aiohttp
     from nonebot_plugin_onebot_luckperms.backend import ContextSet, PermissionNode, QueryOptions
     from nonebot_plugin_onebot_luckperms.editor.bridge import BridgeError, BridgeHTTPError
-    from tests.official.harness import EntityLedger
+    from tests.official.harness import EntityLedger, PublicServiceBlocked
 
     ledger = EntityLedger()
     owner, target = ledger.user(), ledger.user()
@@ -401,10 +432,17 @@ async def manual_editor(client, bridge, report):
             async with wire.post("https://usercontent.luckperms.net/post", allow_redirects=False,
                                  data=gzip.compress(json.dumps(proposal).encode()),
                                  headers={"Content-Type": "application/json", "Content-Encoding": "gzip"}) as response:
-                if response.status not in {200, 201}:
-                    report.update(status="actualBlocked", blocked_stage=stage, http_status=response.status)
+                http_status = response.status
+                if type(http_status) is int and http_status in {429, 502, 503, 504}:
+                    # Do not read any public failure payload or raise until both
+                    # response and HTTP client have been released.
+                    pass
+                elif http_status not in {200, 201}:
                     raise RuntimeError("Official proposal upload unavailable")
-                code = (await response.json())["key"]
+                else:
+                    code = (await response.json())["key"]
+        if type(http_status) is int and http_status in {429, 502, 503, 504}:
+            raise PublicServiceBlocked(http_status)
         stage = "apply"
         result = await bridge.apply(session["sessionId"], code, owner, "900", ctx)
         assert result["status"] == "applied", "partial/unknown/no_changes is not acceptance"
@@ -419,6 +457,16 @@ async def manual_editor(client, bridge, report):
             raise AssertionError("Official manual apply replay was not rejected")
         report["manual_apply_readback_replay"] = "PASS"
         report["public_upload_budget"] = "one session snapshot + one proposal; no retries"
+    except PublicServiceBlocked as error:
+        # The canonical exact type is evidence only at our public proposal
+        # boundary, never during session creation, apply, or unknown writes.
+        if type(error) is PublicServiceBlocked and report.get("mode") == "editor" and stage == "proposal_upload":
+            report.update(status="actualBlocked", blocked_stage=stage,
+                          http_status=error.http_status, error_type="PublicServiceBlocked",
+                          public_warning=error.evidence)
+        else:
+            report.update(status="FAIL", blocked_stage=stage, error_type=safe_error_type(error))
+        raise
     except (aiohttp.ClientError, asyncio.TimeoutError, BridgeError) as error:
         # Only an actual transport/upstream failure is actualBlocked. A protocol
         # mismatch or 4xx authorization/conflict/replay failure remains FAIL.
@@ -440,7 +488,8 @@ async def real_cycle(root, directory, mode, report, spawns):
     report["stage"] = "provision"
     report["cycles"] = []
     java = os.environ.get("OBLP_MANAGED_TEST_JAVA", "java")
-    report["java_major"] = await check_java_version(java)
+    version_env = {key: value for key, value in os.environ.items() if key.upper() != "GH_TOKEN"}
+    report["java_major"] = await check_java_version(java, env=version_env)
     data = directory / "managed"
     warm_dependencies(data, report)
     cache = directory / "artifacts"
@@ -493,9 +542,9 @@ async def real_cycle(root, directory, mode, report, spawns):
     try:
         before = len(spawns)
         started = time.monotonic()
-        # Provisioning has two 120s download budgets before the independent
-        # 180s JVM readiness budget. Cleanup is awaited separately, not killed.
-        await asyncio.wait_for(root._init(), 450)
+        # Download provisioning has no total deadline. The real owner's JVM
+        # readiness and cleanup retain their independent bounded checks.
+        await root._init()
         service = root._service
         passed("provision")
         stage("startup")
@@ -533,9 +582,9 @@ async def real_cycle(root, directory, mode, report, spawns):
         passed("shutdown")
         current["status"] = "PASS"
         if mode == "lifecycle":
-            # Provisioning and readiness have independent budgets.
+            # Provisioning has no download deadline; readiness remains bounded.
             stage("restart")
-            await asyncio.wait_for(root._init(), 450)
+            await root._init()
             restarted = root._service
             passed("provision")
             passed("startup")
@@ -677,13 +726,13 @@ def worker(mode):
             audit_failed = True  # Payload-free failure evidence, not acceptance.
     sys.addaudithook(audit)
     try:
-        # Cooperative deadline: permits both provisioning/start cycles and
-        # always awaits owned cleanup. Not an unsafe hard kill of parent Python.
+        # Do not wrap provisioning/runtime in a total deadline. Real readiness,
+        # requests and owned cleanup remain bounded; CI job limits are external.
         # Unknown mode must not inspect bridge metadata or install any override.
         activation = nullcontext() if mode == "unknown" else bridge_helper().activate("5.5.93")
         with activation:
             coroutine = unknown_version(root, directory, report, spawns) if mode == "unknown" else real_cycle(root, directory, mode, report, spawns)
-            asyncio.run(asyncio.wait_for(coroutine, 1000))
+            asyncio.run(coroutine)
     except BaseException as error:
         if report["status"] != "actualBlocked":
             report["status"] = "FAIL"

@@ -297,3 +297,112 @@ def test_duplicate_json_and_descriptor_fail_closed():
         dl._object(b'{"schemaVersion":2,"schemaVersion":2}')
     with pytest.raises(dl.ArtifactError):
         dl._descriptor([{"digest": "x"}, {"digest": "x"}], "x", dl._LAYER_TYPES)
+
+
+@pytest.mark.parametrize("elapsed", [3601, 7 * 86400])
+async def test_default_full_large_download_no_elapsed_limit(monkeypatch, tmp_path, elapsed):
+    import asyncio
+    import math
+    from tests.test_read_retry import Clock, Response, Session
+    from nonebot_plugin_onebot_luckperms.standalone.retry import ReadRetryBudgetAsync
+    jar = bytes(range(256)) * 8192  # Multi-megabyte body, not elapsed-limited.
+    layer = archive([(MEMBER, jar, tarfile.REGTYPE)])
+    pin, index, manifest, _ = artifact(layer)
+    pin = replace(pin, sha256=hashlib.sha256(jar).hexdigest(), size=len(jar))
+    clock = Clock()
+    class Slow(Response):
+        async def iter_chunked(self, size):
+            for offset in range(0, len(layer), size):
+                clock.now += elapsed
+                yield layer[offset:offset + size]
+    session = Session([Response(b'{"token":"test"}'), Response(index), Response(manifest), Slow(layer)])
+    budgets = []
+    def budget(**kwargs):
+        assert kwargs == {"timeout": None}
+        result = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, **kwargs)
+        budgets.append(result)
+        return result
+    class Context:
+        async def __aenter__(self):
+            return session
+        async def __aexit__(self, *args):
+            pass
+    def context(**kwargs):
+        timeout = kwargs["timeout"]
+        assert timeout.total is timeout.connect is timeout.sock_connect is timeout.sock_read is None
+        return Context()
+    async def forbidden(*args, **kwargs):
+        pytest.fail("download must not wrap its operation in a timeout")
+    monkeypatch.setattr(dl.aiohttp, "ClientSession", context)
+    monkeypatch.setattr(dl, "ReadRetryBudgetAsync", budget)
+    monkeypatch.setattr(asyncio, "wait_for", forbidden)
+    target = tmp_path / "old.jar"
+    target.write_bytes(b"OLD")
+    assert await dl.download_artifact(pin, target) == target
+    assert target.read_bytes() == jar and list(tmp_path.iterdir()) == [target]
+    assert len(session.calls) == 4
+    assert clock.now >= elapsed and budgets[0].deadline is None and budgets[0].remaining == math.inf
+
+
+async def test_download_public_interface_has_no_timeout(tmp_path):
+    pin, *_ = artifact()
+    with pytest.raises(TypeError, match="timeout"):
+        await dl.download_artifact(pin, tmp_path / "out", timeout=240)
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("phase", ["connect", "read"])
+async def test_full_download_reset_exhaustion_preserves_old(monkeypatch, tmp_path, phase):
+    import errno
+    from tests.test_read_retry import Clock, Response, Session
+    from nonebot_plugin_onebot_luckperms.standalone.retry import ReadRetryBudgetAsync
+    pin, index, manifest, layer = artifact()
+    broken = [ConnectionResetError(errno.ECONNRESET, "reset") if phase == "connect"
+              else Response(layer[:5], error=ConnectionResetError(errno.ECONNRESET, "reset"))
+              for _ in range(4)]
+    session = Session([Response(b'{"token":"test"}'), Response(index), Response(manifest)] + broken)
+    class Context:
+        async def __aenter__(self):
+            return session
+        async def __aexit__(self, *args):
+            pass
+    monkeypatch.setattr(dl.aiohttp, "ClientSession", lambda **kwargs: Context())
+    clock = Clock()
+    budget = ReadRetryBudgetAsync(clock=clock, sleep=clock.sleep, rng=lambda: 0)
+    monkeypatch.setattr(dl, "ReadRetryBudgetAsync", lambda **kwargs: budget)
+    target = tmp_path / "old.jar"
+    target.write_bytes(b"OLD")
+    with pytest.raises(dl.ArtifactError, match="^read_attempt_budget$"):
+        await dl.download_artifact(pin, target)
+    assert target.read_bytes() == b"OLD" and list(tmp_path.iterdir()) == [target]
+    assert len(session.calls) == 7 and clock.sleeps == [1, 2, 4]
+
+
+async def test_cancel_at_final_fsync_does_not_publish(monkeypatch, tmp_path):
+    import asyncio
+    from tests.test_read_retry import Response, Session
+    pin, index, manifest, layer = artifact()
+    session = Session([Response(b'{"token":"test"}'), Response(index), Response(manifest), Response(layer)])
+    class Context:
+        async def __aenter__(self):
+            return session
+        async def __aexit__(self, *args):
+            pass
+    monkeypatch.setattr(dl.aiohttp, "ClientSession", lambda **kwargs: Context())
+    original_fsync = dl.os.fsync
+    synced = []
+    def cancel_at_fsync(fd):
+        original_fsync(fd)
+        synced.append(fd)
+        asyncio.current_task().cancel("keep")
+    monkeypatch.setattr(dl.os, "fsync", cancel_at_fsync)
+    target, unrelated = tmp_path / "old.jar", tmp_path / ".jar-unrelated"
+    target.write_bytes(b"OLD")
+    unrelated.write_bytes(b"OTHER")
+    task = asyncio.create_task(dl.download_artifact(pin, target))
+    with pytest.raises(asyncio.CancelledError) as error:
+        await task
+    assert error.value.args == ("keep",) and len(synced) == 1
+    assert target.read_bytes() == b"OLD" and unrelated.read_bytes() == b"OTHER"
+    assert sorted(path.name for path in tmp_path.iterdir()) == [".jar-unrelated", "old.jar"]
+    assert len(session.calls) == 4

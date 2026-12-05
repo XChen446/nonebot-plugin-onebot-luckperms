@@ -187,7 +187,7 @@ async def test_candidate_missing_bridge_uses_shared_loader_exact_scope_and_resto
     monkeypatch.setattr(ci, "read_candidate", lambda *a, **k: spec)
     resolver, version_resolver = runtime.resolve_version, versions.resolve_version
     calls = []
-    async def download(selected, cache_dir, *, timeout, local):
+    async def download(selected, cache_dir, *, local=None):
         calls.append(local)
         assert selected == "5.5.999" and versions.resolve_version(selected) is spec
         with pytest.raises(ValueError):
@@ -202,9 +202,92 @@ async def test_candidate_missing_bridge_uses_shared_loader_exact_scope_and_resto
     else:
         with ci.activate_candidate(manifest, tmp_path, fresh):
             with pytest.raises(loader.BridgeResourceError, match="Release asset absent"):
-                await runtime.ensure_bridge_resource("5.5.999", tmp_path, timeout=51)
+                await runtime.ensure_bridge_resource("5.5.999", tmp_path)
             with pytest.raises(ValueError, match="exact attested"):
                 await runtime.ensure_bridge_resource("5.5.93", tmp_path)
         assert len(calls) == 1 and calls[0].path == fresh and calls[0].size == 123
     assert runtime.ensure_bridge_resource is download
     assert runtime.resolve_version is resolver and versions.resolve_version is version_resolver
+
+
+def test_candidate_discovery_explicitly_has_no_probe_or_session_download_deadline(monkeypatch):
+    import aiohttp
+    from types import SimpleNamespace
+    seen = {}
+    class Session:
+        def __init__(self, **kwargs):
+            timeout = kwargs["timeout"]
+            assert all(getattr(timeout, key) is None for key in ("total", "connect", "sock_connect", "sock_read"))
+            assert kwargs["trust_env"] is False and kwargs["auto_decompress"] is False
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *exc):
+            pass
+    def budget(**kwargs):
+        assert kwargs == {"timeout": None}
+        return "explicit-unbounded-download-budget"
+    def transport(session, *, budget):
+        seen["budget"] = budget
+        return "fake transport"
+    async def discover(value):
+        assert value == "fake transport"
+        return snapshot()
+    monkeypatch.setattr(aiohttp, "ClientSession", Session)
+    monkeypatch.setattr(ci, "upstream", lambda: SimpleNamespace(ReadRetryBudgetAsync=budget, Transport=transport))
+    monkeypatch.setattr(ci, "_discover", discover)
+    monkeypatch.setattr(ci, "asyncio", SimpleNamespace(run=asyncio.run,
+        wait_for=lambda *a, **k: pytest.fail("candidate discovery wrapped in deadline")))
+    assert ci.discover_latest().version == "5.5.94"
+    assert seen == {"budget": "explicit-unbounded-download-budget"}
+
+
+def test_candidate_docker_pull_has_no_total_download_timeout(tmp_path):
+    calls = []
+    def executor(argv, **kwargs):
+        calls.append((argv, kwargs))
+        if argv[1:3] == ["image", "inspect"]:
+            if len(calls) == 1:
+                raise RuntimeError("not cached")
+            return json.dumps([{"Os": "linux", "Architecture": "amd64", "Id": "wrong", "RepoDigests": []}])
+        assert argv[1] == "pull" and kwargs == {"timeout": None}
+    with pytest.raises(ValueError, match="attest"):
+        ci._copy_candidate(snapshot(), tmp_path / "jar", tmp_path, executor)
+    assert [argv[1] for argv, _ in calls] == ["image", "pull", "image"]
+
+
+async def test_candidate_local_zip_uses_original_loader_and_restores_every_seam(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import zipfile
+    import aiohttp
+    from types import SimpleNamespace
+    from nonebot_plugin_onebot_luckperms.standalone import runtime, versions
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as jar:
+        jar.writestr("extension.json", '{"class":"org.oblp.editorbridge.EditorBridgeExtension"}')
+        for name in ("EditorBridgeExtension", "LpProfile", "BridgeServer"):
+            jar.writestr("org/oblp/editorbridge/" + name + ".class", b"\xca\xfe\xba\xbe\x00\x00\x00\x41")
+    raw = stream.getvalue()
+    fresh = tmp_path / "editor-bridge-1.0.0-lp-5.5.999.jar"
+    fresh.write_bytes(raw)
+    manifest = tmp_path / "candidate.json"
+    manifest.write_text(json.dumps({"bridge_sha256": hashlib.sha256(raw).hexdigest(), "bridge_size": len(raw),
+        "source_sha256": ci.compatibility().test_bridge_helper().source_sha256()}))
+    candidate_spec = SimpleNamespace(version="5.5.999")
+    monkeypatch.setattr(ci, "validate_worker_candidate", lambda _: manifest)
+    monkeypatch.setattr(ci, "read_candidate", lambda *a, **k: candidate_spec)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **k: pytest.fail("verified local candidate opened network"))
+    runtime_resolver, live_resolver, original_loader = runtime.resolve_version, versions.resolve_version, runtime.ensure_bridge_resource
+    with pytest.raises(RuntimeError, match="synthetic owner failure"):
+        with ci.activate_candidate(manifest, tmp_path, fresh):
+            assert runtime.resolve_version("5.5.999") is candidate_spec
+            assert versions.resolve_version("5.5.999") is candidate_spec
+            resource = await runtime.ensure_bridge_resource("5.5.999", tmp_path / "cache")
+            assert resource.content == raw and resource.sha256 == hashlib.sha256(raw).hexdigest()
+            assert resource.filename == "editor-bridge-lp-5.5.999.jar"
+            assert not (tmp_path / "cache").exists()
+            raise RuntimeError("synthetic owner failure")
+    assert runtime.resolve_version is runtime_resolver and versions.resolve_version is live_resolver
+    assert runtime.ensure_bridge_resource is original_loader
+    with pytest.raises(ValueError):
+        versions.resolve_version("5.5.999")

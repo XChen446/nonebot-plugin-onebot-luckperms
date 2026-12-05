@@ -35,6 +35,25 @@ class CleanupResidualError(AssertionError):
     pass
 
 
+class PublicServiceBlocked(RuntimeError):
+    """Only an observed, narrowly allowed official public HTTP status.
+
+    This carries no request, response, URL, token, or write-outcome payload.
+    Callers must raise it after releasing the exact public POST response.
+    """
+
+    def __init__(self, status):
+        if type(status) is not int or status not in {429, 502, 503, 504}:
+            raise ValueError("Invalid public service blocked status")
+        self.http_status = status
+        self.reason = "PUBLIC_RATE_LIMIT_429" if status == 429 else "PUBLIC_SERVICE_UNAVAILABLE"
+        super().__init__("Official public service blocked")
+
+    @property
+    def evidence(self):
+        return {"reason": self.reason, "http_status": self.http_status}
+
+
 def configuration(suite_flag=None, *, editor=False, env=None, required=None):
     env = os.environ if env is None else env
     required = (env.get("OBLP_REQUIRE_REAL_TESTS") == "1" or env.get("OBLP_OFFICIAL_REQUIRED") == "1") if required is None else required

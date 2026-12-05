@@ -257,6 +257,7 @@ def test_verified_sha_flows_through_full_same_run_prerequisites():
     assert jobs[ids["validate"]]["with"]["ref"] == verified
     assert jobs[ids["public"]]["with"]["ref"] == verified
     assert jobs[ids["public"]]["with"]["scope"] == "full"
+    assert jobs[ids["public"]]["with"]["require_complete"] is True
     assert set(needs(jobs[ids["public"]])) == {ids[k] for k in ("verify", "validate", "build")}
     for key in jobs[ids["build"]]["outputs"]:
         if key.startswith("bridge_"):

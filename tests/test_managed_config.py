@@ -15,7 +15,6 @@ import pytest
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "nonebot_plugin_onebot_luckperms" / "config.py"
 TIMEOUTS = (
-    ("oblp_standalone_download_timeout", 240.0, 600),
     ("oblp_standalone_startup_timeout", 60.0, 300),
     ("oblp_standalone_shutdown_timeout", 10.0, 60),
 )
@@ -60,6 +59,7 @@ def test_external_defaults_preserve_existing_connection(config_api, no_side_effe
     assert config.oblp_standalone_version == "5.5.93"
     assert config.oblp_standalone_cache_dir == config.oblp_standalone_data_dir == ""
     assert config.oblp_java_command == "java"
+    assert not hasattr(config, "oblp_standalone_download_timeout")
     for field, default, _ in TIMEOUTS:
         assert getattr(config, field) == default
         assert type(getattr(config, field)) is float

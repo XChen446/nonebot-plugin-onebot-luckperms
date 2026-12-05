@@ -64,4 +64,5 @@ def test_informational_candidate_and_pressure_do_not_authorize_release():
     assert set(triggers) == {'workflow_dispatch'}
     assert publish['jobs']['validate']['uses'] == './.github/workflows/test.yml'
     assert publish['jobs']['public-integration']['with']['scope'] == 'full'
+    assert publish['jobs']['public-integration']['with']['require_complete'] is True
     assert publish['jobs']['build']['needs'] == ['verify']

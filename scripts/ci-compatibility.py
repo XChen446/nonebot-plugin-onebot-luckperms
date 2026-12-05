@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import ExitStack
 import hashlib
 import importlib.util
 import json
@@ -83,8 +84,9 @@ def build_environment():
 
 
 def cli(argv, *, cwd=None, env=None, timeout=180, log=None):
-    # Timeout applies only to synchronous leaf CLIs (Docker or java -version),
-    # never the Python managed owner or pwsh build with descendant JVMs.
+    # Leaf inspections/cleanup may be bounded; downloads (Docker pull), Python
+    # managed owners and pwsh builds never receive an outer total deadline.
+    # CI platform job limits still apply and may interrupt unfinished downloads.
     if log:
         with log.open("w", encoding="utf-8") as stream:
             result = subprocess.run(argv, cwd=cwd, env=env, stdout=stream,
@@ -107,7 +109,7 @@ def copy_official(pin, jar, libs, executor=cli):
     try:
         info = json.loads(executor(["docker", "image", "inspect", image]))[0]
     except RuntimeError:
-        executor(["docker", "pull", "--platform", "linux/amd64", image], timeout=600)
+        executor(["docker", "pull", "--platform", "linux/amd64", image], timeout=None)
         info = json.loads(executor(["docker", "image", "inspect", image]))[0]
     if image not in info.get("RepoDigests", []):
         raise ValueError("Docker cache does not attest requested immutable index")
@@ -306,10 +308,15 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
             report["tested_bridge"] = bridge_summary(raw)
     elif candidate:
         raise ValueError("Candidate requires an explicit parent-attested bridge path")
-    async def ensure_bridge_resource(selected, cache_dir, timeout=240):
-        if selected != version:
-            raise ValueError("CI bridge requires exact attested version")
-        resource = await original_runtime_loader(selected, cache_dir, timeout=timeout, local=local)
+    approved_local = local
+    bridge_loader = original_runtime_loader
+    async def ensure_bridge_resource(selected, cache_dir, *, local=None):
+        if selected != version or local is not None and local != approved_local:
+            raise ValueError("CI bridge requires exact attested version and receipt")
+        # The candidate context is the sole authority for its live resolver and
+        # parent-attested bridge. This callback only records observed bytes.
+        resource = (await bridge_loader(selected, cache_dir) if candidate else
+                    await bridge_loader(selected, cache_dir, local=approved_local))
         report["tested_bridge"] = bridge_summary(resource.content)
         return resource
     report["runtime_profile"] = ("source-attested local bridge or identical Release download via production loader"
@@ -333,12 +340,15 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
     urls = ()
     from nonebot_plugin_onebot_luckperms.standalone import versions as live_versions
     original_live_resolver = live_versions.resolve_version
-    if candidate:
-        live_versions.resolve_version = lambda selected: candidate_spec if selected == version else original_live_resolver(selected)
-        runtime_module.resolve_version = lambda selected: candidate_spec if selected == version else original_runtime_resolver(selected)
-        report["candidate_seam"] = "worker-only exact verified spec + fresh Jar; no production support expansion"
-    runtime_module.ensure_bridge_resource = ensure_bridge_resource
+    seams = ExitStack()
     try:
+        if candidate:
+            actual_spec = seams.enter_context(candidate_module.activate_candidate(candidate, cache, fresh_bridge))
+            if actual_spec.version != version:
+                raise ValueError("Candidate version does not match parent attestation")
+            bridge_loader = runtime_module.ensure_bridge_resource
+            report["candidate_seam"] = "worker-only exact verified spec + fresh Jar; no production support expansion"
+        runtime_module.ensure_bridge_resource = ensure_bridge_resource
         report["stage"] = "STARTUP"
         report.setdefault("stages", {})["STARTUP"] = "RUNNING"
         await service.start()
@@ -391,6 +401,7 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
             if not primary_failure:
                 raise
         finally:
+            seams.close()
             live_versions.resolve_version = original_live_resolver
             runtime_module.resolve_version = original_runtime_resolver
             runtime_module.ensure_bridge_resource = original_runtime_loader
@@ -431,7 +442,7 @@ def worker(version, cache, result_path, fresh_bridge=None, candidate=None):
     validate_worker_root()
     report = {"version": version, "status": "FAIL"}
     try:
-        asyncio.run(asyncio.wait_for(runtime_case(version, cache, Path.cwd(), report, fresh_bridge, candidate), 240))
+        asyncio.run(runtime_case(version, cache, Path.cwd(), report, fresh_bridge, candidate))
         report["status"] = "PASS"
     except BaseException as error:
         report["error_type"] = type(error).__name__  # no credentials or HTTP payloads
@@ -493,7 +504,7 @@ def run_runtime(version, prepared, output, fresh_bridge=None, candidate=None):
             shutil.copyfile(candidate, private_candidate)
             env["OBLP_CI_CANDIDATE_SHA256"] = hashlib.sha256(private_candidate.read_bytes()).hexdigest()
             command += ["--candidate", str(private_candidate)]
-        # Cooperative worker timeout + finally owned-JVM cleanup; never hard kill its parent.
+        # No download/runtime deadline; readiness and finally owned-JVM cleanup remain bounded.
         cli(command, cwd=directory, env=env, timeout=None, log=output / (mode + ".log"))
         result = json.loads(result_path.read_text("utf-8"))
         assert result["status"] == "PASS"

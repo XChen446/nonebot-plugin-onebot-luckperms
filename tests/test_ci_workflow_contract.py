@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import re
+import shlex
 
 import pytest
 import yaml
@@ -238,7 +239,7 @@ def test_actual_integration_scope_fails_closed_before_runtime(monkeypatch, event
     allowed = scope_expression(runtime['env']['OBLP_REQUIRED_PUBLIC_ALLOW_WRITES'], event, scope)
     assert allowed == ('1' if event == 'schedule' or (event == 'workflow_dispatch' and scope != 'local') else '0')
     assert runtime['env']['OBLP_REQUIRED_LOCAL_ALLOW_WRITES'] == '1'
-    assert runtime['run'] == 'python scripts/test-required-integration.py --scope "$SCOPE" --public-budget 48 --report required-integration-report.json --bridge-build java-editor-bridge/target/release-assets/bridge-build.json'
+    assert completion_command(runtime, False) == ['python', 'scripts/test-required-integration.py', '--scope', '$SCOPE', '--public-budget', '48', '--report', 'required-integration-report.json', '--bridge-build', 'java-editor-bridge/target/release-assets/bridge-build.json']
     monkeypatch.setenv('SCOPE', effective)
     monkeypatch.setenv('EVENT_NAME', event)
     accepted = effective in ('local', 'editor-core', 'editor-safety', 'editor-security', 'full') and (
@@ -333,3 +334,48 @@ def test_github_download_token_is_runtime_step_only(filename, runtime_name):
         for step in job.get("steps", []):
             token = step.get("env", {}).get("GH_TOKEN")
             assert token == ("${{ github.token }}" if step.get("name") == runtime_name else None)
+
+
+COMPLETE_EXPRESSION = "${{ inputs.require_complete && 'true' || 'false' }}"
+
+
+def completion_command(step, require_complete):
+    """Interpret only the actual reviewed bounded Bash array, never a substring."""
+    assert step['shell'] == 'bash'
+    assert step['env']['REQUIRE_COMPLETE'] == COMPLETE_EXPRESSION
+    lines = step['run'].splitlines()
+    assert lines[:4] == ['complete_args=()', 'if [ "$REQUIRE_COMPLETE" = true ]; then',
+                         '  complete_args=(--require-complete)', 'fi']
+    assert len(lines) == 5
+    assert lines[-1].endswith(' "${complete_args[@]}"')
+    assert '${{' not in step['run']
+    command = shlex.split(lines[-1].removesuffix(' "${complete_args[@]}"'))
+    return command + (['--require-complete'] if require_complete else [])
+
+
+@pytest.mark.parametrize('required', [False, True])
+def test_actual_integration_strict_flag_reaches_both_cli_entries(required):
+    config = reusable_workflow('integration.yml')
+    triggers = config.get('on', config.get(True))
+    contract = triggers['workflow_call']['inputs']['require_complete']
+    assert contract == {
+        'description': 'Require complete PASS for formal releases; public availability WARN is otherwise unverified',
+        'type': 'boolean', 'required': False, 'default': False,
+    }
+    job = config['jobs']['owned-local-integration']
+    assert not job.get('continue-on-error', False)
+    assert all(not step.get('continue-on-error', False) for step in job['steps'])
+    runtime = next(s for s in job['steps'] if s.get('name') == 'Real owned pinned-profile integration')
+    summary = next(s for s in job['steps'] if 'scripts/summarize-integration.py' in s.get('run', ''))
+    assert 'if' not in runtime and summary['if'] == 'always()'
+    base = ['python', 'scripts/test-required-integration.py', '--scope', '$SCOPE', '--public-budget', '48',
+            '--report', 'required-integration-report.json', '--bridge-build', 'java-editor-bridge/target/release-assets/bridge-build.json']
+    summary_base = ['python', 'scripts/summarize-integration.py', '--report', 'required-integration-report.json',
+                    '--markdown', 'required-integration-summary.md', '--github-step-summary', '$GITHUB_STEP_SUMMARY']
+    suffix = ['--require-complete'] if required else []
+    assert completion_command(runtime, required) == base + suffix
+    assert completion_command(summary, required) == summary_base + suffix
+    # Ordinary callers inherit the false default; release cannot opt out.
+    release = reusable_workflow('publish.yml')['jobs']['public-integration']
+    assert release['with']['require_complete'] is True
+    assert release['with']['scope'] == 'full'

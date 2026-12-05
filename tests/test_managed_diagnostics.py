@@ -77,7 +77,9 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     monkeypatch.setattr(root, "_cleanup_tasks", set())
     monkeypatch.setattr(root, "get_backend", lambda: None)
     monkeypatch.setattr(sessions, "get_editor_manager", lambda: None)
-    monkeypatch.setattr(process, "check_java_version", AsyncMock(return_value=21))
+    version_check = AsyncMock(return_value=21)
+    monkeypatch.setattr(process, "check_java_version", version_check)
+    monkeypatch.setenv("GH_TOKEN", "fake-download-only-token")
     monkeypatch.setattr(managed, "warm_dependencies", lambda *args: None)
     monkeypatch.delenv("OBLP_MANAGED_TEST_CACHE", raising=False)
     monkeypatch.setattr(runtime.aiohttp, "ClientSession", HealthSession)
@@ -104,6 +106,7 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     report = {"mode": "lifecycle", "status": "PASS"}
     with pytest.raises(runtime.ManagedStandaloneError, match="authentication/status"):
         await managed.real_cycle(root, tmp_path, "lifecycle", report, [])
+    assert "GH_TOKEN" not in version_check.call_args.kwargs["env"]
     assert len(allocated) == 1 and root._service is None and not root._initialized
     assert allocated[0].state == ("closing" if cleanup_fails else "closed")
     assert not allocated[0]._process.alive
@@ -249,3 +252,78 @@ def test_unknown_worker_never_inspects_transferred_bridge_metadata(monkeypatch, 
         report["unknown_version_before_download_java_directory_io"] = "PASS"
     monkeypatch.setattr(managed, "unknown_version", unknown)
     assert managed.worker("unknown") == 0
+
+
+def public_blocked_result(status=429):
+    reason = 'PUBLIC_RATE_LIMIT_429' if status == 429 else 'PUBLIC_SERVICE_UNAVAILABLE'
+    return {'mode': 'editor', 'status': 'actualBlocked', 'stage': 'behavior',
+            'blocked_stage': 'proposal_upload', 'error_type': 'PublicServiceBlocked',
+            'http_status': status, 'public_warning': {'reason': reason, 'http_status': status},
+            'finally_all_owned_resources_closed': 'PASS', 'retained_root_cleanup_pending': 0,
+            'cleanup_errors': [], 'cycles': [{'stage': 'behavior', 'status': 'actualBlocked',
+                'cleanup': 'PASS', 'stages': {'behavior': 'FAIL', 'cleanup': 'PASS'}}]}
+
+
+@pytest.mark.parametrize('status', [429, 502, 503, 504])
+def test_public_blocked_projection_preserves_typed_safe_warning_but_not_pass(status):
+    raw = public_blocked_result(status)
+    raw.update(reply_body='private-body', proposal='private-proposal', stderr='private-stderr')
+    selected = managed.parse_managed_result(json.dumps(raw))
+    assert selected['status'] == 'actualBlocked' and selected['error_type'] == 'PublicServiceBlocked'
+    assert selected['public_warning'] == raw['public_warning']
+    assert selected['cycles'][0]['stages']['behavior'] == 'FAIL'
+    assert selected['cycles'][0]['cleanup'] == 'PASS'
+    assert 'manual_apply_readback_replay' not in selected
+    assert 'private' not in json.dumps(selected)
+    assert managed.sanitize_managed_result(selected) == selected
+
+
+@pytest.mark.parametrize('patch', [
+    {'mode': 'unknown'}, {'mode': 'lifecycle'}, {'status': 'PASS'}, {'status': 'FAIL'},
+    {'stage': 'apply'}, {'stage': 'cleanup'}, {'blocked_stage': 'apply'},
+    {'blocked_stage': 'create_session_snapshot_upload'}, {'error_type': 'RuntimeError'},
+    {'error_type': 'AssertionError'}, {'error_type': 'BridgeHTTPError'},
+    {'http_status': 403}, {'http_status': 503}, {'http_status': True},
+    {'finally_all_owned_resources_closed': 'UNCONFIRMED'},
+    {'retained_root_cleanup_pending': 1}, {'retained_root_cleanup_pending': False},
+    {'cleanup_errors': ['PermissionError']}, {'cleanup_errors': None},
+    {'cycles': []}, {'cycles': [{'stage': 'behavior', 'status': 'actualBlocked',
+                              'cleanup': 'UNCONFIRMED', 'stages': {'cleanup': 'FAIL'}}]},
+    {'cycles': [{'stage': 'apply', 'status': 'actualBlocked',
+                'cleanup': 'PASS', 'stages': {'cleanup': 'PASS'}}]},
+    {'public_warning': None}, {'public_warning': []},
+    {'public_warning': {'reason': 'PUBLIC_RATE_LIMIT_429'}},
+    {'public_warning': {'reason': 'PUBLIC_RATE_LIMIT_429', 'http_status': 429, 'body': 'private'}},
+    {'public_warning': {'reason': 'private-reason', 'http_status': 429}},
+    {'public_warning': {'reason': 'PUBLIC_SERVICE_UNAVAILABLE', 'http_status': 429}},
+    {'public_warning': {'reason': 'PUBLIC_SERVICE_UNAVAILABLE', 'http_status': 403}},
+    {'public_warning': {'reason': 'PUBLIC_SERVICE_UNAVAILABLE', 'http_status': '503'}},
+    {'public_warning': {'reason': 'PUBLIC_SERVICE_UNAVAILABLE', 'http_status': 503.0}},
+    {'public_warning': {'reason': 'PUBLIC_RATE_LIMIT_429', 'http_status': True}},
+    {'reasons': ['DIAGNOSTIC_INVALID']},
+])
+def test_public_warning_invalid_proof_is_explicit_diagnostic_failure_not_silent_drop(patch):
+    raw = public_blocked_result()
+    raw.update(patch)
+    selected = managed.sanitize_managed_result(raw)
+    assert selected == {'status': 'FAIL', 'error_type': 'InvalidManagedResult',
+                        'reasons': ['DIAGNOSTIC_INVALID']}
+
+
+@pytest.mark.parametrize('field', ['http_status', 'error_type', 'blocked_stage',
+                                  'finally_all_owned_resources_closed',
+                                  'retained_root_cleanup_pending', 'cycles', 'stage'])
+def test_public_warning_requires_all_received_fields(field):
+    raw = public_blocked_result()
+    del raw[field]
+    assert managed.sanitize_managed_result(raw)['reasons'] == ['DIAGNOSTIC_INVALID']
+
+
+@pytest.mark.parametrize('status', [403, 503])
+def test_plain_runtime_actual_block_without_typed_public_proof_cannot_downgrade(status):
+    raw = public_blocked_result(status)
+    raw.pop('public_warning')
+    raw['error_type'] = 'RuntimeError'
+    selected = managed.sanitize_managed_result(raw)
+    assert selected['error_type'] == 'RuntimeError' and selected['status'] == 'actualBlocked'
+    assert 'public_warning' not in selected

@@ -71,6 +71,7 @@ jobs:
     with:
       ref: ${{ needs.verify.outputs.sha }}
       scope: full
+      require_complete: true
       bridge_artifact_id: ${{ needs.build.outputs.bridge_artifact_id }}
       bridge_artifact_digest: ${{ needs.build.outputs.bridge_artifact_digest }}
       bridge_manifest_sha: ${{ needs.build.outputs.bridge_manifest_sha }}

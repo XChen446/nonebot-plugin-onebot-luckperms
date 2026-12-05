@@ -235,8 +235,7 @@ class ManagedStandalone:
             self._starting_task = None
 
     async def _start(self, spec):
-        bridge = await ensure_bridge_resource(spec.version, self.cache_dir,
-                                              timeout=self.config.oblp_standalone_download_timeout)
+        bridge = await ensure_bridge_resource(spec.version, self.cache_dir)
         java_env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
         await check_java_version(self.config.oblp_java_command, env=java_env,
                                  timeout=min(5.0, self.config.oblp_standalone_startup_timeout))
@@ -263,8 +262,8 @@ class ManagedStandalone:
         if any(p.name not in allowed or p.is_symlink() or not p.is_file() for p in extensions.iterdir()):
             raise ManagedStandaloneError("Unknown files in managed extensions directory")
         _private_directory(self.cache_dir)
-        standalone = await ensure_cached_artifact(spec.standalone, self.cache_dir, timeout=self.config.oblp_standalone_download_timeout)
-        rest = await ensure_cached_artifact(spec.rest, self.cache_dir, timeout=self.config.oblp_standalone_download_timeout)
+        standalone = await ensure_cached_artifact(spec.standalone, self.cache_dir)
+        rest = await ensure_cached_artifact(spec.rest, self.cache_dir)
         # Cache validation is authoritative; rehash bytes immediately before publish.
         raw = rest.read_bytes()
         if len(raw) != spec.rest.size or hashlib.sha256(raw).hexdigest() != spec.rest.sha256:
@@ -287,7 +286,7 @@ class ManagedStandalone:
             "OBLP_EDITOR_BRIDGE_KEY": self._bridge_key, "OBLP_EDITOR_BRIDGE_TIMEOUT": "30",
         })
         # The verified RestConfig http.address key maps to this exact env name.
-        # Downloads have their own budgets; this deadline covers spawn + health.
+        # Downloads have no elapsed-time deadline; this covers only spawn + health.
         self._process = ManagedJavaProcess()
         async def launch():
             await self._process.start(standalone, self.data_dir, self.config.oblp_java_command, env,

@@ -135,16 +135,33 @@ def child_environment(directory):
 
 
 class Meter:
-    """Global budget includes setup, oracle, health and load, with no retries."""
-    def __init__(self, maximum, deadline):
+    """Request budget covers setup/oracles/load, never provisioning or cleanup.
+
+    Measurement starts only after the owner is ready. Each pressure segment arms
+    its own deadline; non-pressure correctness calls retain a five-second limit.
+    """
+    def __init__(self, maximum, deadline=None):
         self.maximum, self.deadline = maximum, deadline
         self.count = self.success = self.errors = self.active = self.peak_active = 0
         self.latencies = []
         self.operations = Counter()
         self.stop_reason = None
+        self.started = None
+        self.measured_seconds = 0.0
+
+    def start(self):
+        if self.started is not None:
+            raise RuntimeError("Measurement already running")
+        self.started = time.monotonic()
+
+    def stop(self):
+        if self.started is not None:
+            self.measured_seconds += max(0, time.monotonic() - self.started)
+            self.started = None
+        self.deadline = None
 
     async def call(self, label, operation, *, write=False):
-        if self.stop_reason or self.count >= self.maximum or time.monotonic() >= self.deadline:
+        if self.stop_reason or self.count >= self.maximum or self.deadline is not None and time.monotonic() >= self.deadline:
             raise Stopped(self.stop_reason or "budget_or_deadline")
         self.count += 1
         self.operations[label] += 1
@@ -152,7 +169,8 @@ class Meter:
         self.peak_active = max(self.peak_active, self.active)
         started = time.monotonic()
         try:
-            value = await asyncio.wait_for(operation(), min(5, max(.001, self.deadline - started)))
+            timeout = 5 if self.deadline is None else min(5, max(.001, self.deadline - started))
+            value = await asyncio.wait_for(operation(), timeout)
             if write and (isinstance(value, dict) and value.get("status") == "unknown" or
                           isinstance(value, list) and any(isinstance(item, dict) and item.get("result") == "unknown" for item in value)):
                 self.stop_reason = "node_operation_unknown"
@@ -192,7 +210,9 @@ class Meter:
 async def pressure(meter, operations, duration, concurrency, reserve):
     """At most concurrency worker tasks; evenly paced admission, no giant queue."""
     start = time.monotonic()
-    end = min(start + duration, meter.deadline)
+    end = start + duration if meter.deadline is None else min(start + duration, meter.deadline)
+    previous_deadline = meter.deadline
+    meter.deadline = end
     available = max(0, meter.maximum - meter.count - reserve)
     interval = duration / max(1, available)
     next_index = 0
@@ -214,8 +234,11 @@ async def pressure(meter, operations, duration, concurrency, reserve):
                 await meter.call(label, operation)
             except Exception:
                 return
-    await asyncio.gather(*(worker() for _ in range(concurrency)))
-    return time.monotonic() - start
+    try:
+        await asyncio.gather(*(worker() for _ in range(concurrency)))
+        return time.monotonic() - start
+    finally:
+        meter.deadline = previous_deadline
 
 
 def process_resources(pid):
@@ -326,9 +349,13 @@ async def cycle(args, directory, report, meter):
         oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=5), data_dir=data, cache_dir=cache)
     client = bridge = None
     urls = ()
+    measured_before = meter.measured_seconds
     try:
         report["phase"] = "owner_start"
-        await asyncio.wait_for(owner.start(), min(450, max(.001, meter.deadline - time.monotonic())))
+        # Download provisioning cannot spend or be cancelled by pressure time.
+        provision_started = time.monotonic()
+        await owner.start()
+        report["provisioning_seconds"] = round(time.monotonic() - provision_started, 3)
         report["phase"] = "rest_bridge_ready"
         urls = (owner.rest_url, owner.bridge_url)
         report["owned_pid"] = owner._process.pid
@@ -336,6 +363,7 @@ async def cycle(args, directory, report, meter):
         bridge = EditorBridgeClient(owner.bridge_url, owner.bridge_key, timeout=5)
         await client.start()
         await bridge.start()
+        meter.start()  # Ready-phase measurement excludes download/owner cleanup.
         user, other = str(uuid4()), str(uuid4())
         prefix = "oblp.stress." + uuid4().hex
         options = QueryOptions()
@@ -391,16 +419,15 @@ async def cycle(args, directory, report, meter):
                 assert decision.result == ("true" if value else "false")
                 return decision
             operations.append(("permission_check_pressure", check))
-        measured = time.monotonic()
         # Global pressure duration is split across lifecycle loops; future cycles
         # keep enough request budget to complete all their setup/oracle checks.
-        await pressure(meter, operations, args.duration / args.lifecycle_loops, args.concurrency,
-                       reserve=1 + 2 * len(expected) + getattr(args, "remaining_cycles", 0) * 35)
+        report["pressure_seconds"] = round(await pressure(
+            meter, operations, args.duration / args.lifecycle_loops, args.concurrency,
+            reserve=1 + 2 * len(expected) + getattr(args, "remaining_cycles", 0) * 35), 3)
         if meter.stop_reason:
             raise Stopped(meter.stop_reason)
         await oracle()
         report["all_changed_nodes_final_oracle"] = "PASS"
-        report["measured_seconds"] = round(time.monotonic() - measured, 3)
         report["process_resources"] = process_resources(owner._process.pid)
         report["phase"] = "complete"
     except BaseException as error:
@@ -411,6 +438,8 @@ async def cycle(args, directory, report, meter):
         report["owned_process_spawned"] = process is not None and process.pid is not None
         raise
     finally:
+        meter.stop()  # Suspend measurement before cleanup and next provisioning.
+        report["measured_seconds"] = round(meter.measured_seconds - measured_before, 3)
         # No delete/replay after unknown writes: close owner, discard private DB.
         try:
             if client:
@@ -444,7 +473,7 @@ def worker(args):
               "limits": {"duration": args.duration, "concurrency": args.concurrency, "max_requests": args.max_requests,
                          "lifecycle_loops": args.lifecycle_loops}, "performance_gate": "none; shared-runner informational baseline"}
     started = time.monotonic()
-    meter = Meter(args.max_requests, started + 1000)
+    meter = Meter(args.max_requests)  # No preparation/download deadline.
     try:
         if os.environ.get("OBLP_STRESS_ALLOW_WRITES") != "1":
             raise PermissionError("Explicit authorization missing")
@@ -481,13 +510,16 @@ def worker(args):
             os.environ['OBLP_STRESS_CANDIDATE'], os.environ['OBLP_STRESS_CANDIDATE_PREPARED'],
             os.environ['OBLP_STRESS_CANDIDATE_BRIDGE']) if args.version == 'latest' else bridge_helper().activate(args.version))
         with activation:
-            asyncio.run(asyncio.wait_for(run(), 1000))
+            asyncio.run(run())
     except BaseException as error:
         cleanup_failed = any(item.get("finally_pid_reaped_ports_closed_lease_released") == "FAIL" for item in report["cycles"])
         report["status"] = "FAIL" if isinstance(error, (AssertionError, PermissionError, Stopped, ValueError)) or meter.errors or cleanup_failed else "INFRA_FAILURE"
         report["error_type"] = type(error).__name__
-    report.update(meter.summary(time.monotonic() - started))
-    report["throughput_scope"] = "all measured requests / total worker wall time including startup; informational"
+    report.update(meter.summary(meter.measured_seconds))
+    report["measured_seconds"] = round(meter.measured_seconds, 3)
+    report["worker_wall_seconds"] = round(time.monotonic() - started, 3)
+    report["pressure_seconds"] = round(sum(item.get("pressure_seconds", 0) for item in report["cycles"]), 3)
+    report["throughput_scope"] = "all measured requests / owner-ready phase wall time; provisioning and cleanup excluded; informational"
     print(PREFIX + json.dumps(report, allow_nan=False))
     return 0 if report["status"] == "PASS" else 1
 
@@ -520,7 +552,11 @@ def main():
             if args.version == 'latest':
                 # Do not accept caller-supplied candidate paths through environment.
                 # Parent prepares in its own fresh private root before spawning.
-                env.update(prepare_latest_worker(directory, preparation))
+                preparation_started = time.monotonic()
+                try:
+                    env.update(prepare_latest_worker(directory, preparation))
+                finally:
+                    preparation['candidate_preparation_seconds'] = round(time.monotonic() - preparation_started, 3)
                 (directory / '.ci-runtime-owner').write_text(token, encoding='ascii')
                 env['OBLP_CI_WORKER_TOKEN'] = token
                 env['OBLP_CI_WORKER_ROOT'] = str(directory)
