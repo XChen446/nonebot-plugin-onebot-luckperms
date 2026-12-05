@@ -180,8 +180,11 @@ def test_managed_report_property_reaches_required_worker_result_on_failure(monke
     assert "private-root" not in output
 
 
-def test_collision_refuses_external_listener_without_touching_it():
+@pytest.mark.parametrize("reuse", [False, True])
+def test_collision_refuses_external_listener_without_touching_it(reuse):
     with socket.socket() as listener:
+        if reuse and __import__("os").name == "posix":
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind(("127.0.0.1", 18080))
         except OSError:
@@ -190,9 +193,95 @@ def test_collision_refuses_external_listener_without_touching_it():
                 gate.fixed_ports()
             return
         listener.listen()
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as caught:
             gate.fixed_ports()
+        assert caught.value.oblp_port_endpoint == "rest"
         assert listener.fileno() >= 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("port_failure", [False, True])
+async def test_phase_provision_failure_preserves_safe_operation_and_errno(monkeypatch, tmp_path, port_failure):
+    import errno
+    from contextlib import nullcontext
+    from unittest.mock import AsyncMock
+    from nonebot_plugin_onebot_luckperms.standalone import runtime
+    from nonebot_plugin_onebot_luckperms.faults import Fault
+    error = OSError(errno.EADDRINUSE, "private-path token=secret")
+    if port_failure:
+        error.oblp_port_endpoint = "bridge"
+    class Owner:
+        completed_steps = ("download", "java_probe", "private-path token=secret")
+        _phase = "validate"
+        fault = None
+        _rest_url = _bridge_url = None
+        _process = None
+        async def start(self):
+            self._phase = "validate"
+            self.fault = Fault("filesystem", "validate", "lifecycle")
+            raise error
+        async def close(self): pass
+    owner = Owner()
+    h = gate.helper()
+    monkeypatch.setattr(gate, "helper", lambda: h)
+    monkeypatch.setattr(gate, "child_environment", lambda directory: {})
+    monkeypatch.setattr(h, "warm_dependencies", lambda *args: None)
+    monkeypatch.setattr(h.bridge_helper(), "activate", lambda *args: nullcontext())
+    monkeypatch.setattr(h.diagnostics_helper(), "observed_standalone_class", lambda *args: lambda *a, **kw: owner)
+    monkeypatch.setattr(h, "assert_closed", AsyncMock())
+    monkeypatch.delenv("OBLP_MANAGED_TEST_CACHE", raising=False)
+    original = runtime._ports
+    result = await gate.phase(tmp_path, "core", [])
+    assert result["status"] == "INFRA_FAILURE" and result["passed"] == []
+    assert result["errno"] == errno.EADDRINUSE
+    assert result["operation"] == ("port_reservation" if port_failure else "validate")
+    if port_failure:
+        assert result["endpoint"] == "bridge"
+    assert result["completed_steps"] == ["download", "java_probe"]
+    assert result["startup_diagnostic"]["fault"]["phase"] == "validate"
+    assert result["owned_cleanup"] == "NOT_STARTED"
+    assert "secret" not in str(result) and "private-path" not in str(result)
+    assert runtime._ports is original
+
+
+@pytest.mark.parametrize("platform", ["posix", "nt"])
+def test_reservations_reuse_only_closed_posix_connections(monkeypatch, platform):
+    calls = []
+    class Reservation:
+        def __enter__(self): return self
+        def __exit__(self, *args): calls.append("close")
+        def setsockopt(self, level, option, value):
+            calls.append((level, option, value))
+        def bind(self, address): calls.append(address)
+    monkeypatch.setattr(gate, "os", SimpleNamespace(name=platform))
+    monkeypatch.setattr(gate, "socket", SimpleNamespace(
+        socket=Reservation, SOL_SOCKET=socket.SOL_SOCKET, SO_REUSEADDR=socket.SO_REUSEADDR))
+    assert gate.fixed_ports() == (18080, 18081)
+    options = [item for item in calls if isinstance(item, tuple) and len(item) == 3]
+    assert options == ([(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)] * 2 if platform == "posix" else [])
+    assert ("127.0.0.1", 18080) in calls and ("127.0.0.1", 18081) in calls
+    assert calls.count("close") == 2
+
+
+@pytest.mark.skipif(__import__("os").name != "posix", reason="POSIX TCP TIME_WAIT rebinding")
+def test_closed_owned_tcp_connection_can_be_reserved_again():
+    with socket.socket() as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        address = listener.getsockname()
+        with socket.socket() as client:
+            client.connect(address)
+            accepted, _ = listener.accept()
+            accepted.shutdown(socket.SHUT_WR)
+            accepted.close()
+            assert client.recv(1) == b""
+    with socket.socket() as reservation:
+        with pytest.raises(OSError):
+            reservation.bind(address)
+    with socket.socket() as reservation:
+        reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        reservation.bind(address)
 
 
 def test_bridge_receipt_forwarded_only_from_current_marked_parent(monkeypatch, tmp_path):

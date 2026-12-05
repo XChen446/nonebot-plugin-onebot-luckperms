@@ -116,8 +116,17 @@ def authorize(scope, env=None):
 def fixed_ports():
     # Reserve both simultaneously; never kill or adopt an external listener.
     with socket.socket() as first, socket.socket() as second:
-        first.bind(("127.0.0.1", 18080))
-        second.bind(("127.0.0.1", 18081))
+        # POSIX permits rebinding after an owned listener leaves TIME_WAIT.
+        # A live listener still conflicts. Windows keeps exclusive bind semantics.
+        if os.name == "posix":
+            for reservation in (first, second):
+                reservation.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        for reservation, port, endpoint in ((first, 18080, "rest"), (second, 18081, "bridge")):
+            try:
+                reservation.bind(("127.0.0.1", port))
+            except OSError as error:
+                error.oblp_port_endpoint = endpoint
+                raise
     return 18080, 18081
 
 
@@ -634,6 +643,26 @@ async def phase(directory, kind, nodes, collect=False):
             raise
         result = {"status": "INFRA_FAILURE", "error_type": h.safe_error_type(error), "passed": [],
                   "stage": h.safe_stage(evidence.get("failure_stage", current_stage)), "owned_cleanup": "UNCONFIRMED"}
+        # Fixed tokens and numeric errno only; never export paths or exception text.
+        if isinstance(error, OSError) and type(error.errno) is int:
+            result["errno"] = error.errno
+        endpoint = getattr(error, "oblp_port_endpoint", None)
+        if type(endpoint) is str and endpoint in {"rest", "bridge"}:
+            result["operation"] = "port_reservation"
+            result["endpoint"] = endpoint
+        if service is not None:
+            from nonebot_plugin_onebot_luckperms.faults import Fault, PHASES
+            operation = getattr(service, "_phase", None)
+            if type(operation) is str and operation in PHASES:
+                result.setdefault("operation", operation)
+            steps = getattr(service, "completed_steps", ())
+            if isinstance(steps, (tuple, list)):
+                result["completed_steps"] = [step for step in steps[:32] if type(step) is str and step in PHASES]
+            fault = getattr(service, "fault", None)
+            if isinstance(fault, Fault):
+                evidence["fault"] = {"category": fault.category, "phase": fault.phase,
+                    "source": fault.source, "status": fault.status,
+                    "attempts": fault.attempts, "requests": fault.requests}
         return result
     finally:
         cleanup_errors = []
