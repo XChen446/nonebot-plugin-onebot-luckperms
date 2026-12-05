@@ -825,7 +825,6 @@ async def test_download_credentials_are_not_inherited_by_java(rig, health_http, 
     monkeypatch.setenv("GH_TOKEN", "fixture-download-token")
     monkeypatch.setenv("GITHUB_TOKEN", "fixture-other-token")
     await rig.owner.start()
-    version_env = rig.java.call_args.kwargs["env"]
-    assert "GH_TOKEN" not in version_env and "GITHUB_TOKEN" not in version_env
+    rig.java.assert_awaited_once_with(rig.config.oblp_java_command)
     assert "GH_TOKEN" not in rig.owners[0].env and "GITHUB_TOKEN" not in rig.owners[0].env
     await rig.owner.close()

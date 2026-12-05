@@ -9,10 +9,11 @@ import asyncio
 import math
 import os
 from pathlib import Path
-import re
 import signal
 import subprocess
 from typing import Mapping
+
+import java_utilities
 
 
 class ManagedProcessError(RuntimeError):
@@ -54,13 +55,9 @@ async def _bounded(awaitable, timeout):
     return task.result()
 
 
-async def _drain(stream: asyncio.StreamReader, capture: bytearray | None = None):
-    while True:
-        chunk = await stream.read(4096)
-        if not chunk:
-            return
-        if capture is not None and len(capture) < 8192:
-            capture.extend(chunk[:8192 - len(capture)])
+async def _drain(stream: asyncio.StreamReader):
+    while await stream.read(4096):
+        pass
 
 
 def _validate_timeout(value, *, allow_zero=False):
@@ -130,7 +127,10 @@ class ManagedJavaProcess:
                                root, env, startup_timeout)
         return self
 
-    async def _adopt(self, argv, cwd, env, capture):
+    async def _drain_output(self, stream):
+        await _drain(stream)
+
+    async def _adopt(self, argv, cwd, env):
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *argv, cwd=cwd, env=dict(env) if env is not None else None,
@@ -141,21 +141,21 @@ class ManagedJavaProcess:
             self._state = "closed"  # OS reported failure; no handle was created.
             raise ManagedProcessError("Could not start managed process") from None
         self._drainers = [
-            _retain(_drain(self._process.stdout, capture[0] if capture else None)),
-            _retain(_drain(self._process.stderr, capture[1] if capture else None)),
+            _retain(self._drain_output(self._process.stdout)),
+            _retain(self._drain_output(self._process.stderr)),
         ]
         self._wait_task = _retain(self._process.wait())
         if not self._stop_requested:
             self._state = "running"
-        if capture is None and self._process.returncode is not None:
+        if self._process.returncode is not None:
             raise ManagedProcessError("Managed process exited during startup")
 
-    async def _start_argv(self, argv, cwd, env, timeout, capture=None) -> None:
+    async def _start_argv(self, argv, cwd, env, timeout) -> None:
         _validate_timeout(timeout)
         if self._state != "new":
             raise ManagedProcessError("Managed process is single-use")
         self._state = "starting"
-        self._spawn_task = _retain(self._adopt(argv, cwd, env, capture))
+        self._spawn_task = _retain(self._adopt(argv, cwd, env))
         try:
             await _bounded(self._spawn_task, timeout)
         except asyncio.CancelledError:
@@ -246,48 +246,18 @@ class ManagedJavaProcess:
         self._state = "closed"
 
 
-async def check_java_version(
-    java_command: str | os.PathLike = "java",
-    env: Mapping[str, str] | None = None, timeout: float = 5.0,
-) -> int:
-    """Check only -version, strictly >=21, using one total caller deadline.
-
-    8 KiB per stream, UTF-8 replacement, no output in errors/logs, no JRE install.
-    Failure requests retained cleanup without extending the caller deadline.
-    """
-    _validate_timeout(timeout)
-    owner = ManagedJavaProcess()
-    output = (bytearray(), bytearray())
-    deadline = asyncio.get_running_loop().time() + timeout
-
-    def remaining():
-        return max(0, deadline - asyncio.get_running_loop().time())
-
+async def check_java_version(java_command: str | os.PathLike = "java") -> int:
+    """Query the host Java specification; cancellation does not stop its thread/JVM."""
     try:
-        await owner._start_argv((os.fspath(java_command), "-version"), None,
-                               env, remaining(), output)
-        code = await _bounded(owner._wait_task, remaining())
-        readers = _retain(asyncio.gather(*owner._drainers))
-        await _bounded(readers, remaining())
-        text = b"\n".join(output).decode("utf-8", errors="replace")
-        match = re.search(
-            r'^(?:openjdk|java)(?:\s+version)?\s+"?(\d+)(?:\.(\d+))?(?=[.\s"+_-]|$)',
-            text, flags=re.MULTILINE | re.IGNORECASE,
+        value = await asyncio.to_thread(
+            java_utilities.lookup_property, "java.specification.version",
+            java_executable=os.fspath(java_command), use_env=False,
         )
-        if code != 0 or match is None:
-            raise JavaVersionError("Could not determine Java version")
-        major = int(match.group(1))
-        if major == 1:
-            major = int(match.group(2) or 0)
-        if major < 21:
-            raise JavaVersionError("Standalone requires Java 21 or newer")
-        await owner.close(remaining())
-        return major
-    except asyncio.CancelledError:
-        raise
-    except JavaVersionError:
-        raise
+        if not isinstance(value, str) or not value.isascii() or not value.isdecimal():
+            raise ValueError
+        major = int(value)
     except Exception:
-        raise JavaVersionError("Could not check Java; install Java 21 or newer") from None
-    finally:
-        owner._request_close(0)
+        raise JavaVersionError("Could not determine Java version") from None
+    if major < 21:
+        raise JavaVersionError("Standalone requires Java 21 or newer")
+    return major

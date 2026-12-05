@@ -1,8 +1,8 @@
 """CI-only structural JVM observation; no raw logs or exception messages exported.
 
-The sink uses the production drainer's capture protocol (len/extend), but never
-fills: every chunk is parsed then discarded, including errors after the first
-8 KiB. Only bounded Java exception names and strict argument-free frames survive.
+The test owner's output hook parses and discards every chunk. Production output
+is still discarded without capture, and Java property queries are handled by
+java-utilities. Only bounded exception names and strict frames survive.
 """
 from collections import deque
 import re
@@ -113,25 +113,27 @@ class StreamEvidence:
                 'observer_failure_class': self.failure_class}
 
 
+async def _drain(stream, sink):
+    while chunk := await stream.read(4096):
+        sink.extend(chunk)
+
+
 def observed_process_class(base, evidence):
-    """Only runtime's imported constructor is substituted; -version stays original."""
+    """Observe only the owned runtime process; property queries stay independent."""
     class ObservedProcess(base):
-        async def _adopt(self, argv, cwd, env, capture):
-            if capture is not None:
-                return await super()._adopt(argv, cwd, env, capture)
+        async def _adopt(self, argv, cwd, env):
             known_secrets = [value for key, value in (env or {}).items()
                              if _SENSITIVE.search(key) or len(value) >= 16]
-            streams = [StreamEvidence(known_secrets) for _ in range(2)]
-            evidence['streams'] = streams
+            self._evidence_streams = [StreamEvidence(known_secrets) for _ in range(2)]
+            evidence['streams'] = self._evidence_streams
             try:
-                await super()._adopt(argv, cwd, env, streams)
-                # Supplying a sink must not bypass the original None-capture exit
-                # check. Import locally: helper import remains bootstrap-free.
-                if self.returncode is not None:
-                    from nonebot_plugin_onebot_luckperms.standalone.process import ManagedProcessError
-                    raise ManagedProcessError('Managed process exited during startup')
+                await super()._adopt(argv, cwd, env)
             finally:
                 evidence['pid'] = self.pid
+
+        async def _drain_output(self, stream):
+            index = 0 if stream is self._process.stdout else 1
+            await _drain(stream, self._evidence_streams[index])
     return ObservedProcess
 
 

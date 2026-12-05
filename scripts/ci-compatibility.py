@@ -27,6 +27,8 @@ import time
 from uuid import uuid4
 import zipfile
 
+import java_utilities
+
 ROOT = Path(__file__).resolve().parents[1]
 RESULT_PREFIX = "OBLP_COMPATIBILITY_RESULT="
 MAX_JAR = 64 * 1024 * 1024
@@ -97,6 +99,16 @@ def cli(argv, *, cwd=None, env=None, timeout=180, log=None):
     if result.returncode:
         raise RuntimeError("CLI failed: " + Path(str(argv[0])).name + " exit=" + str(result.returncode))
     return (getattr(result, "stdout", None) or "") + (getattr(result, "stderr", None) or "")
+
+
+def java_toolchain(executor=cli, env=None):
+    version = java_utilities.lookup_property(
+        "java.runtime.version", java_executable="java", use_env=False)
+    if (not isinstance(version, str) or len(version) > 128 or not version.isascii()
+            or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*(?:-[A-Za-z0-9.]+)?(?:\+[0-9]+)?(?:-[A-Za-z0-9.-]+)?", version.strip())):
+        raise ValueError("Invalid Java runtime version property")
+    return {"java": version.strip(),
+            "javac": executor(["javac", "-version"], env=env, timeout=10).strip()}
 
 
 def image_reference(pin):
@@ -200,8 +212,7 @@ def bridge_summary(raw):
 def build(version, cache, output, executor=cli):
     source_sha = test_bridge_helper().source_sha256()
     env = build_environment()
-    toolchain = {name: executor([name, "-version"], env=env, timeout=10).strip()
-                 for name in ("java", "javac")}
+    toolchain = java_toolchain(executor=executor, env=env)
     artifacts = ROOT / f'java-editor-bridge/target/lp-{version}'
     # Never collect an old suite report if the real build fails before reaching mains.
     for name in ('java-suites.json', 'test-results.txt', 'official-abi-refs.txt', 'production-javap.txt'):

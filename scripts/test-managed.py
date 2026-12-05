@@ -488,8 +488,7 @@ async def real_cycle(root, directory, mode, report, spawns):
     report["stage"] = "provision"
     report["cycles"] = []
     java = os.environ.get("OBLP_MANAGED_TEST_JAVA", "java")
-    version_env = {key: value for key, value in os.environ.items() if key.upper() != "GH_TOKEN"}
-    report["java_major"] = await check_java_version(java, env=version_env)
+    report["java_major"] = await check_java_version(java)
     data = directory / "managed"
     warm_dependencies(data, report)
     cache = directory / "artifacts"
@@ -555,7 +554,7 @@ async def real_cycle(root, directory, mode, report, spawns):
         process = service._process
         report["startup_seconds"] = round(time.monotonic() - started, 3)
         report["owned_pid"] = process.pid
-        assert process.alive and len(spawns) == before + 2  # -version and -jar
+        assert process.alive and len(spawns) == before + 2  # property query and owned -jar
         assert (await root.get_backend().health())["healthy"] is True
         health = await manager.bridge.health()
         assert health["healthy"] is True and health["luckPermsVersion"] == "5.5.93"

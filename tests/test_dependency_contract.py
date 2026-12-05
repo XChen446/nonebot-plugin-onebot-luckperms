@@ -80,15 +80,37 @@ def test_consumer_metadata_is_not_ci_exact_pins():
     metadata = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     deps = {canonicalize_name(Requirement(value).name): Requirement(value) for value in metadata["project"]["dependencies"]}
     assert all(not any(s.operator in ("==", "===") for s in req.specifier) for req in deps.values())
-    for name, rejected in (("nonebot2", "3"), ("nonebot-adapter-onebot", "3"), ("pydantic", "3"), ("aiohttp", "4")):
+    for name, rejected in (("nonebot2", "3"), ("nonebot-adapter-onebot", "3"), ("pydantic", "3"), ("aiohttp", "4"), ("java-utilities", "1")):
         assert rejected not in deps[name].specifier
     assert "1.10.27" in deps["pydantic"].specifier and "2.14.4" in deps["pydantic"].specifier
+    java_utilities = deps["java-utilities"]
+    assert java_utilities.marker is None
+    assert str(java_utilities.specifier) == "<1,>=0.3.0"
+    assert "0.3.0" in java_utilities.specifier and "0.2.99" not in java_utilities.specifier
+
+
+@pytest.mark.parametrize("major", [1, 2])
+def test_java_utilities_lock_is_universal_and_uses_official_artifact_hashes(major):
+    path = ROOT / "requirements" / f"ci-pydantic{major}.txt"
+    entries = [(req, version) for req, version in lock_entries(path)
+               if canonicalize_name(req.name) == "java-utilities"]
+    assert len(entries) == 1
+    requirement, version = entries[0]
+    assert version == "0.3.0" and requirement.marker is None
+    logical = path.read_text(encoding="utf-8").replace("\\\n", " ")
+    line = next(line for line in logical.splitlines() if line.startswith("java-utilities=="))
+    hashes = re.findall(r"--hash=sha256:([0-9a-f]{64})", line)
+    # Published wheel and sdist: https://pypi.org/pypi/java-utilities/0.3.0/json
+    assert len(hashes) == 2 and set(hashes) == {
+        "e52414c3366556cd5401b924cd2aebdad98b93a4234db4072ab26b8139320617",
+        "4d90e27f284f0ca1a9da9eb9a504e67c94af46e6d27a6cae0e933732ad9a4b5b",
+    }
 
 
 def test_probe_lock_has_no_plugin_or_release_tool_dependencies():
     values = selected(lock_entries(ROOT / "requirements/ci-probe.txt"), "3.13")
     assert "aiohttp" in values and "pip" in values
-    assert not set(values).intersection({"nonebot2", "pydantic", "twine", "build", "setuptools"})
+    assert not set(values).intersection({"nonebot2", "pydantic", "twine", "build", "setuptools", "java-utilities"})
 
 
 def test_locks_never_embed_index_credentials_or_local_paths():

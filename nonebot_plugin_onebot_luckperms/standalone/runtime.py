@@ -236,9 +236,7 @@ class ManagedStandalone:
 
     async def _start(self, spec):
         bridge = await ensure_bridge_resource(spec.version, self.cache_dir)
-        java_env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
-        await check_java_version(self.config.oblp_java_command, env=java_env,
-                                 timeout=min(5.0, self.config.oblp_standalone_startup_timeout))
+        await check_java_version(self.config.oblp_java_command)
         _private_directory(self.data_dir)
         self._lease = _DataLease(self.data_dir / ".managed.lock")
         await asyncio.wait_for(self._lease.acquire(), self.config.oblp_standalone_startup_timeout)

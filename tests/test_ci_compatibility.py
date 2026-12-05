@@ -14,11 +14,15 @@ ci = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ci)
 
 
+@pytest.mark.parametrize("flags", [[], ["--prepare-only"], ["--phase", "build"]])
 @pytest.mark.parametrize("value", ["5.5.94", " 5.5.93", "../5.5.15"])
-def test_unsupported_rejected_before_io(value, tmp_path, monkeypatch):
+def test_unsupported_rejected_before_io(value, tmp_path, monkeypatch, flags):
     monkeypatch.setattr(ci, "cli", lambda *a, **k: pytest.fail("CLI used"))
+    def lookup(property_name, *, java_executable, use_env):
+        pytest.fail("Java property queried before version rejection")
+    monkeypatch.setattr(ci.java_utilities, "lookup_property", lookup)
     with pytest.raises(ValueError, match="Unsupported LuckPerms version"):
-        ci.main(["--version", value, "--cache", str(tmp_path / "cache"), "--output", str(tmp_path / "out")])
+        ci.main(["--version", value, "--cache", str(tmp_path / "cache"), "--output", str(tmp_path / "out")] + flags)
     assert not (tmp_path / "cache").exists() and not (tmp_path / "out").exists()
 
 
@@ -266,6 +270,96 @@ def test_malformed_failure_evidence_preserves_original_failure_json(tmp_path, mo
     report = json.loads((tmp_path / 'out/results.json').read_text())
     assert report['status'] == 'FAIL' and report['error_type'] == 'RuntimeError'
     assert report['stages']['ABI' if evidence != 'unreadable_log' else 'COMPILE'] == 'FAIL'
+
+
+@pytest.mark.parametrize("raw", ["25.0.1+8-LTS", "  21.0.9+10-LTS\n"])
+def test_java_toolchain_queries_public_property_once_and_keeps_javac(raw, monkeypatch):
+    calls = []
+    monkeypatch.setenv("JAVA_HOME", "C:/not-the-explicit-java")
+    env = {"PATH": "compile-path", "JAVA_TOOL_OPTIONS": "-Xmx256m"}
+    def lookup(property_name, *, java_executable, use_env):
+        calls.append((property_name, java_executable, use_env))
+        return raw
+    def executor(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return "javac 25.0.1\n"
+    monkeypatch.setattr(ci.java_utilities, "lookup_property", lookup)
+    assert ci.java_toolchain(executor=executor, env=env) == {
+        "java": raw.strip(), "javac": "javac 25.0.1"}
+    assert calls == [("java.runtime.version", "java", False),
+                     (["javac", "-version"], {"env": env, "timeout": 10})]
+    assert ci.os.environ["JAVA_HOME"] == "C:/not-the-explicit-java"
+
+
+@pytest.mark.parametrize("value", [None, "", " \n", 25, "25.0.1\n25.0.2", 'openjdk version "25.0.1"',
+    "TOKEN=private", "https://private.example/key", "\x00opaque", "25.\x00private", "２５.０.１", "25." + "1" * 126])
+def test_java_toolchain_rejects_missing_or_non_scalar_property(value, monkeypatch):
+    def lookup(property_name, *, java_executable, use_env):
+        assert (property_name, java_executable, use_env) == ("java.runtime.version", "java", False)
+        return value
+    monkeypatch.setattr(ci.java_utilities, "lookup_property", lookup)
+    with pytest.raises(ValueError, match="Java runtime version property"):
+        ci.java_toolchain(executor=lambda *a, **k: pytest.fail("javac used after invalid Java property"))
+
+
+def test_java_toolchain_property_error_stops_before_javac(monkeypatch):
+    failure = OSError("synthetic missing executable")
+    def lookup(property_name, *, java_executable, use_env):
+        assert (property_name, java_executable, use_env) == ("java.runtime.version", "java", False)
+        raise failure
+    monkeypatch.setattr(ci.java_utilities, "lookup_property", lookup)
+    with pytest.raises(OSError) as raised:
+        ci.java_toolchain(executor=lambda *a, **k: pytest.fail("javac used after query failure"))
+    assert raised.value is failure
+
+
+def test_java_toolchain_keeps_javac_failure(monkeypatch):
+    def lookup(property_name, *, java_executable, use_env):
+        return "25.0.1+8-LTS"
+    def executor(argv, **kwargs):
+        assert argv == ["javac", "-version"] and kwargs == {"env": None, "timeout": 10}
+        raise RuntimeError("javac exit=9")
+    monkeypatch.setattr(ci.java_utilities, "lookup_property", lookup)
+    with pytest.raises(RuntimeError, match="javac exit=9"):
+        ci.java_toolchain(executor=executor)
+
+
+def test_build_uses_shared_toolchain_and_fresh_source_receipt(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(ci, "ROOT", tmp_path / "repo")
+    monkeypatch.setattr(ci, "test_bridge_helper", lambda: SimpleNamespace(source_sha256=lambda: "a" * 64))
+    env = {"PATH": "compile-path"}
+    monkeypatch.setattr(ci, "build_environment", lambda: env)
+    calls = []
+    def lookup(property_name, *, java_executable, use_env):
+        calls.append((property_name, java_executable, use_env))
+        return "25.0.1+8-LTS\n"
+    monkeypatch.setattr(ci.java_utilities, "lookup_property", lookup)
+    def executor(argv, **kwargs):
+        calls.append((argv, kwargs))
+        assert kwargs["env"] is env
+        if argv == ["javac", "-version"]:
+            assert kwargs == {"env": env, "timeout": 10}
+            return "javac 25.0.1\n"
+        assert argv == ["pwsh", "-NoProfile", "-File", str(ci.ROOT / "java-editor-bridge/build.ps1"),
+                        "-LpVersion", "5.5.93", "-LpCache", str(tmp_path / "cache"),
+                        "-OfficialLibs", str(tmp_path / "cache/libs")]
+        assert kwargs["cwd"] == ci.ROOT and kwargs["timeout"] is None
+        kwargs["log"].write_text("synthetic build evidence")
+        artifacts = ci.ROOT / "java-editor-bridge/target/lp-5.5.93"
+        artifacts.mkdir(parents=True)
+        with zipfile.ZipFile(artifacts / "editor-bridge-1.0.0-lp-5.5.93.jar", "w") as jar:
+            jar.writestr("Fixture.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x41")
+        for name in ("java-suites.json", "test-results.txt", "official-abi-refs.txt", "production-javap.txt"):
+            (artifacts / name).write_text("synthetic raw evidence")
+    output = tmp_path / "output"
+    output.mkdir()
+    evidence = ci.build("5.5.93", tmp_path / "cache", output, executor=executor)
+    assert evidence["toolchain"] == {"java": "25.0.1+8-LTS", "javac": "javac 25.0.1"}
+    assert calls[0] == ("java.runtime.version", "java", False) and len(calls) == 3
+    fresh = output / "editor-bridge-1.0.0-lp-5.5.93.jar"
+    assert json.loads(fresh.with_suffix(".source.json").read_text()) == {
+        "source_sha256": "a" * 64, "bridge_sha256": ci.digest(fresh), "bridge_size": fresh.stat().st_size}
 
 
 def test_build_environment_utf8_is_child_only(monkeypatch):

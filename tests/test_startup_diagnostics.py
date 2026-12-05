@@ -16,14 +16,14 @@ spec.loader.exec_module(diag)
 
 
 @pytest.mark.parametrize('width', [1, 7, 4096])
-def test_production_drain_keeps_late_exception_and_strict_frames(width):
+def test_diagnostic_drain_keeps_late_exception_and_strict_frames(width):
     async def run():
         stream = asyncio.StreamReader()
         sink = diag.StreamEvidence()
         raw = b'ordinary discarded output\n' * 500 + (
             b'java.lang.NullPointerException: default opaqueRootSecret\n'
             b'\tat org.oblp.editorbridge.BridgeServer.health(BridgeServer.java:123)\n')
-        task = asyncio.create_task(process._drain(stream, sink))
+        task = asyncio.create_task(diag._drain(stream, sink))
         for offset in range(0, len(raw), width):
             stream.feed_data(raw[offset:offset + width])
             await asyncio.sleep(0)
@@ -152,18 +152,17 @@ async def test_subclass_adopts_original_owner_and_preserves_exit_check(monkeypat
     assert diag.snapshot(evidence)['source'] == 'JVM stream observation'
 
 
-async def test_explicit_version_capture_remains_original_protocol(monkeypatch):
-    child = FakeProcess(True)
-    child.stderr = asyncio.StreamReader()
-    child.stderr.feed_data(b'openjdk version "21.0.1"\n')
-    child.stderr.feed_eof()
-    monkeypatch.setattr(process.asyncio, 'create_subprocess_exec', AsyncMock(return_value=child))
-    evidence, capture = {}, (bytearray(), bytearray())
-    owner = diag.observed_process_class(process.ManagedJavaProcess, evidence)()
-    await owner._start_argv(('java', '-version'), None, {}, 1, capture)
-    await asyncio.gather(*owner._drainers)
-    await owner.close(1)
-    assert capture[1] == b'openjdk version "21.0.1"\n' and evidence == {}
+async def test_property_query_does_not_create_runtime_observer(monkeypatch):
+    calls, evidence = [], {}
+    def lookup(name, **kwargs):
+        calls.append((name, kwargs))
+        return '21'
+    monkeypatch.setattr(process.java_utilities, 'lookup_property', lookup)
+    monkeypatch.setattr(process.asyncio, 'create_subprocess_exec', AsyncMock(side_effect=AssertionError('Runtime owner must not perform property query')))
+    monkeypatch.setattr(process, 'ManagedJavaProcess', diag.observed_process_class(process.ManagedJavaProcess, evidence))
+    assert await process.check_java_version('configured-java') == 21
+    assert calls == [('java.specification.version', {'java_executable': 'configured-java', 'use_env': False})]
+    assert evidence == {}
 
 
 async def test_late_spawn_retains_sink_after_constructor_seam_restored(monkeypatch):

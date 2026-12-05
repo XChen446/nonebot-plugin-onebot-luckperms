@@ -45,6 +45,57 @@ def test_source_copy_exact_guard_allowlist(tmp_path, version):
     assert '"'+version+'",' not in rejection
 
 
+@pytest.mark.parametrize("version", ["5.5.93", "5.5.94"])
+def test_candidate_build_uses_shared_toolchain_once_and_preserves_build_contract(tmp_path, monkeypatch, version):
+    import zipfile
+    c = ci.compatibility()
+    env = {"PATH": "compile-path", "JAVA_TOOL_OPTIONS": "-Xmx256m"}
+    monkeypatch.setattr(c, "build_environment", lambda: env)
+    calls, helpers = [], []
+    original_toolchain = c.java_toolchain
+    def toolchain(*, executor, env):
+        helpers.append(env)
+        return original_toolchain(executor=executor, env=env)
+    monkeypatch.setattr(c, "java_toolchain", toolchain)
+    def lookup(property_name, *, java_executable, use_env):
+        calls.append((property_name, java_executable, use_env))
+        return "25.0.1+8-LTS\n"
+    monkeypatch.setattr(c.java_utilities, "lookup_property", lookup)
+    def executor(argv, **kwargs):
+        calls.append((argv, kwargs))
+        assert kwargs["env"] is env
+        if argv == ["javac", "-version"]:
+            assert kwargs == {"env": env, "timeout": 10}
+            return "javac 25.0.1\n"
+        source = kwargs["cwd"]
+        assert argv == ["pwsh", "-NoProfile", "-File", str(source / "build.ps1"),
+                        "-LpVersion", version, "-LpCache", str(tmp_path / "cache"),
+                        "-OfficialLibs", str(tmp_path / "cache/libs")]
+        assert kwargs["timeout"] is None
+        assert (source / f"src/profile/{version}/java/org/oblp/editorbridge/LpProfile.java").is_file()
+        kwargs["log"].write_text("synthetic build evidence")
+        artifacts = source / "target" / ("lp-" + version)
+        artifacts.mkdir(parents=True)
+        with zipfile.ZipFile(artifacts / f"editor-bridge-1.0.0-lp-{version}.jar", "w") as jar:
+            jar.writestr("Fixture.class", b"\xca\xfe\xba\xbe\x00\x00\x00\x41")
+        for name in ("java-suites.json", "test-results.txt", "official-abi-refs.txt", "production-javap.txt"):
+            (artifacts / name).write_text("synthetic raw evidence")
+    cache, output = tmp_path / "cache", tmp_path / "output"
+    cache.mkdir()
+    output.mkdir()
+    manifest = cache / "candidate.json"
+    manifest.write_text(json.dumps({"spec": {"version": version}}))
+    fresh, evidence = ci.build_candidate(cache, output, version, executor=executor)
+    assert helpers == [env]
+    assert calls[0] == ("java.runtime.version", "java", False) and len(calls) == 3
+    assert evidence["toolchain"] == {"java": "25.0.1+8-LTS", "javac": "javac 25.0.1"}
+    assert evidence["profile"] == "lp-" + version
+    assert json.loads(manifest.read_text()) == {"spec": {"version": version},
+        "bridge_sha256": c.digest(fresh), "bridge_size": fresh.stat().st_size,
+        "source_sha256": c.test_bridge_helper().source_sha256()}
+    assert not list(output.glob("ci-source-*"))
+
+
 def test_copy_layer_map_not_number():
     layer={'digest':'sha256:'+'e'*64,'size':1,'mediaType':'application/vnd.oci.image.layer.v1.tar+gzip'}
     manifest={'layers':[layer]}

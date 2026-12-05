@@ -257,7 +257,7 @@ def build_candidate(cache, output, version=None, executor=None):
     executor = executor or c.cli
     source_sha = c.test_bridge_helper().source_sha256()
     env = c.build_environment()
-    toolchain = {name: executor([name, "-version"], env=env, timeout=10).strip() for name in ("java", "javac")}
+    toolchain = c.java_toolchain(executor=executor, env=env)
     with tempfile.TemporaryDirectory(prefix="ci-source-", dir=output) as directory:
         source = candidate_source_copy(directory, version)
         log = output / "build.log"

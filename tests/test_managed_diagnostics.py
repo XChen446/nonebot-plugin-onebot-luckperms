@@ -79,7 +79,7 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     monkeypatch.setattr(sessions, "get_editor_manager", lambda: None)
     version_check = AsyncMock(return_value=21)
     monkeypatch.setattr(process, "check_java_version", version_check)
-    monkeypatch.setenv("GH_TOKEN", "fake-download-only-token")
+    monkeypatch.setenv("OBLP_MANAGED_TEST_JAVA", "C:/Java With Spaces/java.exe")
     monkeypatch.setattr(managed, "warm_dependencies", lambda *args: None)
     monkeypatch.delenv("OBLP_MANAGED_TEST_CACHE", raising=False)
     monkeypatch.setattr(runtime.aiohttp, "ClientSession", HealthSession)
@@ -106,7 +106,7 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     report = {"mode": "lifecycle", "status": "PASS"}
     with pytest.raises(runtime.ManagedStandaloneError, match="authentication/status"):
         await managed.real_cycle(root, tmp_path, "lifecycle", report, [])
-    assert "GH_TOKEN" not in version_check.call_args.kwargs["env"]
+    version_check.assert_awaited_once_with("C:/Java With Spaces/java.exe")
     assert len(allocated) == 1 and root._service is None and not root._initialized
     assert allocated[0].state == ("closing" if cleanup_fails else "closed")
     assert not allocated[0]._process.alive

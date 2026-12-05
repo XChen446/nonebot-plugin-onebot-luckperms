@@ -8,7 +8,7 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms.standalone import process as module
 from nonebot_plugin_onebot_luckperms.standalone.process import (
-    JavaVersionError, ManagedJavaProcess, ManagedProcessError, check_java_version,
+    ManagedJavaProcess, ManagedProcessError,
 )
 
 _REAL_SPAWN = asyncio.create_subprocess_exec
@@ -207,56 +207,20 @@ async def test_real_living_process_closed_but_unrelated_process_untouched(monkey
         await asyncio.wait_for(unrelated.wait(), 5)
 
 
-@pytest.mark.parametrize("text,expected", [
-    ('openjdk version "21.0.7" 2025-04-15', 21),
-    ('java version "22.0.2" 2024-07-16', 22),
-    ('openjdk 25.0.1 2025-10-21', 25),
-    ('openjdk version "21-ea"', 21),
-    ('java version "1.8.0_412"', None),
-    ('openjdk version "17.0.12"', None),
-    ('garbage 999 secret', None),
-    ('not-java version "21.0.1"', None),
-    ('openjdk version "21malicious"', None),
-])
-async def test_java_version_only_controlled_python(monkeypatch, text, expected):
-    calls = []
-    controlled_spawn(monkeypatch, "import os; os.write(2," + repr(text.encode()) + ")", calls=calls)
-    if expected is None:
-        with pytest.raises(JavaVersionError) as error:
-            await check_java_version("C:/Java With Spaces/java.exe")
-        assert text not in str(error.value)
-    else:
-        assert await check_java_version("C:/Java With Spaces/java.exe") == expected
-    assert calls[0][0] == ("C:/Java With Spaces/java.exe", "-version")
-
-
-async def test_java_missing_and_nonzero_fail_safely(monkeypatch):
-    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", AsyncMock(
-        side_effect=FileNotFoundError("TOKEN secret"),
-    ))
-    with pytest.raises(JavaVersionError) as error:
-        await check_java_version("missing")
-    assert "secret" not in str(error.value)
-    controlled_spawn(monkeypatch, 'import sys; sys.stderr.write(\'openjdk version "21"\'); sys.exit(2)')
-    with pytest.raises(JavaVersionError):
-        await check_java_version()
-
-
-async def test_java_check_timeout_reaps_and_capture_bounded(monkeypatch):
-    child = FakeProcess()
-    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
-    signals = []
-    monkeypatch.setattr(ManagedJavaProcess, "_signal", lambda self, kill: (signals.append(kill), child.finish()))
-    with pytest.raises(JavaVersionError):
-        await check_java_version(timeout=0.01)
-    await asyncio.sleep(0)
-    assert signals == [False] and child.exited.is_set()
+async def test_drain_discards_all_output_and_waits_for_eof():
     stream = asyncio.StreamReader()
-    stream.feed_data(b"x" * 50000)
-    stream.feed_eof()
-    captured = bytearray()
-    await module._drain(stream, captured)
-    assert len(captured) == 8192
+    task = asyncio.create_task(module._drain(stream))
+    try:
+        for chunk in (b"x" * 50000, b"\xffTOKEN=private" * 8192):
+            stream.feed_data(chunk)
+            await asyncio.sleep(0)
+            assert not task.done()
+        stream.feed_eof()
+        assert await asyncio.wait_for(task, 1) is None
+        assert stream.at_eof()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 
 async def test_concurrent_second_start_does_not_close_first(monkeypatch, paths):
@@ -301,36 +265,6 @@ async def test_close_during_pending_spawn_reaps_owned_child(monkeypatch, paths):
     assert owner.state == "closed" and not owner.alive
 
 
-async def test_java_check_cancel_during_cleanup_propagates_after_reaping(monkeypatch):
-    child = FakeProcess()
-    child.stdout = asyncio.StreamReader()  # Hold EOF after version exit.
-    child.stderr = asyncio.StreamReader()
-    child.stdout.feed_data(b'openjdk version "21"')
-    child.finish(0)
-    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
-    capture_entered = asyncio.Event()
-    original_drain = module._drain
-
-    async def observed_drain(stream, capture=None):
-        capture_entered.set()
-        await original_drain(stream, capture)
-
-    monkeypatch.setattr(module, "_drain", observed_drain)
-    task = asyncio.create_task(check_java_version())
-    await capture_entered.wait()
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-    assert child.returncode == 0
-
-
-async def test_java_version_invalid_utf8_and_both_streams_flood(monkeypatch):
-    controlled_spawn(monkeypatch,
-        "import os; os.write(2,b'openjdk version \\\"21.0.1\\\"\\n\\xff'); "
-        "chunk=b'x'*65536; [(os.write(1,chunk),os.write(2,chunk)) for _ in range(8)]")
-    assert await asyncio.wait_for(check_java_version(), 10) == 21
-
-
 async def test_kill_reaper_stuck_caller_bounded_then_confirmed_exit(monkeypatch, paths):
     child = FakeProcess()
     killed = asyncio.Event()
@@ -358,31 +292,6 @@ async def test_kill_reaper_stuck_caller_bounded_then_confirmed_exit(monkeypatch,
     child.finish(-9)
     await asyncio.wait_for(owner.wait_closed(), 0.5)
     assert owner.state == "closed" and not owner.alive
-
-
-async def test_java_stuck_spawn_total_deadline_and_late_reap(monkeypatch):
-    entered, release, reaped = asyncio.Event(), asyncio.Event(), asyncio.Event()
-    child = FakeProcess()
-
-    async def spawn(*args, **kwargs):
-        entered.set()
-        await release.wait()
-        return child
-
-    def signal(self, kill):
-        child.finish()
-        reaped.set()
-
-    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", spawn)
-    monkeypatch.setattr(ManagedJavaProcess, "_signal", signal)
-    task = asyncio.create_task(check_java_version(timeout=0.02))
-    await entered.wait()
-    with pytest.raises(JavaVersionError):
-        await asyncio.wait_for(task, 0.5)
-    assert not release.is_set() and not child.exited.is_set()
-    release.set()
-    await asyncio.wait_for(reaped.wait(), 0.5)
-    assert child.exited.is_set()
 
 
 async def test_background_late_spawn_exception_observed(monkeypatch, paths):
@@ -414,8 +323,6 @@ async def test_public_timeout_validation_before_spawn(monkeypatch, paths, bad):
         await owner.start(*paths, startup_timeout=bad)
     with pytest.raises(ValueError):
         await owner.close(timeout=bad)
-    with pytest.raises(ValueError):
-        await check_java_version(timeout=bad)
     spawn.assert_not_called()
     assert owner.state == "new"
 

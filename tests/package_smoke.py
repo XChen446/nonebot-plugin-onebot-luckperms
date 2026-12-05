@@ -32,6 +32,11 @@ def main():
     # Keep Popen a class: Windows asyncio subclasses it during import.
     subprocess.Popen.__init__ = forbidden
 
+    # Import the library under the same no-network/no-process guards. Inspect
+    # its public entry point, but never call it (property lookup launches Java).
+    import java_utilities
+    assert callable(java_utilities.lookup_property)
+
     import nonebot
     nonebot.init(driver="~aiohttp", _env_file=None)
     assert nonebot.load_plugin("nonebot_plugin_localstore") is not None
@@ -41,6 +46,7 @@ def main():
     assert plugin is not None, "NoneBot failed to load installed plugin"
     module = plugin.module
     roots = {Path(sysconfig.get_path(key)).resolve() for key in ("purelib", "platlib")}
+    assert any(Path(java_utilities.__file__).resolve().is_relative_to(root) for root in roots)
     for name, loaded in tuple(sys.modules.items()):
         if name == PACKAGE or name.startswith(PACKAGE + "."):
             location = Path(loaded.__file__).resolve()
@@ -94,8 +100,19 @@ def main():
     distribution = metadata.distribution("nonebot-plugin-onebot-luckperms")
     assert any(str(file) == f"{PACKAGE}/py.typed" for file in distribution.files)
     assert distribution.version == module.__version__
-    # All executable Java assets are obtained from the fixed official release at
-    # runtime. Even plugin-owned bridge outputs must not be embedded in the wheel.
+    from packaging.requirements import Requirement
+    from packaging.utils import canonicalize_name
+    java_requirements = [Requirement(value) for value in distribution.requires or ()
+                         if canonicalize_name(Requirement(value).name) == "java-utilities"]
+    assert len(java_requirements) == 1, "wheel must declare the Java utility dependency"
+    java_requirement = java_requirements[0]
+    assert java_requirement.marker is None and str(java_requirement.specifier) == "<1,>=0.3.0"
+    java_distribution = metadata.distribution("java-utilities")
+    assert java_distribution.version in java_requirement.specifier
+    if java_distribution.version == "0.3.0":
+        assert not java_distribution.requires, "locked Java utility has no third-party dependencies"
+    # Plugin-owned executable Java assets come from the official release at
+    # runtime, never this wheel. The dependency's own helper JAR is separate.
     shipped = {str(file).replace("\\", "/") for file in distribution.files}
     assert not any(name.endswith((".jar", ".class")) for name in shipped), "wheel must not carry Java binaries"
     assert not any("/standalone/resources/" in name for name in shipped), "wheel must not carry generated bridge resources"
