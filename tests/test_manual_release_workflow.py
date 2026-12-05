@@ -170,7 +170,7 @@ def steps(document, role):
 
 
 def inline_steps(document, role):
-    found = [s for s in steps(document, role) if "release-gate.py --mode recheck" in s.get("run", "") and not 'gh release edit "$VERIFIED_TAG"' in s.get("run", "")]
+    found = [s for s in steps(document, role) if "release-gate.py --mode recheck" in s.get("run", "") and not 'gh api --method PATCH "repos/$REPOSITORY/releases/$VERIFIED_RELEASE_ID" -F draft=false --silent' in s.get("run", "")]
     assert found, "actual trusted tag gate command must exist"
     return found
 
@@ -460,9 +460,11 @@ def test_privileged_jobs_never_checkout_install_test_build_or_execute_app_source
                         assert words[:2] == ["python", "-I"]
                         assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py", "trusted-tools/scripts/verify-bridge-assets.py"}
                     else:
-                        assert role == "release" and line.startswith(('gh release create "$VERIFIED_TAG"', 'gh release edit "$VERIFIED_TAG"'))
-                        assert ("--verify-tag" in line and "--draft" in line) if line.startswith("gh release create") else line.endswith("--draft=false")
-                        assert not re.search(r"--target|git\s+tag|gh\s+api|curl|wget", line)
+                        assert role == "release" and line.startswith(('gh release create "$VERIFIED_TAG"', 'gh api --method PATCH "repos/$REPOSITORY/releases/$VERIFIED_RELEASE_ID" -F draft=false --silent'))
+                        assert ("--verify-tag" in line and "--draft" in line) if line.startswith("gh release create") else line.endswith("-F draft=false --silent")
+                        assert not re.search(r"--target|git\s+tag|curl|wget", line)
+                        if line.startswith("gh api"):
+                            assert line == 'gh api --method PATCH "repos/$REPOSITORY/releases/$VERIFIED_RELEASE_ID" -F draft=false --silent'
         assert inline_steps(doc, role)
 
 
@@ -543,7 +545,7 @@ class Transport:
         path = request.full_url[len(base):]
         assert path == "" or path.startswith("/")
         assert not any(char in path for char in "#\\\r\n")
-        assert "?" not in path or re.fullmatch(r"/tags\?per_page=100&page=[1-9][0-9]*", path)
+        assert "?" not in path or path == '/releases?per_page=5' or re.fullmatch(r"/tags\?per_page=100&page=[1-9][0-9]*", path)
         assert not path.startswith("/actions/"), "historical run authorization forbidden"
         self.calls.append(path)
         if path in self.sequences and self.sequences[path]:
@@ -1158,15 +1160,19 @@ def release_metadata(root, dist, *, draft):
         assets.append({'id': index, 'name': path.name, 'state': 'uploaded', 'size': path.stat().st_size,
                        'digest': 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest(),
                        'browser_download_url': 'https://github.com/' + REPO + '/releases/download/' + TAG + '/' + path.name})
+    if draft:
+        for asset in assets:
+            asset['browser_download_url'] = asset['browser_download_url'].replace('/download/' + TAG + '/', '/download/untagged-ab1234/')
     return {'id': 10, 'tag_name': TAG, 'draft': draft, 'prerelease': False, 'assets': assets}
 
 
 @pytest.mark.parametrize('draft', [True, False])
-@pytest.mark.parametrize('attack', [None, 'missing-bridge', 'extra-asset', 'duplicate-name', 'duplicate-id', 'not-uploaded', 'missing-digest', 'wrong-digest', 'wrong-size', 'wrong-url', 'wrong-tag', 'wrong-draft', 'prerelease', 'redirect', 'origin', 'metadata-size'])
+@pytest.mark.parametrize('attack', [None, 'missing-bridge', 'extra-asset', 'duplicate-name', 'duplicate-id', 'not-uploaded', 'missing-digest', 'wrong-digest', 'wrong-size', 'wrong-url', 'wrong-tag', 'wrong-id', 'wrong-draft', 'prerelease', 'redirect', 'origin', 'metadata-size'])
 def test_actual_release_api_requires_complete_uploaded_independent_digest_assets(tmp_path, monkeypatch, transport, draft, attack):
     dist, _ = build_fixture(tmp_path, monkeypatch)
     root = tmp_path / 'bridge-assets'
-    path = '/releases/tags/' + TAG
+    path = '/releases/10' if draft else '/releases/tags/' + TAG
+    monkeypatch.setenv('VERIFIED_RELEASE_ID', '10')
     data = release_metadata(root, dist, draft=draft)
     if attack == 'missing-bridge':
         data['assets'].pop(0)
@@ -1181,6 +1187,8 @@ def test_actual_release_api_requires_complete_uploaded_independent_digest_assets
         data['assets'][0][field] = value
     elif attack == 'wrong-tag':
         data['tag_name'] = 'v0.2.1'
+    elif attack == 'wrong-id':
+        data['id'] = 11
     elif attack == 'wrong-draft':
         data['draft'] = not draft
     elif attack == 'prerelease':
@@ -1202,6 +1210,29 @@ def test_actual_release_api_requires_complete_uploaded_independent_digest_assets
     assert transport.responses[0].read_sizes in ([CAP + 1], [])
 
 
+@pytest.mark.parametrize('attack', [None, 'missing', 'duplicate', 'published', 'invalid-id'])
+def test_draft_identity_uses_release_list_not_public_tag_lookup(tmp_path, monkeypatch, transport, attack):
+    build_fixture(tmp_path, monkeypatch)
+    path = '/releases?per_page=5'
+    data = [{'id': 10, 'tag_name': TAG, 'draft': True, 'prerelease': False}]
+    if attack == 'missing': data.clear()
+    elif attack == 'duplicate': data.append(dict(data[0], id=11))
+    elif attack == 'published': data[0]['draft'] = False
+    elif attack == 'invalid-id': data[0]['id'] = True
+    transport.routes[path] = data
+    output = tmp_path / 'draft-output'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    module = load_tool('verify-bridge-assets.py')
+    args = ['--mode', 'draft-identity', '--directory', str(tmp_path)]
+    if attack is None:
+        assert module.main(args) == 0
+        assert output.read_text() == 'release_id=10\n'
+    else:
+        with pytest.raises(RuntimeError): module.main(args)
+        assert not output.exists()
+    assert transport.calls == [path]
+
+
 def test_release_order_and_separate_bridge_transport_are_explicit():
     doc = workflow()
     jobs, ids = doc['jobs'], roles(doc)
@@ -1219,10 +1250,18 @@ def test_release_order_and_separate_bridge_transport_are_explicit():
     commands = [s.get('run', '') for s in release['steps']]
     create = next(i for i, text in enumerate(commands) if text.startswith('gh release create'))
     draft = next(i for i, text in enumerate(commands) if '--mode release-draft ' in text)
-    edit = next(i for i, text in enumerate(commands) if 'gh release edit "$VERIFIED_TAG"' in text)
+    edit = next(i for i, text in enumerate(commands) if 'gh api --method PATCH "repos/$REPOSITORY/releases/$VERIFIED_RELEASE_ID" -F draft=false --silent' in text)
     public = next(i for i, text in enumerate(commands) if '--mode release-public ' in text)
-    assert create < draft < edit < public
-    assert commands[edit].splitlines() == ['python -I trusted-tools/scripts/release-gate.py --mode recheck', 'gh release edit "$VERIFIED_TAG" --draft=false']
+    identities = [(i, step) for i, step in enumerate(release['steps']) if step.get('id') == 'draft_identity']
+    assert len(identities) == 1
+    identity, step = identities[0]
+    assert create < identity < draft < edit < public
+    assert step['run'] == 'python -I trusted-tools/scripts/verify-bridge-assets.py --mode draft-identity --directory bridge-assets'
+    assert 'VERIFIED_RELEASE_ID' not in step['env']
+    for index in (draft, edit, public):
+        assert release['steps'][index]['env']['VERIFIED_RELEASE_ID'] == '${{ steps.draft_identity.outputs.release_id }}'
+    assert 'gh release delete' not in json.dumps(doc)
+    assert commands[edit].splitlines() == ['python -I trusted-tools/scripts/release-gate.py --mode recheck', 'gh api --method PATCH "repos/$REPOSITORY/releases/$VERIFIED_RELEASE_ID" -F draft=false --silent']
     assert 'bridge-assets/*.jar' in commands[create] and '--draft --verify-tag' in commands[create]
     assert '--clobber' not in json.dumps(doc)
     assert ids['release'] in needs(jobs[ids['publish']])
@@ -1250,7 +1289,7 @@ def test_actual_pre_publish_draft_tag_recheck_denies_upload_window_drift(tmp_pat
     build_fixture(tmp_path, monkeypatch)
     step = next(s for s in steps(workflow(), 'release') if s.get('name') == 'Publish only the complete verified draft')
     lines = step['run'].splitlines()
-    assert lines == ['python -I trusted-tools/scripts/release-gate.py --mode recheck', 'gh release edit "$VERIFIED_TAG" --draft=false']
+    assert lines == ['python -I trusted-tools/scripts/release-gate.py --mode recheck', 'gh api --method PATCH "repos/$REPOSITORY/releases/$VERIFIED_RELEASE_ID" -F draft=false --silent']
     assert step['env']['EXPECTED_SHA'] == '${{ needs.verify.outputs.sha }}'
     assert step['env']['REQUESTED_TAG'] == '${{ needs.verify.outputs.tag }}'
     path = '/git/ref/tags/' + TAG

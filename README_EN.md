@@ -118,6 +118,13 @@ Use the CI results for the exact tested commit. Skipped external tests are not p
 
 Runtime download policy is documented in the [configuration example](<.env.example>). Read-only upstream probes have a separate 120-second window. Integration tests share a request budget and cooldown. Unknown upload, apply, trust and permission-write outcomes are not replayed. Stress tests stop on HTTP 429.
 
+## Release recovery
+
+The publishing workflow does not overwrite, delete or recreate an existing Release.
+If a run fails after creating a draft, rerunning stops at creation.
+Preserve the draft and verify the original run's tag, asset hashes and acceptance results before a separate recovery.
+If PyPI upload fails after publication, preserve the usable Release. Do not overwrite a version or move its tag blindly.
+
 ## License
 
 MIT

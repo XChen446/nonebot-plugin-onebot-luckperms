@@ -207,7 +207,9 @@ CI 使用精确哈希依赖锁，构建和 wheel 安装不二次解析依赖。�
 
 需预先配置对应 `pypi` / `testpypi` environment 和 Trusted Publisher，工作流文件名保持 `publish.yml`。GitHub Release 先以草稿上传并校验两个桥 JAR、两个 Python 包和两份制品清单，资产完整可下载后才公开，再允许 PyPI 上传，避免安装时缺桥。发布前的 CI 使用同一源码构建并校验的桥资产，不依赖尚未发布的 Release；这些测试入口不向生产加载器开放任意本地 JAR。
 
-PyPI 与 GitHub Release 不是原子事务；如 Release 已公开、PyPI 失败，应保留可用资产并人工核查恢复，不能盲目覆盖版本或标签。
+警告：工作流不覆盖、删除或重建已有 Release。草稿创建后失败，重跑会在创建步骤停止。保留草稿，核对原运行的标签、制品摘要和验收结果后单独恢复。
+
+PyPI 与 GitHub Release 不是原子事务。Release 公开后，如果 PyPI 上传失败，保留可用资产并人工恢复。禁止盲目覆盖版本或标签。
 
 ## License
 

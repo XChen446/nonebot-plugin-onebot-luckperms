@@ -99,6 +99,34 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError('GitHub redirects forbidden')
 
 
+def draft_identity(env):
+    """Locate the newly created draft in a bounded newest-first release page."""
+    repo, tag, token = env['REPOSITORY'], env['VERIFIED_TAG'], env['GH_TOKEN']
+    require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}', repo), 'invalid repository')
+    require(token and '\r' not in token and '\n' not in token, 'invalid API token')
+    require(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+-]*)?', tag), 'invalid release tag')
+    require(env.get('GITHUB_API_URL', 'https://api.github.com') == 'https://api.github.com', 'fixed API origin required')
+    url = 'https://api.github.com/repos/' + repo + '/releases?per_page=5'
+    request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token,
+        'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=30) as response:
+        require(response.status == 200 and response.geturl() == url, 'unexpected release API response')
+        length = response.headers.get('Content-Length')
+        require(length is None or (length.isdecimal() and int(length) <= MAX_METADATA), 'release API size exceeded')
+        raw = response.read(MAX_METADATA + 1)
+    require(len(raw) <= MAX_METADATA, 'release API size exceeded')
+    data = json.loads(raw, object_pairs_hook=unique_object)
+    require(isinstance(data, list) and len(data) <= 5, 'invalid release list')
+    matches = [item for item in data if isinstance(item, dict) and item.get('tag_name') == tag]
+    require(len(matches) == 1 and matches[0].get('draft') is True
+            and matches[0].get('prerelease') is False, 'unique stable draft required')
+    identity = matches[0].get('id')
+    require(type(identity) is int and identity > 0, 'invalid release identity')
+    with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+        output.write('release_id=' + str(identity) + '\n')
+
+
 def release_assets(bridge_root, package_root, env, *, draft):
     """Read only fixed GitHub API metadata; authenticate all uploaded asset bytes."""
     repo, tag, token = env['REPOSITORY'], env['VERIFIED_TAG'], env['GH_TOKEN']
@@ -117,7 +145,11 @@ def release_assets(bridge_root, package_root, env, *, draft):
     for suffix, key in (('.whl', 'WHEEL_SHA'), ('.tar.gz', 'SDIST_SHA'), ('manifest.json', 'MANIFEST_SHA')):
         selected = [h for n, (_, h) in expected.items() if n.endswith(suffix)]
         require(len(selected) == 1 and selected[0] == digest(env[key]), 'independent package hash mismatch')
-    url = 'https://api.github.com/repos/' + repo + '/releases/tags/' + urllib.parse.quote(tag, safe='')
+    release_id = env.get('VERIFIED_RELEASE_ID')
+    if draft:
+        require(isinstance(release_id, str) and re.fullmatch(r'[1-9][0-9]*', release_id), 'exact draft release ID required')
+    suffix = release_id if draft else 'tags/' + urllib.parse.quote(tag, safe='')
+    url = 'https://api.github.com/repos/' + repo + '/releases/' + suffix
     request = urllib.request.Request(url, method='GET', headers={
         'Authorization': 'Bearer ' + token, 'Accept': 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28'})
@@ -132,6 +164,9 @@ def release_assets(bridge_root, package_root, env, *, draft):
     require(isinstance(document, dict) and document.get('tag_name') == tag, 'release tag mismatch')
     require(document.get('draft') is draft and document.get('prerelease') is False, 'release visibility mismatch')
     require(type(document.get('id')) is int and document['id'] > 0, 'invalid release identity')
+    if release_id is not None:
+        require(isinstance(release_id, str) and re.fullmatch(r'[1-9][0-9]*', release_id)
+                and document['id'] == int(release_id), 'release identity mismatch')
     assets = document.get('assets')
     require(isinstance(assets, list) and len(assets) == 6, 'exact release inventory required')
     seen, ids = set(), set()
@@ -146,16 +181,29 @@ def release_assets(bridge_root, package_root, env, *, draft):
         require(asset.get('state') == 'uploaded' and type(asset.get('size')) is int and asset['size'] == expected_size, 'incomplete release upload')
         require(asset.get('digest') == 'sha256:' + expected_hash, 'GitHub asset digest differs from producer bytes')
         browser = 'https://github.com/' + repo + '/releases/download/' + urllib.parse.quote(tag, safe='') + '/' + urllib.parse.quote(name, safe='')
-        require(asset.get('browser_download_url') == browser, 'unexpected browser asset URL')
+        actual_url = asset.get('browser_download_url')
+        if draft:
+            prefix = 'https://github.com/' + repo + '/releases/download/'
+            require(isinstance(actual_url, str) and actual_url.startswith(prefix), 'unexpected browser asset URL')
+            segments = actual_url[len(prefix):].split('/')
+            require(len(segments) == 2 and segments[1] == urllib.parse.quote(name, safe='')
+                    and (segments[0] == urllib.parse.quote(tag, safe='')
+                         or re.fullmatch(r'untagged-[0-9a-f]+', segments[0])), 'unexpected draft asset URL')
+        else:
+            require(actual_url == browser, 'unexpected browser asset URL')
     require(seen == set(expected), 'missing release assets')
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--mode', choices=('create', 'recheck', 'release-draft', 'release-public'), required=True)
+    parser.add_argument('--mode', choices=('create', 'recheck', 'draft-identity', 'release-draft', 'release-public'), required=True)
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--package-directory', type=Path)
     args = parser.parse_args(argv)
+    if args.mode == 'draft-identity':
+        draft_identity(os.environ)
+        print('Verified draft release identity')
+        return 0
     outputs = bridge_assets(args.directory, os.environ, consumer=args.mode != 'create')
     if args.mode == 'create':
         with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as stream:
