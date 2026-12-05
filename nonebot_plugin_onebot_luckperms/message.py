@@ -18,6 +18,7 @@ from typing import Dict, Optional
 import yaml
 
 from nonebot.log import logger
+from .faults import Fault, OperationResult
 
 _DEFAULT_MESSAGES: Dict[str, str] = {
     "deny": "Permission denied. You do not have the required permission node.",
@@ -58,11 +59,21 @@ _DEFAULT_MESSAGES: Dict[str, str] = {
     "primary_group_set": "User {entity} primary group set to {group}.",
     "permission_denied": "你没有执行此命令的权限，请联系管理员。",
     "backend_unavailable": "官方后端暂不可用，请稍后查询或联系管理员。",
-    "backend_auth_failed": "官方后端鉴权失败，请管理员检查后端凭据与授权；这不是聊天用户权限拒绝。",
+    "backend_auth_failed": "后端鉴权失败，不是用户权限拒绝。管理员检查后端凭据和授权。",
     "backend_rejected": "官方后端拒绝了请求，请检查参数或联系管理员；未自动重试。",
     "target_not_found": "目标不存在，请检查用户、组或轨道标识。",
     "invalid_arguments": "参数无效。用法：{usage}",
-    "write_unknown": "写入结果未知，请求可能已生效；请查询官方状态，勿重复提交。未自动重试或回滚。",
+    "write_unknown": "写入结果未知，可能已生效。查询官方状态，勿重复提交。系统未自动重试或回滚。",
+    "delivery_failed": "操作结果已记录，消息送达失败。查询状态，禁止重复提交。",
+    "operation_completed": "操作已确认完成。",
+    "operation_partial": "操作部分完成。查询官方状态，勿重复提交。系统未自动重试或回滚。",
+    "fault_identity": "身份解析失败，请检查身份绑定或联系管理员。",
+    "fault_context": "权限上下文不可用，请联系管理员。",
+    "fault_configuration": "配置不可用，请管理员检查配置。",
+    "fault_filesystem": "本地文件操作失败，请联系管理员。",
+    "fault_integrity": "制品校验失败，未使用未验证制品。",
+    "fault_compatibility": "版本兼容检查失败，请联系管理员。",
+    "fault_internal": "内部操作失败，请联系管理员。",
     "editor_unconfigured": "编辑器桥未配置或不可用，请联系管理员配置官方 Java 编辑扩展。",
     "editor_opened": "Web 编辑器已开启：{url}\n保存后请手动使用 /lp applyedits <应用码>；不会实时自动应用。",
     "editor_manual": "保存编辑后，请手动使用 /lp applyedits <应用码>；不会实时自动应用。",
@@ -89,33 +100,29 @@ async def load_messages(path: Optional[str] = None):
 
     p = Path(path)
 
-    # If file doesn't exist, try to export defaults
-    if not await asyncio.to_thread(p.exists):
-        try:
-            await _export_defaults(str(p))
-            logger.info(f"Default message file created at {path}")
-        except Exception as e:
-            logger.warning(f"Could not create message file at {path}: {e}")
-        return
-
     try:
+        exists = await asyncio.to_thread(p.exists)
+        if not exists:
+            await _export_defaults(str(p))
+            logger.info("Default message file created")
+            return
         raw = await asyncio.to_thread(_read_file, p)
         if not raw.strip():
-            logger.warning(f"Message file {path} is empty, using defaults")
+            logger.warning("Message file is empty; using defaults")
             return
         custom = yaml.safe_load(raw) or {}
         if not isinstance(custom, dict):
-            logger.warning(f"Message file {path} is not a valid YAML mapping, using defaults")
+            report_fault(Fault("configuration", "message_load", "message"))
             return
         for k, v in custom.items():
             if k in _messages and isinstance(v, str):
                 _messages[k] = v
         _loaded_path = p
-        logger.info(f"Messages loaded from {path} ({len(custom)} overrides)")
-    except yaml.YAMLError as e:
-        logger.error(f"YAML parse error in {path}: {e}")
-    except Exception as e:
-        logger.error(f"Failed to load message file {path}: {e}")
+        logger.info("Message templates loaded")
+    except yaml.YAMLError:
+        report_fault(Fault("configuration", "message_load", "message"))
+    except Exception:
+        report_fault(Fault("filesystem", "message_load", "message"))
 
 
 def _read_file(p: Path) -> str:
@@ -180,6 +187,7 @@ def msg(key: str, **kwargs) -> str:
     even in custom legacy templates. Use usage only for locally produced help.
     """
     template = _messages.get(key, _DEFAULT_MESSAGES.get(key, key))
+    template = _SECRET_TEXT.sub(_REDACTED, _URL_TEXT.sub(_safe_url, template))
     if kwargs:
         try:
             safe = {name: _safe_parameter(name, value) for name, value in kwargs.items()}
@@ -203,7 +211,17 @@ def format_backend_error(error: Exception, operation_is_write: bool = False,
     """
     # Both BackendHTTPError and BridgeHTTPError expose a numeric status. No
     # dependency on transport implementation or remote exception text is needed.
-    status = getattr(error, "status", None)
+    from .backend.models import BackendError
+    from .editor.bridge import BridgeError
+    if isinstance(error, BridgeError):
+        result = getattr(error, "result", None)
+        if result is not None:
+            return format_fault(error.fault, result)
+        fault = error.fault or Fault("http", "read", "bridge", status=getattr(error, "status", None))
+        if operation_is_write:
+            return format_fault(fault, OperationResult("unknown", True, fault=fault))
+        return format_fault(fault)
+    status = error.status if isinstance(error, BackendError) and hasattr(error, "status") else None
     if type(status) is int:
         if status in (401, 403):
             return "backend_auth_failed"
@@ -219,7 +237,7 @@ async def _export_defaults(path: str):
     p = Path(path)
     await asyncio.to_thread(p.parent.mkdir, parents=True, exist_ok=True)
     await asyncio.to_thread(_write_yaml, p, _DEFAULT_MESSAGES)
-    logger.info(f"Default message template exported to {path}")
+    logger.info("Default message template exported")
 
 
 def _write_yaml(p: Path, data: dict):
@@ -228,3 +246,47 @@ def _write_yaml(p: Path, data: dict):
             data,
             f, allow_unicode=True, default_flow_style=False, sort_keys=False,
         )
+
+
+def format_fault(fault: Fault, result: OperationResult | None = None) -> str:
+    """Map controlled facts; result evidence outranks the failure category."""
+    if not isinstance(fault, Fault) or (result is not None and not isinstance(result, OperationResult)):
+        raise TypeError("Expected a safe fault/result")
+    if result is not None:
+        if result.outcome == "completed":
+            return "delivery_failed" if result.delivery == "failed" else "operation_completed"
+        if result.outcome == "partial":
+            return "editor_partial" if fault.source == "bridge" else "operation_partial"
+        if result.outcome == "unknown":
+            return "editor_unknown" if fault.source == "bridge" else "write_unknown"
+    if fault.phase == "send":
+        return "delivery_failed"
+    if fault.category == "backend_auth":
+        return "backend_auth_failed"
+    if fault.category == "authorization":
+        return "editor_rejected" if fault.source == "bridge" else "permission_denied"
+    if fault.category == "not_initialized":
+        return "not_initialized"
+    if fault.category == "arguments":
+        return "invalid_arguments"
+    if fault.category in ("identity", "context", "configuration", "filesystem", "integrity", "compatibility", "internal"):
+        return "fault_" + fault.category
+    if fault.category == "http" and fault.status is not None and 400 <= fault.status < 500 and fault.status not in (408, 429):
+        return "editor_rejected" if fault.source == "bridge" else "backend_rejected"
+    return "backend_unavailable"
+
+
+def report_fault(fault: Fault, result: OperationResult | None = None) -> None:
+    """Emit only validated scalar tokens, not exception text, paths or payloads."""
+    if not isinstance(fault, Fault) or (result is not None and not isinstance(result, OperationResult)):
+        raise TypeError("Expected a safe fault/result")
+    # A fixed field layout avoids arbitrary mapping/object formatting by loggers.
+    try:
+        logger.warning("OBLP fault category={} phase={} source={} status={} code={} attempts={} requests={} outcome={} write_attempted={} delivery={}",
+                       fault.category, fault.phase, fault.source, fault.status, fault.code,
+                       fault.attempts, fault.requests, result.outcome if result else None,
+                       result.write_attempted if result else None, result.delivery if result else None)
+    except Exception:
+        # Diagnostics cannot replace a source fault or confirmed business result.
+        # Do not recursively report a broken sink. Cancellation still propagates.
+        pass

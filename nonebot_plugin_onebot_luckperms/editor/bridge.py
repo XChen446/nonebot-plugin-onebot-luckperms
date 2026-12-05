@@ -21,6 +21,9 @@ import aiohttp
 from yarl import URL
 
 from ..backend.models import BackendError, ContextSet
+from ..faults import Fault, OperationResult, BRIDGE_FAULT_CODES, BRIDGE_CODE_CATEGORIES
+from dataclasses import replace
+from functools import wraps
 
 _MAX_BYTES = 2 * 1024 * 1024
 _CODE = re.compile(r"[A-Za-z0-9]{1,128}\Z", re.ASCII)
@@ -41,7 +44,7 @@ _HEALTH_CONTRACTS = {
 
 class TrustResponse(TypedDict):
     sessionId: str
-    status: Literal["trusted", "rejected"]
+    status: Literal["trusted", "rejected", "partial", "unknown"]
 
 
 class EditorEvent(TypedDict, total=False):
@@ -67,7 +70,8 @@ def validate_events(data: object, session_id: str) -> EventsResponse:
     of Unicode control/format characters (including bidi overrides).
     """
     try:
-        if not isinstance(data, dict) or data.get("sessionId") != session_id:
+        if (not isinstance(data, dict) or set(data) - {"sessionId", "currentSessionId", "events", "expiresAt", "secondary"}
+                or data.get("sessionId") != session_id):
             raise ValueError
         current = data["currentSessionId"]
         if not isinstance(current, str) or not _CODE.fullmatch(current):
@@ -81,7 +85,7 @@ def validate_events(data: object, session_id: str) -> EventsResponse:
         checked = []
         types = {"trust_required", "connected", "applied", "rejected", "partial", "unknown", "closed", "followup_failed"}
         for item in events:
-            if (not isinstance(item, dict) or set(item) - {"type", "nonce", "browser", "newSessionId", "changes", "expiresAt"}
+            if (not isinstance(item, dict) or set(item) - {"type", "nonce", "browser", "newSessionId", "changes", "expiresAt", "fault", "secondary"}
                     or not isinstance(item.get("type"), str) or item["type"] not in types):
                 raise ValueError
             event = dict(item)
@@ -109,12 +113,33 @@ def validate_events(data: object, session_id: str) -> EventsResponse:
                                           if not unicodedata.category(c).startswith("C")
                                           and unicodedata.category(c) not in {"Zl", "Zp"}
                                           and c not in "[]")[:160]
+            if "fault" in event:
+                if event["type"] in {"partial", "unknown"}:
+                    _wire_fault(event["fault"], route="apply", allowed=_EVENT_CODES, phases=frozenset(("verify", "apply")))
+                elif event["type"] == "rejected":
+                    _wire_fault(event["fault"], route="apply", allowed=frozenset(("permission_denied", "argument_permission_denied")), phases=frozenset(("apply",)))
+                else:
+                    raise ValueError
+            if "secondary" in event:
+                if event["type"] == "followup_failed":
+                    if not isinstance(event["secondary"], list) or len(event["secondary"]) > 8:
+                        raise ValueError
+                    for reason in event["secondary"]:
+                        _wire_fault(reason, route="apply", allowed=_FOLLOWUP_CODES, phases=frozenset(("followup",)))
+                elif event["type"] in {"partial", "unknown", "closed"}:
+                    _secondary(event["secondary"], "events")
+                else:
+                    raise ValueError
             checked.append(event)
         if current != session_id:
             followups = [event for event in checked if event.get("newSessionId") == current]
             if not followups or followups[-1].get("expiresAt") != expiry:
                 raise ValueError
-        return {"sessionId": session_id, "currentSessionId": current, "events": checked, "expiresAt": expiry}
+        result = {"sessionId": session_id, "currentSessionId": current, "events": checked, "expiresAt": expiry}
+        if "secondary" in data:
+            _secondary(data["secondary"], "events")
+            result["secondary"] = data["secondary"]
+        return result
     except (ValueError, TypeError, KeyError, UnicodeError):
         raise BridgeProtocolError("Invalid editor bridge events response") from None
 
@@ -124,13 +149,19 @@ class BridgeError(BackendError):
 
 
 class BridgeHTTPError(BridgeError):
-    def __init__(self, status: int):
+    def __init__(self, status: int, *, code: str | None = None, fault: Fault | None = None):
         self.status = status
-        super().__init__(f"Editor bridge request failed (HTTP {status})")
+        self.code = code if type(code) is str and code in BRIDGE_FAULT_CODES else None
+        super().__init__(f"Editor bridge request failed (HTTP {status})", fault=fault or
+                         Fault(BRIDGE_CODE_CATEGORIES[self.code] if self.code else "http",
+                               "initialize", "bridge", status=status, code=self.code))
+        self.result: OperationResult | None = None
 
 
 class BridgeProtocolError(BridgeError):
     """The bridge response violated its wire contract."""
+    def __init__(self, *args, fault: Fault | None = None):
+        super().__init__(*args, fault=fault or Fault("protocol", "read", "bridge"))
 
 
 def _text(value: object, label: str, *, limit: int = 4096) -> str:
@@ -230,6 +261,171 @@ def _json_tree(value: object) -> None:
             _json_tree(item)
 
 
+_ROUTE_PHASE = {"/health": "health", "/v1/editor/sessions": "open",
+                "/v1/editor/apply": "apply", "/v1/editor/trust": "trust",
+                "/v1/editor/events": "events"}
+_WRITES = frozenset(("open", "apply", "trust"))
+_RULES: dict[str, tuple[frozenset[int], dict[str, frozenset[str]], bool]] = {}
+
+
+def _rules(codes, statuses, routes, *, uncertain=False):
+    for code in codes.split():
+        _RULES[code] = (frozenset(statuses), {route: frozenset(phases) for route, phases in routes.items()}, uncertain)
+
+
+_all = {route: ("initialize",) for route in ("health", "open", "apply", "trust", "events")}
+for _code, _status in (("unauthorized", 401), ("invalid_request", 400), ("body_too_large", 413),
+                       ("method_not_allowed", 405), ("unsupported_media_type", 415), ("not_found", 404)):
+    _rules(_code, (_status,), _all)
+_rules("bridge_busy bridge_closed operation_cancelled", (503,), {r: ("initialize",) for r in ("open", "apply", "trust", "events")})
+_rules("permission_denied argument_permission_denied", (403,), {r: (r,) for r in ("open", "apply", "trust", "events")})
+for _code, _status in (("session_identity_mismatch", 403), ("unknown_session", 404), ("session_expired", 410), ("session_not_ready", 409)):
+    _rules(_code, (_status,), {r: (r,) for r in ("apply", "trust", "events")})
+_rules("proposal_session_mismatch scope_expansion protected_inheritance structural_edit_forbidden node_edit_unsupported trust_meta_tampered", (403,), {"apply": ("apply",)})
+_rules("protected_group", (403,), {"open": ("open",), "apply": ("apply",)})
+_rules("holder_not_found", (404,), {"open": ("open",)})
+_rules("holder_limit", (413,), {"open": ("open",)})
+_rules("official_session_unavailable", (409,), {"apply": ("apply",)})
+_rules("invalid_nonce", (403,), {"trust": ("trust",)})
+_rules("invalid_nonce_format", (400,), {"trust": ("trust",)})
+_rules("stale_generation", (409,), {"events": ("events",)})
+_rules("snapshot_conflict", (409,), {"apply": ("apply", "verify"), "trust": ("trust", "verify")}, uncertain=True)
+_rules("holder_missing socket_unavailable", (409, 503), {"open": ("open",), "apply": ("apply", "verify"), "trust": ("trust", "verify")}, uncertain=True)
+for _code, _status in (("trust_side_effect_conflict", 409), ("trust_readback_failed", 503), ("trust_rejected", 403)):
+    _rules(_code, (_status,), {"trust": ("verify",)}, uncertain=True)
+_rules("backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported internal_version_incompatible incompatible_bytebin_key internal_failure", (503,), {"open": ("open",), "apply": ("apply", "verify"), "trust": ("trust", "verify"), "events": ("events",), "health": ("health",)}, uncertain=True)
+_rules("operation_timeout", (504,), {r: (r,) for r in ("open", "apply", "trust", "events")}, uncertain=True)
+del _all, _code, _status
+
+_CLEANUP_CODES = frozenset(("internal_failure", "backend_unavailable"))
+_FOLLOWUP_CODES = frozenset("permission_denied argument_permission_denied bytebin_unavailable session_limit engine_closed backend_unavailable internal_failure internal_version_incompatible".split())
+_EVENT_CODES = frozenset("backend_unavailable internal_failure internal_version_incompatible snapshot_conflict holder_missing".split())
+
+
+def _wire_fault(value: object, *, route: str, status: int | None = None,
+                allowed: frozenset[str] | None = None, phases: frozenset[str] | None = None) -> Fault:
+    if not isinstance(value, dict) or set(value) != {"code", "phase"}:
+        raise ValueError
+    code, phase = value["code"], value["phase"]
+    if type(code) is not str or code not in BRIDGE_FAULT_CODES or type(phase) is not str:
+        raise ValueError
+    if allowed is not None:
+        if code not in allowed or phase not in phases:
+            raise ValueError
+    else:
+        statuses, routes, _ = _RULES[code]
+        if route not in routes or phase not in routes[route] or (status is not None and status not in statuses):
+            raise ValueError
+    return Fault(BRIDGE_CODE_CATEGORIES[code], phase, "bridge", status=status, code=code)
+
+
+def _secondary(value: object, route: str, *, followup: bool = False) -> tuple[Fault, ...]:
+    if not isinstance(value, list) or len(value) > 8:
+        raise ValueError
+    checked = []
+    for item in value:
+        if followup and isinstance(item, dict) and item.get("phase") == "followup":
+            checked.append(_wire_fault(item, route=route, allowed=_FOLLOWUP_CODES, phases=frozenset(("followup",))))
+        else:
+            checked.append(_wire_fault(item, route=route, allowed=_CLEANUP_CODES, phases=frozenset(("cleanup", "close"))))
+    return tuple(checked)
+
+
+def _legacy_rejected(code: str, status: int, route: str) -> bool:
+    statuses, routes, uncertain = _RULES[code]
+    if status not in statuses or route not in routes:
+        return False
+    if uncertain:
+        return route == "trust" and code == "socket_unavailable" and status == 409
+    if code == "argument_permission_denied" and route == "trust":
+        return False
+    return route in _WRITES
+
+
+def _http_error(status: int, data: object, route: str) -> BridgeHTTPError:
+    write = route in _WRITES
+    fallback = Fault("protocol", route, "bridge", status=status)
+    outcome, attempted, fault, secondary = ("unknown" if write else "not_started"), write, fallback, ()
+    try:
+        if not isinstance(data, dict) or set(data) - {"status", "error", "outcome", "writeAttempted", "secondary"} or data.get("status") != "rejected":
+            raise ValueError
+        error = data["error"]
+        new = bool(set(data) & {"outcome", "writeAttempted", "secondary"})
+        if not isinstance(error, dict) or set(error) - {"code", "message", "phase"} or "code" not in error:
+            raise ValueError
+        if "message" in error and type(error["message"]) is not str:
+            raise ValueError
+        if new != ("phase" in error) or (new and not {"outcome", "writeAttempted"}.issubset(data)):
+            raise ValueError
+        code = error["code"]
+        if type(code) is not str or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", code, re.ASCII):
+            raise ValueError
+        if code not in BRIDGE_FAULT_CODES:
+            fault = Fault("http", route, "bridge", status=status)
+        else:
+            statuses, routes, uncertain = _RULES[code]
+            if status not in statuses or route not in routes:
+                raise ValueError
+            phase = error.get("phase", next(iter(routes[route] - {"verify"}), "verify"))
+            fault = _wire_fault({"code": code, "phase": phase}, route=route, status=status)
+            if new:
+                attempted = data["writeAttempted"]
+                outcome = data["outcome"]
+                if type(attempted) is not bool or type(outcome) is not str:
+                    raise ValueError
+                if not write:
+                    valid = outcome == "not_started" and not attempted
+                elif code == "operation_timeout" or phase == "verify":
+                    valid = outcome == "unknown" and attempted
+                elif uncertain:
+                    valid = (outcome, attempted) in (("rejected", False), ("unknown", True))
+                else:
+                    valid = outcome == "rejected" and not attempted
+                if not valid:
+                    raise ValueError
+                secondary = _secondary(data.get("secondary", []), route, followup=route == "apply")
+            elif _legacy_rejected(code, status, route):
+                outcome, attempted = "rejected", False
+    except (ValueError, KeyError, TypeError):
+        outcome, attempted, fault, secondary = ("unknown" if write else "not_started"), write, fallback, ()
+    caught = BridgeHTTPError(status, code=fault.code, fault=fault)
+    caught.result = OperationResult(outcome, attempted, fault=fault, secondary=secondary)
+    return caught
+
+
+def bridge_operation_result(data: dict, route: str) -> OperationResult:
+    """Requires a response validated and request-bound by the client."""
+    new = bool(set(data) & {"outcome", "writeAttempted", "fault", "secondary"})
+    if new and not {"outcome", "writeAttempted"}.issubset(data):
+        raise ValueError
+    status = data.get("status")
+    outcome = "completed" if route == "open" or status in ("applied", "no_changes", "trusted") else "partial" if status == "partial" else "unknown"
+    attempted = True
+    if new:
+        if type(data["writeAttempted"]) is not bool or type(data["outcome"]) is not str:
+            raise ValueError
+        expected = ("rejected", False) if route == "trust" and status == "rejected" else (outcome, True)
+        if (data["outcome"], data["writeAttempted"]) != expected:
+            raise ValueError
+        outcome, attempted = expected
+    fault = None
+    if "fault" in data:
+        if outcome not in ("partial", "unknown"):
+            raise ValueError
+        fault = _wire_fault(data["fault"], route=route)
+        primary_codes = frozenset("snapshot_conflict holder_missing socket_unavailable trust_side_effect_conflict trust_readback_failed trust_rejected backend_not_ready backend_unavailable bytebin_unavailable engine_closed session_limit unsupported internal_version_incompatible incompatible_bytebin_key internal_failure operation_timeout".split())
+        if (fault.code not in primary_codes or fault.phase not in ("apply", "trust", "verify")
+                or (fault.code in {"snapshot_conflict", "holder_missing", "socket_unavailable"} and fault.phase != "verify")
+                or (fault.code == "operation_timeout" and (route != "apply" or outcome != "unknown"))):
+            raise ValueError
+    elif outcome in ("partial", "unknown"):
+        if new:
+            raise ValueError
+        fault = Fault("unavailable", route, "bridge")
+    secondary = _secondary(data.get("secondary", []), route, followup=route == "apply")
+    return OperationResult(outcome, attempted, (route,) if outcome == "completed" else (), fault, secondary)
+
+
 class EditorBridgeClient:
     def __init__(self, base_url: str, api_key: str, timeout: float = 20):
         self._base_url = _base_url(base_url)
@@ -263,7 +459,7 @@ class EditorBridgeClient:
     async def _request(self, method: str, path: str, payload: dict | None = None,
                        statuses: tuple[int, ...] = (200,)) -> dict:
         if self._closed:
-            raise BridgeError("Editor bridge client is closed; call start explicitly to reopen")
+            raise BridgeError("Editor bridge client is closed; call start explicitly to reopen", fault=Fault("unavailable", "initialize", "bridge"))
         body = None
         if payload is not None:
             try:
@@ -275,7 +471,7 @@ class EditorBridgeClient:
         await self.start()
         session = self._session
         if session is None or session.closed:
-            raise BridgeError("Editor bridge client is closed")
+            raise BridgeError("Editor bridge client is closed", fault=Fault("unavailable", "initialize", "bridge"))
         headers = {"Accept": "application/json", "Authorization": f"Bearer {self._api_key}"}
         if body is not None:
             headers["Content-Type"] = "application/json"
@@ -285,7 +481,20 @@ class EditorBridgeClient:
             async with session.request(method, self._base_url + path, data=body,
                                        headers=headers, allow_redirects=False) as response:
                 if response.status not in statuses:
-                    raise BridgeHTTPError(response.status)
+                    error_data = None
+                    try:
+                        if response.content_type == "application/json" and (response.content_length is None or response.content_length <= _MAX_BYTES):
+                            error_chunks = bytearray()
+                            async for chunk in response.content.iter_chunked(65536):
+                                error_chunks.extend(chunk)
+                                if len(error_chunks) > _MAX_BYTES:
+                                    raise ValueError
+                            error_data = json.loads(error_chunks.decode("utf-8"), object_pairs_hook=_object_pairs,
+                                                    parse_constant=_constant, parse_float=_float)
+                            _json_tree(error_data)
+                    except (ValueError, UnicodeError, RecursionError, aiohttp.ClientError, asyncio.TimeoutError, OSError):
+                        pass
+                    raise _http_error(response.status, error_data, _ROUTE_PHASE[path])
                 if response.content_type != "application/json":
                     raise BridgeProtocolError("Expected editor bridge JSON content type")
                 if response.content_length is not None and response.content_length > _MAX_BYTES:
@@ -307,13 +516,19 @@ class EditorBridgeClient:
         except BridgeError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-            raise BridgeError("Editor bridge transport failed; write outcome may be unknown") from None
+            route = _ROUTE_PHASE[path]
+            fault = Fault("transport", route, "bridge")
+            caught = BridgeError("Editor bridge transport failed; write outcome may be unknown" if route in _WRITES
+                                 else "Editor bridge transport failed", fault=fault)
+            caught.result = OperationResult("unknown" if route in _WRITES else "not_started", route in _WRITES, fault=fault)
+            raise caught from None
 
     async def health(self) -> dict:
         data = await self._request("GET", "/health")
         version, mode = data.get("version"), data.get("mode")
         lp_version, profile = data.get("luckPermsVersion"), data.get("profile")
-        if (type(data.get("healthy")) is not bool or type(version) is not str or type(mode) is not str
+        if (set(data) - {"healthy", "version", "mode", "luckPermsVersion", "profile"}
+                or type(data.get("healthy")) is not bool or type(version) is not str or type(mode) is not str
                 or type(lp_version) is not str
                 or ("profile" in data and type(profile) is not str)
                 or (version, mode, lp_version, profile) not in _HEALTH_CONTRACTS):
@@ -343,6 +558,9 @@ class EditorBridgeClient:
             payload["realtime"] = realtime
         data = await self._request("POST", "/v1/editor/sessions", payload, statuses=(200, 201))
         try:
+            if set(data) - {"sessionId", "url", "expiresAt", "scope", "snapshot", "realtime", "outcome", "writeAttempted", "secondary"}:
+                raise ValueError
+            bridge_operation_result(data, "open")
             session_id = _text(data["sessionId"], "session id", limit=128)
             if not _CODE.fullmatch(session_id) or data["url"] != "https://luckperms.net/editor/" + session_id:
                 raise ValueError
@@ -373,10 +591,16 @@ class EditorBridgeClient:
             raise ValueError("Invalid editor session id or trust nonce")
         payload.update(sessionId=session_id, nonce=nonce)
         data = await self._request("POST", "/v1/editor/trust", payload)
-        if (data.get("sessionId") != session_id or not isinstance(data.get("status"), str)
-                or data["status"] not in {"trusted", "rejected"}):
-            raise BridgeProtocolError("Invalid editor bridge trust response")
-        return {"sessionId": session_id, "status": data["status"]}
+        try:
+            if (set(data) - {"sessionId", "status", "outcome", "writeAttempted", "fault", "secondary"}
+                    or data.get("sessionId") != session_id or type(data.get("status")) is not str
+                    or data["status"] not in {"trusted", "rejected", "partial", "unknown"}
+                    or (data["status"] in {"partial", "unknown"} and "outcome" not in data)):
+                raise ValueError
+            bridge_operation_result(data, "trust")
+        except (ValueError, TypeError, KeyError):
+            raise BridgeProtocolError("Invalid editor bridge trust response") from None
+        return data
 
     async def events(self, session_id: str, owner: str,
                      bot_id: str, contexts: ContextSet) -> EventsResponse:
@@ -395,9 +619,54 @@ class EditorBridgeClient:
             raise ValueError("Invalid editor session id or apply code")
         payload.update(sessionId=session_id, code=code)
         data = await self._request("POST", "/v1/editor/apply", payload)
-        if (not isinstance(data.get("status"), str)
-                or data["status"] not in ("applied", "no_changes", "partial", "unknown")
-                or ("changes" in data and (type(data["changes"]) is not int or data["changes"] < 0))
-                or ("sessionId" in data and data["sessionId"] != session_id)):
-            raise BridgeProtocolError("Invalid editor bridge apply response")
+        try:
+            new = bool(set(data) & {"outcome", "writeAttempted", "fault", "secondary"})
+            # Old bridges may omit the ID. New result fields are accepted only
+            # with a strict ID bound to this request, before projecting outcomes.
+            if new and (type(data.get("sessionId")) is not str
+                        or not _CODE.fullmatch(data["sessionId"])
+                        or data["sessionId"] != session_id):
+                raise ValueError
+            if (set(data) - {"sessionId", "status", "changes", "retryable", "newSessionId", "expiresAt", "followupFailed", "outcome", "writeAttempted", "fault", "secondary"}
+                    or type(data.get("status")) is not str
+                    or data["status"] not in ("applied", "no_changes", "partial", "unknown")
+                    or ("changes" in data and (type(data["changes"]) is not int or not 0 <= data["changes"] <= 2147483647))
+                    or ("sessionId" in data and data["sessionId"] != session_id)
+                    or ("retryable" in data and data["retryable"] is not False)
+                    or (("newSessionId" in data) != ("expiresAt" in data))):
+                raise ValueError
+            result = bridge_operation_result(data, "apply")
+            if "newSessionId" in data:
+                if (result.outcome != "completed" or type(data["newSessionId"]) is not str
+                        or not _CODE.fullmatch(data["newSessionId"]) or data["newSessionId"] == session_id
+                        or type(data["expiresAt"]) is not int or not time.time() < data["expiresAt"] <= time.time() + 900):
+                    raise ValueError
+            if "followupFailed" in data and (data["followupFailed"] is not True or result.outcome != "completed"):
+                raise ValueError
+        except (ValueError, TypeError, KeyError):
+            raise BridgeProtocolError("Invalid editor bridge apply response") from None
         return data
+
+
+def _bridge_phase(function, phase):
+    @wraps(function)
+    async def run(*args, **kwargs):
+        try:
+            return await function(*args, **kwargs)
+        except BridgeError as error:
+            if error.fault is None:
+                error.fault = Fault("unavailable", phase, "bridge")
+            elif error.fault.phase == "read":
+                error.fault = replace(error.fault, phase=phase)
+            if getattr(error, "result", None) is None:
+                attempted = phase in _WRITES and error.fault.phase != "initialize"
+                error.result = OperationResult("unknown" if attempted else "not_started",
+                                               attempted, fault=error.fault)
+            raise
+    return run
+
+
+for _operation, _phase in (("health", "health"), ("create_session", "open"),
+                           ("apply", "apply"), ("trust", "trust"), ("events", "events")):
+    setattr(EditorBridgeClient, _operation, _bridge_phase(getattr(EditorBridgeClient, _operation), _phase))
+del _operation, _phase

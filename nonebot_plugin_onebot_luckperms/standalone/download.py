@@ -7,10 +7,12 @@ Transient GET failures use shared request/attempt limits, with no total deadline
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import zlib
 from pathlib import Path
@@ -18,7 +20,8 @@ from urllib.parse import urljoin, urlsplit
 
 import aiohttp
 
-from .retry import ReadRetryBudgetAsync, ReadRetryExhausted, RETRY_STATUSES
+from ..faults import Fault
+from .retry import ReadRetryBudgetAsync, ReadRetryExhausted, RETRY_STATUSES, cleanup_call, report_failure
 
 from .versions import (
     ArtifactPin, ALLOWED_BLOB_HOSTS, MAX_LAYER_BYTES, MAX_ARTIFACT_BYTES, MAX_TAR_BYTES,
@@ -39,6 +42,9 @@ _LAYER_TYPES = frozenset({"application/vnd.oci.image.layer.v1.tar+gzip", "applic
 
 class ArtifactError(RuntimeError):
     """Fail-closed provisioning error (remote bodies/tokens are never included)."""
+    def __init__(self, message, *, fault=None):
+        super().__init__(message)
+        self.fault = fault if isinstance(fault, Fault) else Fault("integrity", "validate", "artifact")
 
 
 def _path(name: str, *, directory: bool = False) -> str:
@@ -139,7 +145,7 @@ async def _response(session, url, *, token=None, blob=False, operation=None):
             try:
                 await operation.retry(status=status, retry_after=after)
             except ReadRetryExhausted as exc:
-                raise ArtifactError(f"artifact HTTP status {status}; {exc}") from None
+                raise ArtifactError(f"artifact HTTP status {status}; {exc}", fault=exc.fault) from None
         if response.status in (301, 302, 303, 307, 308):
             location = response.headers.get("Location")
             response.close()
@@ -154,7 +160,7 @@ async def _response(session, url, *, token=None, blob=False, operation=None):
         if response.status != 200:
             status = response.status
             response.close()
-            raise ArtifactError(f"artifact HTTP status {status}; no retry")
+            raise ArtifactError(f"artifact HTTP status {status}; no retry", fault=Fault("http", "download", "artifact", status=status, attempts=operation.attempts, requests=operation.budget.requests))
         if response.headers.get("Content-Encoding", "identity").lower() != "identity":
             response.close()
             raise ArtifactError("unexpected HTTP content encoding")
@@ -192,7 +198,7 @@ async def _blob(session, url, pin, layer, *, token, budget):
             try:
                 output = layer.open("wb")
             except OSError as exc:
-                raise ArtifactError("artifact filesystem failure") from exc
+                raise ArtifactError("artifact filesystem failure", fault=Fault("filesystem", "download", "artifact")) from None
             primary_error = None
             try:
                 async for chunk in response.content.iter_chunked(_CHUNK):
@@ -203,7 +209,7 @@ async def _blob(session, url, pin, layer, *, token, budget):
                         output.write(chunk)
                     except OSError as exc:
                         # Local writes must never become a transport retry.
-                        raise ArtifactError("artifact filesystem failure") from exc
+                        raise ArtifactError("artifact filesystem failure", fault=Fault("filesystem", "download", "artifact")) from None
                     digest.update(chunk)
             except BaseException as exc:
                 primary_error = exc
@@ -212,8 +218,9 @@ async def _blob(session, url, pin, layer, *, token, budget):
                 try:
                     output.close()
                 except OSError as exc:
+                    report_failure(exc, "cleanup", "artifact", "output")
                     if primary_error is None:
-                        raise ArtifactError("artifact filesystem failure") from exc
+                        raise ArtifactError("artifact filesystem failure", fault=Fault("filesystem", "download", "artifact")) from None
             if count != pin.compressed_size or "sha256:" + digest.hexdigest() != pin.layer_digest:
                 raise ArtifactError("layer digest or size mismatch")
         finally:
@@ -315,9 +322,18 @@ class _Tar:
             raise ArtifactError("incomplete tar or artifact hash mismatch")
 
 
+@contextmanager
+def _safe_file(path, mode):
+    file = path.open(mode)
+    try:
+        yield file
+    finally:
+        cleanup_call(file.close, primary=sys.exc_info()[1], resource="output")
+
+
 async def _extract(layer, pin, destination):
     decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
-    with layer.open("rb") as compressed, destination.open("wb") as output:
+    with _safe_file(layer, "rb") as compressed, _safe_file(destination, "wb") as output:
         tar = _Tar(pin, output)
         try:
             while chunk := compressed.read(_CHUNK):
@@ -342,6 +358,7 @@ async def _download(pin, destination, budget):
     # Same-volume unique attempts, removed only by this invocation.
     layer_fd = jar_fd = -1
     layer = jar = None
+    published = False
     try:
         destination.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         layer_fd, layer_name = tempfile.mkstemp(prefix=".layer-", dir=destination.parent)
@@ -388,25 +405,30 @@ async def _download(pin, destination, budget):
             await _extract(layer, pin, jar)
             await asyncio.sleep(0)
             os.replace(jar, destination)
+            published = True
     except ReadRetryExhausted as exc:
-        raise ArtifactError(str(exc)) from None
+        raise ArtifactError(str(exc), fault=exc.fault) from None
     except (aiohttp.ClientError, OSError) as exc:
-        raise ArtifactError("artifact transport or filesystem failure") from exc
+        raise ArtifactError("artifact transport or filesystem failure", fault=Fault("transport" if isinstance(exc, aiohttp.ClientError) else "filesystem", "download", "artifact")) from None
     finally:
-        try:
-            if layer_fd != -1:
-                os.close(layer_fd)
-        finally:
+        primary = sys.exc_info()[1]
+        first = None
+        actions = []
+        if layer_fd != -1:
+            actions.append(lambda: os.close(layer_fd))
+        if jar_fd != -1:
+            actions.append(lambda: os.close(jar_fd))
+        if layer is not None:
+            actions.append(lambda: layer.unlink(missing_ok=True))
+        if jar is not None:
+            actions.append(lambda: jar.unlink(missing_ok=True))
+        for action in actions:
             try:
-                if jar_fd != -1:
-                    os.close(jar_fd)
-            finally:
-                try:
-                    if layer is not None:
-                        layer.unlink(missing_ok=True)
-                finally:
-                    if jar is not None:
-                        jar.unlink(missing_ok=True)
+                cleanup_call(action, primary=primary or first, confirmed=published)
+            except BaseException as error:
+                first = error
+        if first is not None:
+            raise first
 
 
 async def download_artifact(pin: ArtifactPin, destination: Path) -> Path:

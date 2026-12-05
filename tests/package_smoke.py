@@ -25,6 +25,18 @@ def main():
     if sys.platform == "win32":
         import platform
         platform.system = lambda: "Windows"
+    # Windows asyncio may build its private self-pipe with socketpair's TCP
+    # fallback. Prepare infrastructure BEFORE application imports/guards; never
+    # exempt application loopback connections from the guards below.
+    import asyncio
+    loop = asyncio.new_event_loop()
+    try:
+        _guarded_smoke(loop)
+    finally:
+        loop.close()
+
+
+def _guarded_smoke(loop):
     socket.socket.connect = forbidden
     socket.socket.connect_ex = forbidden
     socket.create_connection = forbidden
@@ -58,12 +70,44 @@ def main():
         "register_node", "require", "require_any", "require_all", "get_context",
         "set_resolver", "ContextSet", "PermissionNode", "QueryOptions",
         "PermissionDecision", "get_backend", "LPContext",
-        "register_context_provider", "ContextProvider",
+        "register_context_provider", "ContextProvider", "get_startup_result",
+        "check_permission_result", "get_check_result", "Fault", "CheckResult",
+        "OperationResult", "format_fault", "report_fault",
     }
     assert expected <= set(module.__all__)
     assert len(module.__all__) == len(set(module.__all__))
     for name in module.__all__:
         assert hasattr(module, name), f"missing public export: {name}"
+    from nonebot_plugin_onebot_luckperms import adapter, faults, message
+    assert module.check_permission_result is adapter.check_permission_result
+    assert module.get_check_result is adapter.get_check_result
+    assert module.Fault is faults.Fault and module.CheckResult is faults.CheckResult
+    assert module.OperationResult is faults.OperationResult
+    assert module.format_fault is message.format_fault and module.report_fault is message.report_fault
+    import asyncio
+    async def diagnostic_readback():
+        assert asyncio.current_task() is not None
+        assert module.get_check_result() is None and module.get_context() is None
+        with socket.socket() as probe:
+            actions = (
+                lambda: probe.connect(("127.0.0.1", 1)),
+                lambda: probe.connect_ex(("127.0.0.1", 1)),
+                lambda: socket.create_connection(("127.0.0.1", 1)),
+                lambda: socket.getaddrinfo("localhost", 1),
+                lambda: subprocess.Popen([sys.executable, "-c", "pass"]),
+            )
+            for action in actions:
+                try:
+                    action()
+                except AssertionError as error:
+                    assert error.args == ("wheel smoke must not connect or launch a process",)
+                else:
+                    raise AssertionError("application isolation guard did not block")
+    loop.run_until_complete(diagnostic_readback())
+    assert module.get_startup_result() is None
+    fault = module.Fault("transport", "preread", "rest")
+    result = module.OperationResult("not_started", False, fault=fault)
+    assert module.format_fault(fault, result) == "backend_unavailable"
     assert plugin.metadata.config is module.OBLPConfig
     from pydantic import ValidationError
     config = module.OBLPConfig()
@@ -114,7 +158,9 @@ def main():
     # Plugin-owned executable Java assets come from the official release at
     # runtime, never this wheel. The dependency's own helper JAR is separate.
     shipped = {str(file).replace("\\", "/") for file in distribution.files}
-    assert not any(name.endswith((".jar", ".class")) for name in shipped), "wheel must not carry Java binaries"
+    assert not any(name.endswith((".jar", ".class", ".log")) for name in shipped), "wheel must not carry Java binaries or logs"
+    assert not any("report" in name.lower() or "/evidence/" in name or ".agent-teams" in name for name in shipped), "wheel must not carry diagnostic reports"
+    assert f"{PACKAGE}/faults.py" in shipped
     assert not any("/standalone/resources/" in name for name in shipped), "wheel must not carry generated bridge resources"
     from nonebot_plugin_onebot_luckperms.standalone.loader import ensure_bridge_resource, release_tag
     assert callable(ensure_bridge_resource)

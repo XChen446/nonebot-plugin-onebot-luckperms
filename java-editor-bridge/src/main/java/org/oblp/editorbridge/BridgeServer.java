@@ -55,6 +55,7 @@ final class BridgeServer implements AutoCloseable {
     boolean authenticated(String header) { String token=header!=null && header.startsWith("Bearer ")?header.substring(7):""; return MessageDigest.isEqual(keyHash,sha(token)); }
     private void handle(HttpExchange x) throws IOException {
         ScheduledFuture<?> closer=null;
+        String route=route(x.getRequestURI().getRawPath());
         try {
             closer=deadlines.schedule(x::close,config.timeoutSeconds()+5,TimeUnit.SECONDS);
             if(closed.get())throw new BridgeError(503,"bridge_closed","Bridge closed");
@@ -72,21 +73,33 @@ final class BridgeServer implements AutoCloseable {
             try { body=StrictJson.parse(new String(bytes,StandardCharsets.UTF_8)).getAsJsonObject(); } catch(RuntimeException e) { throw BridgeError.bad("Invalid JSON object"); }
             Future<JsonObject> f=submitOperation(path,body);
             try { send(x,200,awaitOperation(f,path,body,config.timeoutSeconds(),TimeUnit.SECONDS)); }
-            catch(CancellationException e) {throw new BridgeError(503,"operation_cancelled","Operation did not start before shutdown");} catch(ExecutionException e) { if(e.getCause() instanceof BridgeError b) throw b;Throwable cause=e.getCause();System.err.println("OBLP worker failure type="+cause.getClass().getName());for(StackTraceElement frame:cause.getStackTrace())System.err.println("  at "+frame);throw new BridgeError(503,cause instanceof LinkageError?"internal_version_incompatible":"backend_unavailable","Official backend operation failed"); }
-        } catch(BridgeError e) { JsonObject o=new JsonObject(),err=new JsonObject();err.addProperty("code",e.code);err.addProperty("message",e.getMessage());o.add("error",err);o.addProperty("status","rejected");send(x,e.http,o); }
-        catch(LinkageError e) {System.err.println("OBLP bridge linkage failure type="+e.getClass().getName());JsonObject o=new JsonObject(),err=new JsonObject();o.addProperty("status","rejected");err.addProperty("code","internal_version_incompatible");err.addProperty("message","Official internal linkage incompatible");o.add("error",err);send(x,503,o);}
-        catch(RejectedExecutionException e) { JsonObject o=new JsonObject(),err=new JsonObject();o.addProperty("status","rejected");err.addProperty("code","bridge_busy");err.addProperty("message","Bridge worker capacity reached");o.add("error",err);send(x,503,o); }
-        catch(InterruptedException e) { Thread.currentThread().interrupt(); }
-        catch(Throwable e) {System.err.println("OBLP HTTP boundary failure type="+e.getClass().getName());for(StackTraceElement frame:e.getStackTrace())System.err.println("  at "+frame);try {JsonObject o=new JsonObject(),err=new JsonObject();o.addProperty("status","rejected");err.addProperty("code","internal_failure");err.addProperty("message","Bridge internal failure");o.add("error",err);send(x,503,o);}catch(Throwable responseFailure){System.err.println("OBLP HTTP error response failure type="+responseFailure.getClass().getName());for(StackTraceElement frame:responseFailure.getStackTrace())System.err.println("  at "+frame);}}
+            catch(CancellationException e) {throw new BridgeError(503,"operation_cancelled","Not started");}
+            catch(ExecutionException e) {if(e.getCause() instanceof BridgeError b)throw b;throw new BridgeError(503,"internal_failure","Worker failed").classified(route);}
+        } catch(BridgeError e) {sendError(x,e.classified(route),route);}
+        catch(RejectedExecutionException e) {sendError(x,new BridgeError(503,"bridge_busy","Capacity").classified(route),route);}
+        catch(InterruptedException e) {Thread.currentThread().interrupt();BridgeError.diagnostic("unavailable",route);}
+        catch(Throwable e) {BridgeError.diagnostic("internal",route);try{sendError(x,new BridgeError(503,"internal_failure","Boundary failure").classified(route),route);}catch(Throwable ignored){BridgeError.diagnostic("transport","send");}}
         finally { if(closer!=null)closer.cancel(false);x.close(); }
     }
-    Future<JsonObject> submitOperation(String path,JsonObject body){return operations.submit(()->switch(path){case "/v1/editor/sessions"->engine.create(body);case "/v1/editor/apply"->engine.apply(body);case "/v1/editor/trust"->engine.trust(body);case "/v1/editor/events"->engine.events(body);default->throw new BridgeError(404,"not_found","Unknown endpoint");});}
+    static String route(String path){return switch(path){case "/health"->"health";case "/v1/editor/sessions"->"open";case "/v1/editor/apply"->"apply";case "/v1/editor/trust"->"trust";case "/v1/editor/events"->"events";default->"initialize";};}
+    static void sendError(HttpExchange x,BridgeError error,String route)throws IOException{
+        JsonObject out=new JsonObject(),fault=BridgeError.fault(error.code,error.phase);out.addProperty("status","rejected");out.add("error",fault);
+        boolean write=java.util.Set.of("open","apply","trust").contains(route);
+        out.addProperty("outcome",write?(error.writeAttempted?"unknown":"rejected"):"not_started");out.addProperty("writeAttempted",write&&error.writeAttempted);send(x,error.http,out);
+    }
+    Future<JsonObject> submitOperation(String path,JsonObject body){return operations.submit(()->{
+        String route=route(path);BridgeError.begin(route);
+        try{return switch(path){case "/v1/editor/sessions"->engine.create(body);case "/v1/editor/apply"->engine.apply(body);case "/v1/editor/trust"->engine.trust(body);case "/v1/editor/events"->engine.events(body);default->throw new BridgeError(404,"not_found","Unknown endpoint");};}
+        catch(BridgeError error){throw error.classified(route);}
+        catch(RuntimeException|LinkageError error){throw new BridgeError(503,error instanceof LinkageError?"internal_version_incompatible":"internal_failure","Worker failed").classified(route);}
+        finally{BridgeError.end();}
+    });}
     boolean operationsTerminated(){return operations.terminated();}
     static JsonObject awaitOperation(Future<JsonObject> future,String path,JsonObject body,long timeout,TimeUnit unit) throws InterruptedException,ExecutionException {
         try{return future.get(timeout,unit);}catch(TimeoutException e){
             // Observation timeout cannot roll back or cancel an already-started official write.
-            if(!path.endsWith("apply"))throw new BridgeError(504,"operation_timeout","Operation outcome unknown; do not automatically retry");
-            JsonObject out=new JsonObject();out.addProperty("status","unknown");out.addProperty("changes",0);out.addProperty("retryable",false);if(body.has("sessionId")&&body.get("sessionId").isJsonPrimitive())out.add("sessionId",body.get("sessionId"));return out;
+            if(!path.endsWith("apply"))throw BridgeError.timeout(route(path));
+            JsonObject out=OfficialEditorEngine.outcome("","unknown",0);out.add("fault",BridgeError.fault("operation_timeout","apply"));out.remove("sessionId");if(body.has("sessionId")&&body.get("sessionId").isJsonPrimitive())out.add("sessionId",body.get("sessionId"));return out;
         }
     }
     private static void send(HttpExchange x,int status,JsonObject body) throws IOException {byte[] data=body.toString().getBytes(StandardCharsets.UTF_8);x.getResponseHeaders().set("Content-Type","application/json; charset=utf-8");x.getResponseHeaders().set("Cache-Control","no-store");x.sendResponseHeaders(status,data.length);x.getResponseBody().write(data);}

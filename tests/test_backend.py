@@ -414,3 +414,25 @@ async def test_lifecycle_runtime_and_invalid_requests():
     await client.start()
     assert client._session is not first
     await client.close()
+
+
+@pytest.mark.parametrize('method,args,status,phase,category',[
+    ('health',(),403,'health','backend_auth'),
+    ('check',(UUID,'a',QueryOptions()),401,'permission_check','backend_auth'),
+    ('add_nodes',('user',UUID,[]),409,'add','http'),
+    ('remove_nodes',('user',UUID,[PermissionNode('a')]),503,'remove','http'),
+])
+async def test_fault_preserves_rest_operation_phase(method,args,status,phase,category):
+    async with scripted('Bearer TOPSECRET https://u:p@evil/',status,text=True) as (client,calls):
+        with pytest.raises(BackendHTTPError) as caught:
+            await getattr(client,method)(*args)
+        assert (caught.value.fault.category,caught.value.fault.phase,caught.value.fault.source) == (category,phase,'rest')
+        assert caught.value.fault.status == status and 'TOPSECRET' not in repr(vars(caught.value))
+        assert len(calls) == 1
+
+
+async def test_wire_validation_fault_is_permission_check_not_write():
+    async with scripted({'result':True}) as (client,calls):
+        with pytest.raises(BackendProtocolError) as caught:
+            await client.check(UUID,'a',QueryOptions())
+        assert caught.value.fault.category == 'protocol' and caught.value.fault.phase == 'permission_check'

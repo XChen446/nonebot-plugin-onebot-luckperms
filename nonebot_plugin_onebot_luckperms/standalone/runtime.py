@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import socket
 import stat
+import sys
 import tempfile
 
 import aiohttp
@@ -18,24 +19,31 @@ from .cache import ensure_cached_artifact
 from .loader import ensure_bridge_resource
 from .process import ManagedJavaProcess, check_java_version
 from .versions import resolve_version
+from ..faults import Fault
+from .retry import cleanup_call, report_failure
 
 
 _PENDING_CLEANUP: set[asyncio.Task] = set()
 
 
-def _retain_cleanup(coroutine):
+def _retain_cleanup(coroutine, *, resource="observer"):
     task = asyncio.create_task(coroutine)
     _PENDING_CLEANUP.add(task)
     def settled(done):
         _PENDING_CLEANUP.discard(done)
         if not done.cancelled():
-            done.exception()
+            error = done.exception()
+            if error is not None:
+                report_failure(error, "cleanup", "lifecycle", resource)
     task.add_done_callback(settled)
     return task
 
 
 class ManagedStandaloneError(RuntimeError):
     """Payload-free managed-service failure."""
+    def __init__(self, message, *, fault=None):
+        super().__init__(message)
+        self.fault = fault
 
 
 class _ManagedNotReady(ManagedStandaloneError):
@@ -44,7 +52,7 @@ class _ManagedNotReady(ManagedStandaloneError):
         self.status = status
         self.endpoint = endpoint
         # Never include response bodies, credentials or arbitrary request URLs.
-        super().__init__(f"Managed health is not ready (HTTP {status}, {endpoint})")
+        super().__init__(f"Managed health is not ready (HTTP {status}, {endpoint})", fault=Fault("http", "health", "lifecycle", status=status))
 
 
 def _reject_links(path: Path) -> None:
@@ -71,14 +79,19 @@ def _atomic_write(path: Path, content: bytes) -> None:
     if path.exists() and not path.is_file():
         raise ManagedStandaloneError("Managed output must be a regular file")
     fd, temporary = tempfile.mkstemp(prefix=".managed-", dir=path.parent)
+    published = False
     try:
-        with os.fdopen(fd, "wb") as stream:
+        stream = os.fdopen(fd, "wb")
+        try:
             stream.write(content)
             stream.flush()
             os.fsync(stream.fileno())
+        finally:
+            cleanup_call(stream.close, primary=sys.exc_info()[1], source="lifecycle", resource="output")
         os.replace(temporary, path)
+        published = True
     finally:
-        Path(temporary).unlink(missing_ok=True)
+        cleanup_call(lambda: Path(temporary).unlink(missing_ok=True), primary=sys.exc_info()[1], source="lifecycle", resource="artifact", confirmed=published)
 
 
 class _DataLease:
@@ -117,7 +130,7 @@ class _DataLease:
                 self.file.seek(0)
                 self.file.write(b"\0")
         except BaseException:
-            self.release()
+            cleanup_call(self.release, primary=sys.exc_info()[1], source="lifecycle", resource="lease")
             raise
 
     def release(self) -> None:
@@ -133,9 +146,10 @@ class _DataLease:
                     import fcntl
                     fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
         finally:
-            self.file.close()
-            self.file = None
-            self.locked = False
+            cleanup_call(self.file.close, primary=sys.exc_info()[1], source="lifecycle", resource="lease")
+            if self.file.closed:
+                self.file = None
+                self.locked = False
 
 
 def _ports() -> tuple[int, int]:
@@ -172,6 +186,9 @@ class ManagedStandalone:
         self.data_dir = Path(os.path.abspath(os.fspath(chosen_data)))
         chosen_cache = cache_dir or config.oblp_standalone_cache_dir
         self.cache_dir = Path(os.path.abspath(os.fspath(chosen_cache))) if chosen_cache else self.data_dir / "cache"
+        self._phase = "validate"
+        self.fault = None
+        self.completed_steps = ()
         self._state = "new"
         self._process = None
         self._lease = None
@@ -214,7 +231,12 @@ class ManagedStandalone:
         if self._state != "new":
             raise ManagedStandaloneError("Managed service is single-use or already starting")
         # Pure offline selector check precedes resource reads, Java and directory I/O.
-        spec = resolve_version(self.config.oblp_standalone_version)
+        try:
+            spec = resolve_version(self.config.oblp_standalone_version)
+        except ValueError as error:
+            error.fault = Fault("compatibility", "validate", "lifecycle")
+            self.fault = report_failure(error, "validate", "lifecycle", "service")
+            raise
         self._state = "starting"
         self._starting_task = asyncio.current_task()
         try:
@@ -223,11 +245,15 @@ class ManagedStandalone:
                 raise ManagedStandaloneError("Managed service close was requested during startup")
             self._state = "ready"
             return self
-        except BaseException:
+        except BaseException as primary:
+            self.fault = report_failure(primary, self._phase, "lifecycle", "service")
+            if isinstance(primary, Exception) and self.fault is not None:
+                primary.fault = self.fault
             self._state = "failed"
             try:
                 await self._cleanup()
-            except BaseException:
+            except BaseException as error:
+                report_failure(error, "cleanup", "lifecycle", "service")
                 # Never replace the original provisioning/cancellation failure.
                 pass
             raise
@@ -235,8 +261,13 @@ class ManagedStandalone:
             self._starting_task = None
 
     async def _start(self, spec):
+        self._phase = "download"
         bridge = await ensure_bridge_resource(spec.version, self.cache_dir)
+        self.completed_steps += ("download",)
+        self._phase = "java_probe"
         await check_java_version(self.config.oblp_java_command)
+        self.completed_steps += ("java_probe",)
+        self._phase = "cache"
         _private_directory(self.data_dir)
         self._lease = _DataLease(self.data_dir / ".managed.lock")
         await asyncio.wait_for(self._lease.acquire(), self.config.oblp_standalone_startup_timeout)
@@ -246,7 +277,7 @@ class ManagedStandalone:
         _reject_links(marker)
         if marker.exists():
             if not marker.is_file() or marker.stat().st_size > 128 or marker.read_text("ascii") != spec.version:
-                raise ManagedStandaloneError("Managed data directory belongs to another version")
+                raise ManagedStandaloneError("Managed data directory belongs to another version", fault=Fault("compatibility", "cache", "lifecycle"))
         else:
             if any(data.iterdir()):
                 raise ManagedStandaloneError("Refusing to adopt existing unmarked LuckPerms data")
@@ -258,14 +289,16 @@ class ManagedStandalone:
         _private_directory(extensions)
         allowed = {"luckperms-rest-api-v1.jar", bridge.filename}
         if any(p.name not in allowed or p.is_symlink() or not p.is_file() for p in extensions.iterdir()):
-            raise ManagedStandaloneError("Unknown files in managed extensions directory")
+            raise ManagedStandaloneError("Unknown files in managed extensions directory", fault=Fault("integrity", "validate", "artifact"))
         _private_directory(self.cache_dir)
+        self._phase = "download"
         standalone = await ensure_cached_artifact(spec.standalone, self.cache_dir)
         rest = await ensure_cached_artifact(spec.rest, self.cache_dir)
         # Cache validation is authoritative; rehash bytes immediately before publish.
+        self._phase = "validate"
         raw = rest.read_bytes()
         if len(raw) != spec.rest.size or hashlib.sha256(raw).hexdigest() != spec.rest.sha256:
-            raise ManagedStandaloneError("REST extension changed after cache validation")
+            raise ManagedStandaloneError("REST extension changed after cache validation", fault=Fault("integrity", "validate", "artifact"))
         _atomic_write(extensions / "luckperms-rest-api-v1.jar", raw)
         _atomic_write(extensions / bridge.filename, bridge.content)
         rest_port, bridge_port = _ports()
@@ -285,11 +318,16 @@ class ManagedStandalone:
         })
         # The verified RestConfig http.address key maps to this exact env name.
         # Downloads have no elapsed-time deadline; this covers only spawn + health.
+        self.completed_steps += ("validate",)
+        self._phase = "spawn"
         self._process = ManagedJavaProcess()
         async def launch():
             await self._process.start(standalone, self.data_dir, self.config.oblp_java_command, env,
                                       startup_timeout=self.config.oblp_standalone_startup_timeout)
+            self.completed_steps += ("spawn",)
+            self._phase = "health"
             await self._wait_ready(spec.version)
+            self.completed_steps += ("health",)
         await asyncio.wait_for(launch(), self.config.oblp_standalone_startup_timeout)
 
     async def _health(self, session, url, key):
@@ -297,21 +335,21 @@ class ManagedStandalone:
             if response.status in (404, 503):
                 raise _ManagedNotReady(response.status, "/health")
             if response.status != 200:
-                raise ManagedStandaloneError("Managed health authentication/status failed")
+                raise ManagedStandaloneError("Managed health authentication/status failed", fault=Fault("backend_auth" if response.status == 401 or response.status == 403 and url != self._bridge_url else "http", "health", "bridge" if url == self._bridge_url else "rest", status=response.status))
             if response.content_type != "application/json":
-                raise ManagedStandaloneError("Malformed managed health response")
+                raise ManagedStandaloneError("Malformed managed health response", fault=Fault("protocol", "health", "bridge" if url == self._bridge_url else "rest"))
             raw = bytearray()
             async for chunk in response.content.iter_chunked(4096):
                 raw.extend(chunk)
                 if len(raw) > 65536:
-                    raise ManagedStandaloneError("Managed health response exceeds limit")
+                    raise ManagedStandaloneError("Managed health response exceeds limit", fault=Fault("protocol", "health", "bridge" if url == self._bridge_url else "rest"))
             try:
                 value = json.loads(raw, object_pairs_hook=_json_pairs,
                                    parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
             except (ValueError, UnicodeError, RecursionError):
-                raise ManagedStandaloneError("Malformed managed health response") from None
+                raise ManagedStandaloneError("Malformed managed health response", fault=Fault("protocol", "health", "bridge" if url == self._bridge_url else "rest")) from None
             if not isinstance(value, dict):
-                raise ManagedStandaloneError("Malformed managed health response")
+                raise ManagedStandaloneError("Malformed managed health response", fault=Fault("protocol", "health", "bridge" if url == self._bridge_url else "rest"))
             return value
 
     async def _wait_ready(self, version):
@@ -329,7 +367,7 @@ class ManagedStandalone:
                     if (type(bridge.get("healthy")) is not bool or bridge.get("version") != "2"
                             or bridge.get("mode") != "trust_realtime" or bridge.get("luckPermsVersion") != version
                             or bridge.get("profile") != "lp-" + version):
-                        raise ManagedStandaloneError("Bridge runtime version/profile mismatch")
+                        raise ManagedStandaloneError("Bridge runtime version/profile mismatch", fault=Fault("compatibility", "health", "bridge"))
                     if bridge["healthy"] is False:
                         await asyncio.sleep(0.05)
                         continue
@@ -337,7 +375,7 @@ class ManagedStandalone:
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")
                     if type(rest.get("healthy")) is not bool or not isinstance(rest.get("details"), dict):
-                        raise ManagedStandaloneError("Malformed REST health response")
+                        raise ManagedStandaloneError("Malformed REST health response", fault=Fault("protocol", "health", "rest"))
                 except (_ManagedNotReady, aiohttp.ClientConnectionError, asyncio.TimeoutError):
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")
@@ -368,15 +406,17 @@ class ManagedStandalone:
                 if process is not None:
                     await process.close(timeout=self.config.oblp_standalone_shutdown_timeout if timeout is None else timeout)
             finally:
-                if not self._release_confirmed(process, lease) and process is not None:
+                primary = sys.exc_info()[1]
+                released = cleanup_call(lambda: self._release_confirmed(process, lease), primary=primary, source="lifecycle", resource="lease")
+                if not released and process is not None:
                     if self._lease_observer is None or self._lease_observer.done():
-                        self._lease_observer = _retain_cleanup(self._observe_process_closed(process, lease))
+                        self._lease_observer = _retain_cleanup(self._observe_process_closed(process, lease), resource="lease")
 
     async def _observe_startup_closed(self, task):
         try:
             await asyncio.shield(task)
-        except BaseException:
-            pass
+        except BaseException as error:
+            report_failure(error, "cleanup", "lifecycle", "startup")
         await self._cleanup()
 
     async def close(self):
@@ -397,13 +437,15 @@ class ManagedStandalone:
             if pending:
                 if self._startup_observer is None or self._startup_observer.done():
                     self._startup_observer = _retain_cleanup(self._observe_startup_closed(task))
-                raise ManagedStandaloneError("Managed startup cleanup is still pending")
+                raise ManagedStandaloneError("Managed startup cleanup is still pending", fault=Fault("unavailable", "close", "lifecycle"))
             if not task.cancelled():
-                task.exception()
+                error = task.exception()
+                if error is not None:
+                    report_failure(error, "cleanup", "lifecycle", "startup")
         self._state = "closing"
         cleanup = _retain_cleanup(self._cleanup(timeout=max(0, deadline - asyncio.get_running_loop().time())))
         _, pending = await asyncio.wait({cleanup}, timeout=max(0, deadline - asyncio.get_running_loop().time()))
         if pending:
-            raise ManagedStandaloneError("Managed process cleanup is still pending")
+            raise ManagedStandaloneError("Managed process cleanup is still pending", fault=Fault("unavailable", "close", "lifecycle"))
         cleanup.result()
         self._state = "closed"

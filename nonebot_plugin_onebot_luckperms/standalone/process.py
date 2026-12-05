@@ -15,9 +15,15 @@ from typing import Mapping
 
 import java_utilities
 
+from ..faults import Fault
+from .retry import report_failure
+
 
 class ManagedProcessError(RuntimeError):
     """Payload-free lifecycle failure."""
+    def __init__(self, message, *, fault=None):
+        super().__init__(message)
+        self.fault = fault if isinstance(fault, Fault) else Fault("unavailable", "spawn", "java")
 
 
 class JavaVersionError(ManagedProcessError):
@@ -29,14 +35,16 @@ class JavaVersionError(ManagedProcessError):
 _PENDING: set[asyncio.Task] = set()
 
 
-def _retain(awaitable) -> asyncio.Task:
+def _retain(awaitable, *, phase="cleanup", resource="process") -> asyncio.Task:
     task = asyncio.ensure_future(awaitable)
     _PENDING.add(task)
 
     def completed(done):
         _PENDING.discard(done)
         if not done.cancelled():
-            done.exception()
+            error = done.exception()
+            if error is not None:
+                report_failure(error, phase, "java", resource)
 
     task.add_done_callback(completed)
     return task
@@ -48,7 +56,7 @@ async def _bounded(awaitable, timeout):
     asyncio.wait never cancels its input, and cancellation at its waiter always
     propagates even when the owned task completes in the same loop turn.
     """
-    task = _retain(awaitable)
+    task = awaitable if isinstance(awaitable, asyncio.Future) else _retain(awaitable)
     done, _ = await asyncio.wait((task,), timeout=timeout)
     if not done:
         raise asyncio.TimeoutError
@@ -141,8 +149,8 @@ class ManagedJavaProcess:
             self._state = "closed"  # OS reported failure; no handle was created.
             raise ManagedProcessError("Could not start managed process") from None
         self._drainers = [
-            _retain(self._drain_output(self._process.stdout)),
-            _retain(self._drain_output(self._process.stderr)),
+            _retain(self._drain_output(self._process.stdout), resource="output"),
+            _retain(self._drain_output(self._process.stderr), resource="output"),
         ]
         self._wait_task = _retain(self._process.wait())
         if not self._stop_requested:
@@ -155,7 +163,7 @@ class ManagedJavaProcess:
         if self._state != "new":
             raise ManagedProcessError("Managed process is single-use")
         self._state = "starting"
-        self._spawn_task = _retain(self._adopt(argv, cwd, env))
+        self._spawn_task = _retain(self._adopt(argv, cwd, env), phase="spawn")
         try:
             await _bounded(self._spawn_task, timeout)
         except asyncio.CancelledError:
@@ -198,7 +206,7 @@ class ManagedJavaProcess:
         try:
             await _bounded(task, timeout)
         except asyncio.TimeoutError:
-            raise ManagedProcessError("Managed process cleanup is still pending") from None
+            raise ManagedProcessError("Managed process cleanup is still pending", fault=Fault("unavailable", "close", "java")) from None
 
     async def wait_closed(self) -> None:
         """Observe confirmed cleanup; caller must supply its own wait deadline.
@@ -222,7 +230,7 @@ class ManagedJavaProcess:
         except ProcessLookupError:
             pass
         except OSError:
-            raise ManagedProcessError("Could not signal owned process") from None
+            raise ManagedProcessError("Could not signal owned process", fault=Fault("unavailable", "cleanup", "java")) from None
 
     async def _close_impl(self, grace: float) -> None:
         if self._spawn_task is not None:
@@ -257,7 +265,7 @@ async def check_java_version(java_command: str | os.PathLike = "java") -> int:
             raise ValueError
         major = int(value)
     except Exception:
-        raise JavaVersionError("Could not determine Java version") from None
+        raise JavaVersionError("Could not determine Java version", fault=Fault("unavailable", "java_probe", "java")) from None
     if major < 21:
-        raise JavaVersionError("Standalone requires Java 21 or newer")
+        raise JavaVersionError("Standalone requires Java 21 or newer", fault=Fault("compatibility", "java_probe", "java"))
     return major

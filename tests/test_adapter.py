@@ -16,7 +16,7 @@ from nonebot_plugin_onebot_luckperms.adapter import (
     require_all, require_any, set_resolver, subject_for_user, subject_username, subject_uuid,
 )
 from nonebot_plugin_onebot_luckperms.adapter import permission as adapter_permission
-from nonebot_plugin_onebot_luckperms.adapter.context import set_context
+from nonebot_plugin_onebot_luckperms.adapter.context import set_context, set_check_result, get_check_result
 from nonebot_plugin_onebot_luckperms.backend.models import BackendHTTPError, ContextSet, PermissionDecision, PermissionNode
 from nonebot_plugin_onebot_luckperms.backend.runtime import set_backend
 from nonebot_plugin_onebot_luckperms.backend.client import LuckPermsClient
@@ -399,3 +399,46 @@ async def test_configured_context_timeout_covers_provider_and_resolver(monkeypat
     set_resolver(SlowResolver())
     assert not await check_permission(BOT, 1, "x")
     assert not backend.calls
+
+async def test_context_and_diagnostic_bindings_set_clear_and_validate_independently():
+    from nonebot.internal.matcher import current_bot, current_event, current_matcher
+    from nonebot_plugin_onebot_luckperms.adapter.context import _CheckBox, _check_box
+    set_backend(FakeBackend())
+    assert await check_permission(BOT, 1, 'x')
+    ctx, result = get_context(), get_check_result()
+    first, second = object(), object()
+    set_context(ctx, bot=BOT, event=1, permission=first)
+    set_check_result(result, bot=BOT, event=1, permission=second)
+    tokens = (current_bot.set(BOT), current_event.set(1), current_matcher.set(SimpleNamespace(permission=first)))
+    try:
+        assert get_context() is ctx and get_check_result() is None
+        current_matcher.get().permission = second
+        assert get_context() is None and get_check_result() is result
+        current_event.set(2)
+        assert get_context() is None and get_check_result() is None
+    finally:
+        current_bot.reset(tokens[0])
+        current_event.reset(tokens[1])
+        current_matcher.reset(tokens[2])
+    set_context(None)
+    assert get_context() is None and get_check_result() is result
+    set_context(ctx)
+    set_check_result(None)
+    assert get_context() is ctx and get_check_result() is None
+    set_check_result(result)
+    async def child():
+        assert get_context() is None and get_check_result() is None
+    await asyncio.create_task(child())
+    box = _CheckBox()
+    token = _check_box.set(box)
+    try:
+        set_context(ctx)
+        set_check_result(result)
+        set_context(None)
+        set_check_result(None)
+        assert box.snapshots == [ctx] and box.results == [result]
+        assert get_context() is ctx and get_check_result() is result
+    finally:
+        _check_box.reset(token)
+        set_context(None)
+        set_check_result(None)

@@ -42,6 +42,9 @@ async def test_missing_unsupported_or_malformed_property_fails_statically(lookup
     expected = ("Standalone requires Java 21 or newer" if value in ("8", "17", "20")
                 else "Could not determine Java version")
     assert str(error.value) == expected
+    if value in ('8', '17', '20'):
+        from nonebot_plugin_onebot_luckperms.faults import Fault
+        assert error.value.fault == Fault('compatibility', 'java_probe', 'java')
     assert "TOKEN" not in caplog.text and "private" not in caplog.text
 
 

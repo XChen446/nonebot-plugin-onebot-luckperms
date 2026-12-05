@@ -104,6 +104,24 @@ public final class BridgeTests {
    check(send(client,base,"/v1/editor/apply","POST","Bearer isolated-test-key","not json").statusCode()==400);
    check(send(client,base,"/v1/editor/apply","POST","Bearer isolated-test-key","x".repeat(1048577)).statusCode()==413);
   }
+  BridgeServer.Engine faults=new BridgeServer.Engine(){
+   public JsonObject create(JsonObject body){throw new BridgeError(403,"argument_permission_denied","SECRET nonce key");}
+   public JsonObject apply(JsonObject body){BridgeError.writing();BridgeError.verifying();throw new BridgeError(409,"snapshot_conflict","SECRET payload");}
+   public JsonObject trust(JsonObject body){if(body.has("after")){BridgeError.writing();BridgeError.verifying();}throw new BridgeError(409,"snapshot_conflict","SECRET nonce");}
+  };
+  try(BridgeServer server=new BridgeServer(faults,new BridgeServer.Config("127.0.0.1",0,"local-test-key",5))){
+   server.start();HttpClient client=HttpClient.newHttpClient();String base="http://127.0.0.1:"+server.port();
+   for(String path:List.of("sessions","apply","trust")){
+    var response=send(client,base,"/v1/editor/"+path,"POST","Bearer local-test-key","{}");JsonObject result=json(response.body());
+    check(!response.body().contains("SECRET")&&!result.getAsJsonObject("error").has("message"));
+    check(result.get("outcome").getAsString().equals(path.equals("apply")?"unknown":"rejected"));
+    check(result.get("writeAttempted").getAsBoolean()==path.equals("apply"));
+   }
+   JsonObject afterRequest=new JsonObject();afterRequest.addProperty("after",true);
+   var response=send(client,base,"/v1/editor/trust","POST","Bearer local-test-key",afterRequest.toString());JsonObject result=json(response.body());
+   check(result.get("outcome").getAsString().equals("unknown")&&result.get("writeAttempted").getAsBoolean());
+   check(result.getAsJsonObject("error").get("phase").getAsString().equals("verify"));
+  }
   System.out.println("PASS "+checks+" isolated HTTP/official-node/permission checks");
  }
  static HttpResponse<String> send(HttpClient c,String base,String path,String method,String auth,String body)throws Exception {var b=HttpRequest.newBuilder(URI.create(base+path));if(auth!=null)b.header("Authorization",auth);if(body!=null)b.header("Content-Type","application/json");b.method(method,body==null?HttpRequest.BodyPublishers.noBody():HttpRequest.BodyPublishers.ofString(body));return c.send(b.build(),HttpResponse.BodyHandlers.ofString());}

@@ -6,18 +6,27 @@ from dataclasses import dataclass, field
 from typing import Literal
 
 
+from ..faults import Fault
+
+
 class BackendError(Exception):
-    """A backend operation failed; messages never contain remote data or secrets."""
+    """A backend operation failed; the optional fault contains controlled data only."""
+    def __init__(self, *args, fault: Fault | None = None):
+        self.fault = fault
+        super().__init__(*args)
 
 
 class BackendHTTPError(BackendError):
-    def __init__(self, status: int):
+    def __init__(self, status: int, *, fault: Fault | None = None):
         self.status = status
-        super().__init__(f"LuckPerms REST request failed (HTTP {status})")
+        super().__init__(f"LuckPerms REST request failed (HTTP {status})", fault=fault or
+                         Fault("backend_auth" if status in (401, 403) else "http", "read", "rest", status=status))
 
 
 class BackendProtocolError(BackendError):
     """An official response did not match its wire contract."""
+    def __init__(self, *args, fault: Fault | None = None):
+        super().__init__(*args, fault=fault or Fault("protocol", "read", "rest"))
 
 
 def _text(value: object, label: str) -> str:

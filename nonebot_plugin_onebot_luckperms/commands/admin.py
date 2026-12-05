@@ -21,7 +21,101 @@ from ..adapter.identity import subject_for_user, subject_username
 from ..backend.models import ContextSet, PermissionNode, QueryOptions
 from ..backend.runtime import get_backend
 from ..bootstrap import ENV_SUPERUSERS_GROUP
-from ..message import msg, format_backend_error
+from ..message import msg, format_fault, report_fault
+from ..faults import Fault, OperationResult
+from ..backend.models import BackendError, BackendHTTPError
+from dataclasses import dataclass, field, replace
+import asyncio
+
+
+def _record_delivery(manager, original, sent):
+    try:
+        manager.record_delivery(original, sent)
+    except Exception:
+        pass
+
+
+@dataclass
+class OperationTracker:
+    phase: str = "initialize"
+    write_attempted: bool = False
+    completed_steps: list[str] = field(default_factory=list)
+    result: OperationResult | None = None
+    entity_read: bool = False
+
+    def fail(self, exc):
+        fault = exc.fault if isinstance(exc, BackendError) and isinstance(exc.fault, Fault) else Fault("identity" if self.phase == "identity" else "internal", self.phase, "command")
+        if fault.phase == "read" or self.phase == "preread":
+            fault = replace(fault, phase=self.phase)
+        status = fault.status
+        denied = isinstance(exc, BackendHTTPError) and status is not None and 400 <= status < 500 and status not in (408, 429)
+        if not self.write_attempted:
+            outcome = "not_started"
+        elif denied:
+            outcome = "partial" if any(s in {"remove", "add", "write"} for s in self.completed_steps) else "rejected"
+        else:
+            outcome = "unknown"
+        self.result = OperationResult(outcome, self.write_attempted, tuple(self.completed_steps), fault)
+        return self.result
+
+    def uninitialized(self):
+        self.result = OperationResult("not_started", False, fault=Fault("not_initialized", "initialize", "command"))
+        return self.result
+
+    def finish(self):
+        if self.result is None:
+            self.result = OperationResult("completed", self.write_attempted, tuple(self.completed_steps))
+        return self.result
+
+
+class _Feedback:
+    def __init__(self):
+        self.tracker = OperationTracker()
+        self.messages = []
+        self.deliveries = []
+
+    def defer_delivery(self, manager, result):
+        if isinstance(result, OperationResult):
+            self.tracker.result = result
+            self.deliveries.append((manager, result))
+
+    async def send(self, text):
+        self.messages.append(text)
+
+
+def _tracker(matcher):
+    tracker = getattr(matcher, "tracker", None)
+    return tracker if isinstance(tracker, OperationTracker) else None
+
+
+async def _run(matcher, phase, operation, *args, write=False, entity=False, **kwargs):
+    tracker = _tracker(matcher)
+    if tracker is not None:
+        tracker.phase, tracker.entity_read = phase, entity
+        if write:
+            tracker.write_attempted = True
+    try:
+        value = await operation(*args, **kwargs)
+    except asyncio.CancelledError:
+        if tracker is not None:
+            tracker.result = OperationResult("unknown" if tracker.write_attempted else "not_started", tracker.write_attempted, tuple(tracker.completed_steps))
+        raise
+    except Exception as exc:
+        if tracker is not None:
+            tracker.fail(exc)
+        raise
+    if tracker is not None:
+        tracker.completed_steps.append(phase)
+    return value
+
+
+def _error_text(result, *, entity=False):
+    fault = result.fault
+    key = "target_not_found" if entity and not result.write_attempted and fault.category == "http" and fault.status == 404 else format_fault(fault, result)
+    text = msg(key, usage="/lp help")
+    if fault.phase == "preread" and not result.write_attempted:
+        text += " 预读失败，未发送写请求。"
+    return text
 
 
 def _reserved_group(name):
@@ -149,12 +243,22 @@ def _dump(value):
 
 async def _check_lp(bot, event, matcher, node_key):
     # One call to the central fail-closed adapter. No SUPERUSER or wildcard fallback.
+    diagnostic = None
     try:
         allowed = await permission_adapter.check_permission(bot, event, node_key)
+        diagnostic = permission_adapter.get_check_result()
     except Exception:
+        from ..faults import CheckResult
         allowed = False
+        diagnostic = CheckResult(False, {}, Fault("internal", "permission_check", "adapter"))
     if not allowed:
-        await matcher.send(msg('permission_denied'))
+        fault = diagnostic.fault if diagnostic is not None else None
+        tracker = _tracker(matcher)
+        fault = fault or Fault("authorization", "permission_check", "command")
+        result = OperationResult("not_started" if diagnostic is not None and diagnostic.fault is not None else "rejected", False, fault=fault)
+        if tracker is not None:
+            tracker.result = result
+        await matcher.send(_error_text(result))
     return bool(allowed)
 
 
@@ -166,19 +270,61 @@ def register_admin_commands():
 
 
 async def _handler(bot: Bot, event: Event, matcher: Matcher, arg=CommandArg()):
-    parts = []
+    feedback = _Feedback()
+    tracker = feedback.tracker
     try:
         parts = shlex.split(arg.extract_plain_text().strip()) or ["help"]
-        await _dispatch(bot, event, matcher, parts)
+        await _dispatch(bot, event, feedback, parts)
+    except asyncio.CancelledError:
+        raise
     except CommandUsageError as exc:
-        await matcher.send(str(exc))
+        if tracker.result is not None:
+            feedback.messages.append(_error_text(tracker.result, entity=tracker.entity_read))
+        else:
+            tracker.result = OperationResult("not_started", False, fault=Fault("arguments", "initialize", "command"))
+            feedback.messages.append(str(exc))
     except ValueError:
-        await matcher.send(msg('invalid_arguments', usage='/lp help'))
+        if tracker.result is None and any(s in {"write", "add", "remove"} for s in tracker.completed_steps):
+            fault = Fault("internal", "message_load", "command")
+            tracker.result = OperationResult("completed", tracker.write_attempted, tuple(tracker.completed_steps), secondary=(fault,))
+            report_fault(fault, tracker.result)
+            feedback.messages.append(msg("operation_completed"))
+        else:
+            if tracker.result is None:
+                tracker.result = OperationResult("not_started", False, fault=Fault("arguments", "initialize", "command"))
+            feedback.messages.append(_error_text(tracker.result))
     except Exception as exc:
-        # Read-only operations cannot have an uncertain write outcome.
-        readonly = bool(parts) and (parts[0].lower() in {'help','info','check','tree','listusers','listgroups','listtracks','whoami'} or (parts[0].lower() in {'user','group','track'} and len(parts)>2 and parts[2].lower() in {'info','check','listmembers'}))
-        target = parts[1] if readonly and len(parts)>1 and parts[0].lower() in {'user','group','track'} else None
-        await matcher.send(msg(format_backend_error(exc, operation_is_write=not readonly, target=target)))
+        if tracker.result is None and any(s in {"write", "add", "remove"} for s in tracker.completed_steps):
+            fault = Fault("internal", "message_load", "command")
+            tracker.result = OperationResult("completed", tracker.write_attempted, tuple(tracker.completed_steps), secondary=(fault,))
+            report_fault(fault, tracker.result)
+            feedback.messages.append(msg("operation_completed"))
+        else:
+            result = tracker.result or tracker.fail(exc)
+            feedback.messages.append(_error_text(result, entity=tracker.entity_read))
+    result = tracker.finish()
+    if result.fault is not None:
+        report_fault(result.fault, result)
+    for text in feedback.messages:
+        try:
+            await matcher.send(text)
+        except asyncio.CancelledError:
+            result = replace(result, delivery="failed", secondary=(*result.secondary, Fault("unavailable", "send", "command")))
+            tracker.result = result
+            report_fault(result.secondary[-1], result)
+            for manager, original in feedback.deliveries:
+                _record_delivery(manager, original, False)
+            raise
+        except Exception:
+            result = replace(result, delivery="failed", secondary=(*result.secondary, Fault("internal", "send", "command")))
+            tracker.result = result
+            report_fault(result.secondary[-1], result)
+            for manager, original in feedback.deliveries:
+                _record_delivery(manager, original, False)
+            return result
+    for manager, original in feedback.deliveries:
+        _record_delivery(manager, original, True)
+    return replace(result, delivery="sent")
 
 
 async def _dispatch(bot, event, matcher, parts):
@@ -208,10 +354,19 @@ async def _dispatch(bot, event, matcher, parts):
         from ..adapter.identity import get_resolver, subject_uuid
         resolver = get_resolver()
         if resolver is None:
+            tracker = _tracker(matcher)
+            if tracker is not None:
+                tracker.uninitialized()
             await matcher.send('身份解析器未初始化，请联系管理员')
             return
-        identity = await resolver.resolve(bot, event)
-        await matcher.send(f'当前平台：{identity.platform}\n你的账号：{identity.user_id}\n权限主体：uuid:{subject_uuid(identity)}\n当前角色：{identity.role}')
+        async def resolve_identity():
+            identity = await resolver.resolve(bot, event)
+            subject = subject_uuid(identity)
+            if identity.role not in {"member", "admin", "owner"}:
+                raise ValueError("invalid identity role")
+            return identity, subject
+        identity, subject = await _run(matcher, "identity", resolve_identity)
+        await matcher.send(f'当前平台：{identity.platform}\n你的账号：{identity.user_id}\n权限主体：uuid:{subject}\n当前角色：{identity.role}')
         return
     if cmd in {"help", "?"}:
         # Public usage contains no holder data; access checks happen per operation.
@@ -268,6 +423,9 @@ async def _dispatch(bot, event, matcher, parts):
             return
         client = get_backend()
         if client is None:
+            tracker = _tracker(matcher)
+            if tracker is not None:
+                tracker.uninitialized()
             await matcher.send("官方后端未初始化")
             return
         entity_id = _subject(args[0]) if cmd == "user" else _name(args[0])
@@ -291,18 +449,21 @@ async def _dispatch(bot, event, matcher, parts):
         return
     client = get_backend()
     if client is None:
+        tracker = _tracker(matcher)
+        if tracker is not None:
+            tracker.uninitialized()
         await matcher.send("官方后端未初始化")
         return
     if cmd in list_kinds:
         _need(args, 0, "list不接受参数", 0)
         method = {"user": client.list_users, "group": client.list_groups, "track": client.list_tracks}[list_kinds[cmd]]
-        await matcher.send(_dump(await method()))
+        await matcher.send(_dump(await _run(matcher, "read", method)))
     elif cmd == "info":
         _need(args, 0, "info不接受参数", 0)
-        await matcher.send("官方REST health:\n" + _dump(await client.health()))
+        await matcher.send("官方REST health:\n" + _dump(await _run(matcher, "health", client.health)))
     elif cmd == "sync":
         _need(args, 0, "sync [user]", 1)
-        await client.push_update(_subject(args[0]) if args else None)
+        await _run(matcher, "write", client.push_update, _subject(args[0]) if args else None, write=True)
         await matcher.send("官方messaging更新已接受；不代表同步完成或本地重载")
     elif cmd == "check":
         _need(args, 2, "check <user> <node> [context ...]")
@@ -312,7 +473,7 @@ async def _dispatch(bot, event, matcher, parts):
         if args[0] not in {"user", "group"}:
             raise CommandUsageError("tree <user|group> <id>")
         target = _subject(args[1]) if args[0] == "user" else _name(args[1])
-        nodes = await client.get_nodes(args[0], target)
+        nodes = await _run(matcher, "read", client.get_nodes, args[0], target, entity=True)
         await matcher.send("仅官方直接节点（不解析继承树）:\n" + _dump([n.to_payload() for n in nodes]))
 
 
@@ -320,7 +481,7 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
     if action not in {'info', 'check', 'listmembers', 'permission', 'parent'}:
         _guard_group(kind, entity_id)
     if kind == 'user' and action in {'delete', 'promote', 'demote'}:
-        current_nodes = await client.get_nodes('user', entity_id)
+        current_nodes = await _run(matcher, "preread", client.get_nodes, "user", entity_id, entity=True)
         _guard_nodes(kind, entity_id, current_nodes)
     if action == "permission":
         return await _cmd_permission(matcher, client, entity_id, kind == "user", args)
@@ -333,26 +494,41 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
         _need(args, 0, f"{action}不接受额外参数", 0)
         if action == "create":
             if kind == "user":
-                result = await client.create_user(entity_id, subject_username(entity_id))
+                result = await _run(matcher, "write", client.create_user, entity_id, subject_username(entity_id), write=True)
             else:
-                result = await client.create_group(entity_id)
+                result = await _run(matcher, "write", client.create_group, entity_id, write=True)
             await matcher.send("官方创建结果:\n" + _dump(result))
         elif action == "delete":
-            await getattr(client, f"delete_{kind}")(entity_id)
+            await _run(matcher, "write", getattr(client, f"delete_{kind}"), entity_id, write=True)
             await matcher.send("官方删除请求完成；不承诺跨实体级联清理")
         else:
-            await matcher.send(_dump(await getattr(client, f"get_{kind}")(entity_id)))
+            await matcher.send(_dump(await _run(matcher, "read", getattr(client, f"get_{kind}"), entity_id, entity=True)))
     elif action in {"promote", "demote"}:
         _need(args, 1, f"{action} <track> [context ...]")
         track_name = _name(args[0])
-        track = await client.get_track(track_name)
+        track = await _run(matcher, "preread", client.get_track, track_name, entity=True)
         if any(_reserved_group(group) for group in track['groups']):
             raise CommandUsageError('禁止通过轨道修改内建环境名单组继承')
-        result = await getattr(client, action)(entity_id, track_name, _parse_context(args[1:]))
+        result = await _run(matcher, "write", getattr(client, action), entity_id, track_name, _parse_context(args[1:]), write=True)
+        tracker = _tracker(matcher)
+        if tracker is not None:
+            status = result["status"]
+            successes = {"success", "added_to_first_group"} if action == "promote" else {"success", "removed_from_first_group"}
+            no_change = "end_of_track" if action == "promote" else "not_on_track"
+            steps = tuple(tracker.completed_steps)
+            unconfirmed = tuple(s for s in steps if s != "write")
+            if result["success"] is not (status in successes):
+                tracker.result = OperationResult("unknown", True, unconfirmed, Fault("protocol", "write", "command"))
+            elif status in successes or status == no_change:
+                tracker.result = OperationResult("completed", True, steps)
+            elif status in {"malformed_track", "ambiguous_call"}:
+                tracker.result = OperationResult("rejected", True, unconfirmed)
+            else:
+                tracker.result = OperationResult("unknown", True, unconfirmed, Fault("internal", "write", "command"))
         await matcher.send("官方track结果:\n" + _dump(result))
     elif action == "listmembers":
         _need(args, 0, "listmembers不接受额外参数", 0)
-        await matcher.send("官方继承节点搜索（不是有效成员推导）:\n" + _dump(await client.search_users(group=entity_id)))
+        await matcher.send("官方继承节点搜索（不是有效成员推导）:\n" + _dump(await _run(matcher, "read", client.search_users, group=entity_id)))
     elif action in {"setweight", "setdisplayname"}:
         _need(args, 1, f"{action} <value> [context ...]")
         context = _parse_context(args[1:])
@@ -367,7 +543,7 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
                 raise CommandUsageError("weight必须为32位有符号整数") from None
         else:
             value = args[0]
-        nodes = await client.get_nodes(kind, entity_id)
+        nodes = await _run(matcher, "preread", client.get_nodes, kind, entity_id, entity=True)
         old = [n for n in nodes if n.type == ("weight" if action == "setweight" else "display_name") and n.key.lower().startswith(prefix) and n.expiry is None and _context_key(n.contexts) == _context_key(context)]
         await _replace_selected(matcher, client, kind, entity_id, old, PermissionNode(key=prefix + value, contexts=context))
 
@@ -377,7 +553,7 @@ async def _remove_selected(matcher, client, kind, entity_id, selected):
     if not selected:
         await matcher.send("无匹配节点，未发送写请求")
         return
-    await client.remove_nodes(kind, entity_id, selected)
+    await _run(matcher, "remove", client.remove_nodes, kind, entity_id, selected, write=True)
     await matcher.send(f"官方精确删除请求完成（{len(selected)}节点；非原子bulk，不承诺事务）")
 
 
@@ -386,14 +562,18 @@ async def _replace_selected(matcher, client, kind, entity_id, selected, new_node
     # No full PUT: unrelated contexts/nodes and concurrent additions must survive.
     if selected:
         try:
-            await client.remove_nodes(kind, entity_id, selected)
-        except Exception:
-            await matcher.send("非原子替换：删除失败或结果未知，未尝试添加；请查询官方状态")
+            await _run(matcher, "remove", client.remove_nodes, kind, entity_id, selected, write=True)
+        except Exception as exc:
+            tracker = _tracker(matcher) or OperationTracker(phase="remove", write_attempted=True)
+            result = tracker.result or tracker.fail(exc)
+            await matcher.send("非原子替换：删除失败，未尝试添加；" + _error_text(result))
             return
     try:
-        await client.add_nodes(kind, entity_id, [new_node], merge_strategy="none")
-    except Exception:
-        await matcher.send("非原子替换：旧节点删除已完成/无需删除，新节点添加失败或结果未知；未回滚，请查询官方状态")
+        await _run(matcher, "add", client.add_nodes, kind, entity_id, [new_node], merge_strategy="none", write=True)
+    except Exception as exc:
+        tracker = _tracker(matcher) or OperationTracker(phase="add", write_attempted=True, completed_steps=["remove"] if selected else [])
+        result = tracker.result or tracker.fail(exc)
+        await matcher.send("非原子替换：新节点添加未确认完成；未回滚；" + _error_text(result))
         return
     await matcher.send("官方节点写请求完成；读取/删除/添加非原子，未承诺事务")
 
@@ -408,7 +588,7 @@ async def _cmd_permission(matcher, client, entity_id, is_user, args):
         return await _cmd_check(matcher, client, entity_id, tail[0], tail[1:], kind=kind)
     if action == "info":
         _need(tail, 0, "permission info不接受参数", 0)
-        nodes = await client.get_nodes(kind, entity_id)
+        nodes = await _run(matcher, "read", client.get_nodes, kind, entity_id, entity=True)
         await matcher.send(_dump([n.to_payload() for n in nodes]))
         return
     if action not in {"set", "unset", "settemp", "unsettemp"}:
@@ -429,7 +609,7 @@ async def _cmd_permission(matcher, client, entity_id, is_user, args):
         value = _bool(tail[1])
         offset = 2
     context = _parse_context(tail[offset:])
-    nodes = await client.get_nodes(kind, entity_id)
+    nodes = await _run(matcher, "preread", client.get_nodes, kind, entity_id, entity=True)
     selected = [n for n in nodes if n.type in {"permission", "regex_permission"} and n.key == key and (n.expiry is not None) == temporary and _context_key(n.contexts) == _context_key(context)]
     if action in {"unset", "unsettemp"}:
         return await _remove_selected(matcher, client, kind, entity_id, selected)
@@ -443,7 +623,7 @@ async def _cmd_parent(matcher, client, entity_id, is_user, args):
     tail = args[1:]
     if action == "info":
         _need(tail, 0, "parent info不接受参数", 0)
-        nodes = await client.get_nodes(kind, entity_id)
+        nodes = await _run(matcher, "read", client.get_nodes, kind, entity_id, entity=True)
         await matcher.send(_dump([n.to_payload() for n in nodes if n.key.startswith("group.")]))
         return
     if action not in {"add", "remove", "set", "clear"}:
@@ -458,15 +638,15 @@ async def _cmd_parent(matcher, client, entity_id, is_user, args):
         group = None
         context = _parse_context(tail)
     _guard_group(kind, entity_id)
-    nodes = await client.get_nodes(kind, entity_id)
+    nodes = await _run(matcher, "preread", client.get_nodes, kind, entity_id, entity=True)
     selected = [n for n in nodes if n.type == "inheritance" and n.key.startswith("group.") and n.expiry is None and _context_key(n.contexts) == _context_key(context) and (action in {"clear", "set"} or n.key == "group." + group)]
     if action in {"clear", "remove"}:
         return await _remove_selected(matcher, client, kind, entity_id, selected)
     _guard_nodes(kind, entity_id, selected)
-    await client.get_group(group)  # Confirm target group exists before any deletion.
+    await _run(matcher, "preread", client.get_group, group, entity=True)
     new_node = PermissionNode(key="group." + group, contexts=context)
     if action == "add":
-        await client.add_nodes(kind, entity_id, [new_node], merge_strategy="none")
+        await _run(matcher, "add", client.add_nodes, kind, entity_id, [new_node], merge_strategy="none", write=True)
         await matcher.send("官方永久继承节点添加请求完成（非原子）")
     else:
         await _replace_selected(matcher, client, kind, entity_id, selected, new_node)
@@ -474,7 +654,7 @@ async def _cmd_parent(matcher, client, entity_id, is_user, args):
 
 async def _cmd_check(matcher, client, entity_id, node_key, ctx_args, *, kind="user"):
     options = QueryOptions(contexts=_parse_context(ctx_args))
-    decision = await client.check(entity_id, node_key, options, kind=kind)
+    decision = await _run(matcher, "permission_check", client.check, entity_id, node_key, options, kind=kind)
     await matcher.send(f"官方结果: {decision.result}\n命中节点: " + _dump(decision.node.to_payload() if decision.node else None))
 
 
@@ -483,12 +663,12 @@ async def _cmd_track(matcher, client, name, args):
     if action in {"create", "delete", "info", "clear"}:
         _need(tail, 0, f"track {action}不接受额外参数", 0)
     if action == "create":
-        await matcher.send("官方创建结果:\n" + _dump(await client.create_track(name)))
+        await matcher.send("官方创建结果:\n" + _dump(await _run(matcher, "write", client.create_track, name, write=True)))
     elif action == "delete":
-        await client.delete_track(name)
+        await _run(matcher, "write", client.delete_track, name, write=True)
         await matcher.send("官方track删除请求完成")
     elif action == "info":
-        await matcher.send(_dump(await client.get_track(name)))
+        await matcher.send(_dump(await _run(matcher, "read", client.get_track, name, entity=True)))
     else:
         if action == "set":
             groups = [_name(g) for g in tail]
@@ -501,7 +681,7 @@ async def _cmd_track(matcher, client, name, args):
             if _reserved_group(tail[0]):
                 raise CommandUsageError('禁止手动修改内建环境名单组继承或轨道')
             group = _name(tail[0])
-            current = await client.get_track(name)
+            current = await _run(matcher, "preread", client.get_track, name, entity=True)
             groups = list(current["groups"])
             if action == "append":
                 if group in groups:
@@ -518,6 +698,6 @@ async def _cmd_track(matcher, client, name, args):
         if any(_reserved_group(group) for group in groups):
             raise CommandUsageError('轨道不得包含内建环境名单组')
         for group in groups:
-            await client.get_group(group)
-        await client.update_track(name, groups)
+            await _run(matcher, "preread", client.get_group, group, entity=True)
+        await _run(matcher, "write", client.update_track, name, groups, write=True)
         await matcher.send("官方track groups更新请求完成；读取/更新非原子，可能存在并发覆盖")

@@ -8,16 +8,20 @@ same-user adversary replacing path components concurrently; use a private root.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager
 import errno
 import hashlib
 import os
 import stat
+import sys
 import tempfile
 import weakref
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from .download import ArtifactError, download_artifact, validate_pin
+from ..faults import Fault
+from .retry import cleanup_call, report_failure
 
 if TYPE_CHECKING:
     from .versions import ArtifactPin
@@ -67,15 +71,27 @@ def _regular_open(path, *, writable=False):
             raise ArtifactError("cache entry changed while opening")
         return os.fdopen(fd, "rb")
     except BaseException:
-        os.close(fd)
+        cleanup_call(lambda: os.close(fd), primary=sys.exc_info()[1], resource="cache")
         raise
+
+
+@contextmanager
+def _regular_context(path, *, writable=False):
+    manager = _regular_open(path, writable=True) if writable else _regular_open(path)
+    file = manager.__enter__() if hasattr(manager, "__enter__") else manager
+    try:
+        yield file
+    finally:
+        exc = sys.exc_info()
+        close = (lambda: manager.__exit__(*exc)) if hasattr(manager, "__exit__") else file.close
+        cleanup_call(close, primary=exc[1], resource="cache")
 
 
 async def verify_cached_artifact(path: Path, pin: ArtifactPin) -> bool:
     """Bounded regular-file validation. Metadata and filename alone mean nothing."""
     validate_pin(pin)
     try:
-        with _regular_open(Path(path)) as file:
+        with _regular_context(Path(path)) as file:
             if os.fstat(file.fileno()).st_size != pin.size:
                 return False
             digest, count = hashlib.sha256(), 0
@@ -93,6 +109,7 @@ async def verify_cached_artifact(path: Path, pin: ArtifactPin) -> bool:
 class _ProcessLock:
     def __init__(self, path):
         self.path, self.file, self.locked = path, None, False
+        self.confirmed = False
 
     async def __aenter__(self):
         _validate_cache_directory(self.path.parent)
@@ -134,12 +151,15 @@ class _ProcessLock:
                 self.file.write(b"\0")
             return self
         except BaseException:
-            self.file.close()  # Closing also releases any acquired OS lock.
-            self.file = None
-            self.locked = False
+            cleanup_call(self.file.close, primary=sys.exc_info()[1], resource="cache")
+            if self.file.closed:
+                self.file = None
+                self.locked = False
             raise
 
     async def __aexit__(self, *exc):
+        primary = exc[1]
+        first = None
         try:
             if self.locked:
                 if os.name == "nt":
@@ -149,11 +169,17 @@ class _ProcessLock:
                 else:
                     import fcntl
                     fcntl.flock(self.file.fileno(), fcntl.LOCK_UN)
+        except BaseException as error:
+            report_failure(error, "cleanup", "artifact", "cache")
+            first = error
         finally:
-            self.locked = False
             if self.file is not None:
-                self.file.close()
-                self.file = None
+                cleanup_call(self.file.close, primary=primary or first, resource="cache", confirmed=self.confirmed)
+                if self.file.closed:
+                    self.file = None
+                    self.locked = False
+        if first is not None and primary is None and (not self.confirmed or isinstance(first, asyncio.CancelledError)):
+            raise first
         # Never unlink a lock: another process may already hold its inode.
 
 
@@ -173,27 +199,35 @@ async def _ensure(pin, root):
     target = root / (pin.sha256 + ".jar")
     lock = _async_lock(target)
     async with lock:
-        async with _ProcessLock(root / (pin.sha256 + ".lock")):
+        async with _ProcessLock(root / (pin.sha256 + ".lock")) as process_lock:
             if await verify_cached_artifact(target, pin):
+                process_lock.confirmed = True
                 return target
             fd, name = tempfile.mkstemp(prefix=".attempt-", dir=root)
             os.close(fd)
             attempt = Path(name)
+            published = False
             try:
                 await download_artifact(pin, attempt)
                 if not await verify_cached_artifact(attempt, pin):
                     raise ArtifactError("downloaded cache artifact failed validation")
-                with _regular_open(attempt, writable=True) as file:
+                with _regular_context(attempt, writable=True) as file:
                     os.fsync(file.fileno())
                 await asyncio.sleep(0)
                 os.replace(attempt, target)
+                published = True
                 _sync_directory(root)
+                process_lock.confirmed = True
                 return target
             finally:
-                attempt.unlink(missing_ok=True)
+                cleanup_call(lambda: attempt.unlink(missing_ok=True), primary=sys.exc_info()[1], resource="cache", confirmed=published)
 
 
 async def ensure_cached_artifact(pin: ArtifactPin, cache_dir: Path) -> Path:
     """Resolve verified bytes without a deadline; lock waits remain cancellable."""
     validate_pin(pin)
-    return await _ensure(pin, Path(cache_dir))
+    try:
+        return await _ensure(pin, Path(cache_dir))
+    except OSError as error:
+        error.fault = Fault("filesystem", "cache", "artifact")
+        raise

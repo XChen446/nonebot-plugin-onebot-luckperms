@@ -11,12 +11,76 @@ import time
 from email.utils import parsedate_to_datetime
 
 import aiohttp
+import logging
+
+if __package__:
+    from ..faults import Fault
+else:
+    # Standalone upstream probe loads this file without importing NoneBot.
+    import importlib.util
+    from pathlib import Path
+    import sys
+    _name = "_oblp_standalone_faults"
+    if _name not in sys.modules:
+        _spec = importlib.util.spec_from_file_location(_name, Path(__file__).resolve().parents[1] / "faults.py")
+        _module = importlib.util.module_from_spec(_spec)
+        sys.modules[_name] = _module
+        _spec.loader.exec_module(_module)
+    Fault = sys.modules[_name].Fault
+
+_LOG = logging.getLogger(__name__)
+_RESOURCES = frozenset("startup service rest bridge editor artifact cache lease process output observer mirror release registry metadata".split())
+
+
+def fault_for(error, phase, source):
+    try:
+        existing = getattr(error, "fault", None)
+    except Exception:
+        existing = None
+    if isinstance(existing, Fault):
+        return existing
+    category = ("filesystem" if isinstance(error, OSError) and not isinstance(error, (TimeoutError, aiohttp.ClientError))
+                else "transport" if isinstance(error, aiohttp.ClientError)
+                else "unavailable" if isinstance(error, TimeoutError)
+                else "internal")
+    return Fault(category, phase, source)
+
+
+def report_failure(error, phase, source, resource):
+    if isinstance(error, asyncio.CancelledError):
+        return None
+    fault = fault_for(error, phase, source)
+    if phase == "cleanup" and fault.phase not in ("cleanup", "close"):
+        from dataclasses import replace
+        fault = replace(fault, phase="cleanup")
+    resource = resource if resource in _RESOURCES else "observer"
+    try:
+        _LOG.warning("OBLP fault category=%s phase=%s source=%s status=%s attempts=%s requests=%s resource=%s",
+                     fault.category, fault.phase, fault.source, fault.status, fault.attempts, fault.requests, resource)
+    except Exception:
+        pass
+    return fault
+
+
+def cleanup_call(action, *, primary=None, source="artifact", resource="artifact", confirmed=False):
+    try:
+        return action()
+    except BaseException as error:
+        report_failure(error, "cleanup", source, resource)
+        if isinstance(error, asyncio.CancelledError) and primary is None:
+            raise
+        if primary is None and not confirmed:
+            raise
+
 
 RETRY_STATUSES = frozenset({429, 502, 503, 504})
 
 
 class ReadRetryExhausted(RuntimeError):
     """Static bounded reason; never contains transport exception text."""
+    def __init__(self, reason, *, fault=None):
+        super().__init__(reason)
+        self.fault = fault
 
 
 class PartialBodyError(aiohttp.ClientPayloadError):
@@ -97,6 +161,7 @@ class ReadRetryBudgetAsync:
         self.max_attempts, self.max_requests = max_attempts, max_requests
         self.base, self.cap, self.jitter = base, cap, jitter
         self.rate_limit_delays = rate_limit_delays
+        self.last_fault = None
         self.requests = self.retries = 0
         self.reasons = {}  # Fixed keys only, bounded by the request budget.
 
@@ -110,9 +175,9 @@ class ReadRetryBudgetAsync:
 
     def request(self):
         if self.deadline is not None and not self.remaining:
-            raise ReadRetryExhausted("read_deadline")
+            raise ReadRetryExhausted("read_deadline", fault=self.last_fault)
         if self.requests >= self.max_requests:
-            raise ReadRetryExhausted("read_request_budget")
+            raise ReadRetryExhausted("read_request_budget", fault=self.last_fault)
         self.requests += 1
 
     def operation(self):
@@ -122,7 +187,7 @@ class ReadRetryBudgetAsync:
         operation = self.operation()
         while True:
             if self.deadline is not None and not self.remaining:
-                raise ReadRetryExhausted("read_deadline")
+                raise ReadRetryExhausted("read_deadline", fault=self.last_fault)
             try:
                 # Only explicit probes use the original absolute chain deadline.
                 task = asyncio.create_task(action(operation))
@@ -133,10 +198,10 @@ class ReadRetryBudgetAsync:
                     else:
                         done, _ = await asyncio.wait({task}, timeout=self.remaining)
                         if task not in done:
-                            raise ReadRetryExhausted("read_deadline")
+                            raise ReadRetryExhausted("read_deadline", fault=self.last_fault)
                     result = task.result()
                     if self.deadline is not None and not self.remaining:
-                        raise ReadRetryExhausted("read_deadline")
+                        raise ReadRetryExhausted("read_deadline", fault=self.last_fault)
                     return result
                 except BaseException as exc:
                     primary_error = exc
@@ -154,7 +219,9 @@ class ReadRetryBudgetAsync:
                         except asyncio.CancelledError as exc:
                             if cancelled_during_drain is None:
                                 cancelled_during_drain = exc
-                    drain.result()
+                    terminal = drain.result()[0]
+                    if isinstance(terminal, BaseException) and terminal is not primary_error:
+                        report_failure(terminal, "cleanup", "artifact", "observer")
                     if cancelled_during_drain is not None and primary_error is None:
                         raise cancelled_during_drain
             except Exception as error:
@@ -188,11 +255,19 @@ class _ReadOperation:
 
     async def retry(self, *, reason="transport", status=None, retry_after=None):
         budget = self.budget
+        fault = Fault("http" if type(status) is int and 100 <= status <= 599 else "transport",
+                      "download", "artifact", status=status if type(status) is int and 100 <= status <= 599 else None,
+                      attempts=self.attempts, requests=budget.requests)
+        budget.last_fault = fault
         if self.attempts >= budget.max_attempts:
-            raise ReadRetryExhausted("read_attempt_budget")
+            raise ReadRetryExhausted("read_attempt_budget", fault=fault)
         if budget.requests >= budget.max_requests:
-            raise ReadRetryExhausted("read_request_budget")
-        delay = budget.retry_after(retry_after)
+            raise ReadRetryExhausted("read_request_budget", fault=fault)
+        try:
+            delay = budget.retry_after(retry_after)
+        except ReadRetryExhausted as error:
+            error.fault = fault
+            raise
         scheduled = budget.rate_limit_delays is not None and type(status) is int and status in (403, 429)
         if scheduled:
             delay = max(budget.rate_limit_delays[self.attempts - 1], delay if delay is not None else 0)
@@ -200,18 +275,18 @@ class _ReadOperation:
             ceiling = min(budget.cap, budget.base * 2 ** (self.attempts - 1))
             unit = budget.rng()
             if type(unit) not in (int, float) or not math.isfinite(unit):
-                raise ReadRetryExhausted("read_invalid_jitter")
+                raise ReadRetryExhausted("read_invalid_jitter", fault=fault)
             unit = min(1.0, max(0.0, unit))
             delay = ceiling * (unit if budget.jitter == "full" else (1 + unit) / 2)
         if not math.isfinite(delay):
             reason = "read_deadline" if budget.deadline is not None else "read_retry_after_invalid"
-            raise ReadRetryExhausted(reason)
+            raise ReadRetryExhausted(reason, fault=fault)
         if budget.deadline is not None and delay >= budget.remaining:
-            raise ReadRetryExhausted("read_deadline")
+            raise ReadRetryExhausted("read_deadline", fault=fault)
         key = "http_" + str(status) if type(status) is int and (status in RETRY_STATUSES or scheduled) else "transport"
         budget.reasons[key] = budget.reasons.get(key, 0) + 1
         budget.retries += 1
         self.attempts += 1
         await budget.sleep(delay)
         if budget.deadline is not None and not budget.remaining:
-            raise ReadRetryExhausted("read_deadline")
+            raise ReadRetryExhausted("read_deadline", fault=fault)

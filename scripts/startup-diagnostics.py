@@ -158,6 +158,12 @@ def observed_standalone_class(runtime, evidence):
             except BaseException as error:
                 evidence['failure_class'] = safe_error_class(error)
                 evidence['failure_stage'] = evidence['phase']
+                from nonebot_plugin_onebot_luckperms.faults import Fault
+                fault = getattr(error, 'fault', None)
+                if isinstance(fault, Fault):
+                    evidence['fault'] = {'category': fault.category, 'phase': fault.phase,
+                                         'source': fault.source, 'status': fault.status,
+                                         'attempts': fault.attempts, 'requests': fault.requests}
                 raise
             finally:
                 runtime.ManagedJavaProcess = original
@@ -206,6 +212,7 @@ def snapshot(evidence):
            'failure_class': evidence.get('failure_class'),
            'failure_stage': evidence.get('failure_stage'),
            'cleanup_errors': evidence.get('cleanup_errors', []),
+           'fault': evidence.get('fault'),
            'policy': 'structural allowlist only; all raw bytes/messages discarded'}
     out['coverage'] = ('NO_PROCESS_OBSERVED' if not streams else
                        'DIAGNOSTIC_EVENTS_CAPTURED' if any(

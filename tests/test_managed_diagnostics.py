@@ -118,6 +118,8 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
         ("bridge", 200), ("rest", 500)]
     assert HealthSession.requests == ["bridge", "rest"]
     assert diagnostic["failure_class"] == "ManagedStandaloneError"
+    assert diagnostic["fault"] == {"category": "http", "phase": "health", "source": "rest",
+                                    "status": 500, "attempts": None, "requests": None}
     assert report["finally_all_owned_resources_closed"] == ("UNCONFIRMED" if cleanup_fails else "PASS")
     assert bool(report.get("cleanup_errors")) is cleanup_fails
     assert "do-not-export" not in json.dumps(managed.sanitize_managed_result(report))

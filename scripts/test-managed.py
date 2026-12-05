@@ -128,6 +128,14 @@ def safe_diagnostic(value):
                 if _count(observation.get(field), limit):
                     selected[field] = observation[field]
             result["health_observations"].append(selected)
+    if value.get("fault") is not None:
+        from nonebot_plugin_onebot_luckperms.faults import Fault
+        fault = value["fault"]
+        if not isinstance(fault, dict) or set(fault) != {"category", "phase", "source", "status", "attempts", "requests"}:
+            raise ValueError("Invalid fault diagnostic")
+        checked = Fault(**fault)
+        result["fault"] = {"category": checked.category, "phase": checked.phase, "source": checked.source,
+                           "status": checked.status, "attempts": checked.attempts, "requests": checked.requests}
     if safe_stage(value.get("failure_stage")) in STAGES:
         result["failure_stage"] = safe_stage(value["failure_stage"])
     if isinstance(value.get("cleanup_errors"), list):

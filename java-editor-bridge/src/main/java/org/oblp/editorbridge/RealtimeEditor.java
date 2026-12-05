@@ -24,6 +24,8 @@ final class RealtimeEditor implements AutoCloseable {
         void change(String code);
         void rejected();
         void closed();
+        default void failed(Throwable failure){BridgeError.diagnostic("internal","events");rejected();}
+        default void cleanupFailed(){BridgeError.diagnostic("internal","cleanup");}
     }
     private final Object lock;
     private final Boundary boundary;
@@ -42,12 +44,12 @@ final class RealtimeEditor implements AutoCloseable {
         this.lock=lock;this.boundary=boundary;
         queue=new BridgeServer.WorkQueue(1,64,"oblp-editor-socket");
         socket=new WebEditorSocket(plugin,sender,new WebEditorSession(request,plugin,sender,"lp"));
-        socketCleanup=()->closeInitialized(socket.getSocket()!=null,socket::close,boundary::closed);
+        socketCleanup=()->closeInitialized(socket.getSocket()!=null,socket::close,boundary::closed,boundary::cleanupFailed);
     }
     // Local queue/cleanup fixture only, not a socket or permission engine substitute.
     RealtimeEditor(Object lock,Boundary boundary,Runnable cleanup){
         this.lock=lock;this.boundary=boundary;socket=null;queue=new BridgeServer.WorkQueue(1,64,"oblp-editor-socket");
-        socketCleanup=()->closeInitialized(true,cleanup,boundary::closed);
+        socketCleanup=()->closeInitialized(true,cleanup,boundary::closed,boundary::cleanupFailed);
     }
     void initialize(LuckPermsPlugin plugin) throws IOException,UnsuccessfulRequestException {
         // This unused superclass client supplies no alternate network path or synthetic types.
@@ -57,7 +59,7 @@ final class RealtimeEditor implements AutoCloseable {
                 return plugin.getBytesocks().createSocket(new WebSocketListener() {
                     @Override public void onOpen(WebSocket ws,Response response){official.onOpen(ws,response);}
                     @Override public void onMessage(WebSocket ws,String frame){enqueue(()->receive(frame));}
-                    @Override public void onFailure(WebSocket ws,Throwable failure,Response response){System.err.println("OBLP socket transport failure exception="+failure.getClass().getSimpleName()+" http="+(response==null?0:response.code()));official.connectFuture().completeExceptionally(new IOException("Socket connect failed"));enqueue(()->close());}
+                    @Override public void onFailure(WebSocket ws,Throwable failure,Response response){BridgeError.diagnostic("transport","events");official.connectFuture().completeExceptionally(new IOException("Socket connect failed"));enqueue(()->close());}
                     @Override public void onClosing(WebSocket ws,int code,String reason){System.err.println("OBLP socket transport closing code="+code);enqueue(()->close());}
                     @Override public void onClosed(WebSocket ws,int code,String reason){System.err.println("OBLP socket transport closed code="+code);enqueue(()->close());}
                 });
@@ -66,7 +68,7 @@ final class RealtimeEditor implements AutoCloseable {
     }
     void enqueue(Runnable work) {
         if(closed)return;
-        try{queue.submit(()->{synchronized(lock){if(closed)return null;if(!boundary.valid()){System.err.println("OBLP socket boundary closed reason=inactive_generation");close();return null;}try{work.run();}catch(RuntimeException|LinkageError e){System.err.println("OBLP socket rejected exception="+e.getClass().getSimpleName()+" code="+(e instanceof BridgeError b?b.code:"internal"));try{boundary.rejected();}finally{close();}}}return null;});}
+        try{queue.submit(()->{synchronized(lock){if(closed)return null;if(!boundary.valid()){System.err.println("OBLP socket boundary closed reason=inactive_generation");close();return null;}try{work.run();}catch(RuntimeException|LinkageError e){BridgeError.diagnostic("internal","events");try{boundary.failed(e);}finally{close();}}}return null;});}
         catch(RejectedExecutionException e){close();}
     }
     static String text(JsonObject o,String key,int max) {
@@ -131,7 +133,11 @@ final class RealtimeEditor implements AutoCloseable {
     boolean isClosed(){return closed||(socket!=null&&socket.isClosed());}
     boolean awaitClosed(long millis){return queue.await(millis);}
     boolean queueTerminated(){return queue.terminated();}
-    static void closeInitialized(boolean initialized,Runnable closeSocket,Runnable notifyClosed){try{if(initialized)closeSocket.run();}catch(RuntimeException|LinkageError failure){System.err.println("OBLP socket cleanup failure exception="+failure.getClass().getSimpleName());}finally{try{notifyClosed.run();}catch(RuntimeException|LinkageError failure){System.err.println("OBLP socket close observer failure exception="+failure.getClass().getSimpleName());}}}
+    static void closeInitialized(boolean initialized,Runnable closeSocket,Runnable notifyClosed){closeInitialized(initialized,closeSocket,notifyClosed,()->BridgeError.diagnostic("internal","cleanup"));}
+    static void closeInitialized(boolean initialized,Runnable closeSocket,Runnable notifyClosed,Runnable failed){
+        try{if(initialized)closeSocket.run();}catch(RuntimeException|LinkageError failure){failed.run();}
+        finally{try{notifyClosed.run();}catch(RuntimeException|LinkageError failure){BridgeError.diagnostic("internal","close");}}
+    }
     void stopAdmission(){if(closing.compareAndSet(false,true)){closed=true;queue.stop(()->{synchronized(lock){attemptPins.clear();socketCleanup.run();}});}}
     @Override public void close(){
         stopAdmission();

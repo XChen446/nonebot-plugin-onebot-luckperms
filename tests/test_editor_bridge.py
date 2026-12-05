@@ -611,3 +611,159 @@ async def test_nonfollowup_event_expiry_must_be_valid_and_match_top(kind, expiry
     async with scripted(response) as (client, _):
         with pytest.raises(BridgeProtocolError):
             await client.events('FixtureKey123', OWNER, 'bot-123', CONTEXTS)
+
+
+@pytest.mark.parametrize('code,status,route,phase,category', [
+    ('unauthorized',401,'apply','initialize','backend_auth'),
+    ('permission_denied',403,'apply','apply','authorization'),
+    ('argument_permission_denied',403,'open','open','authorization'),
+    ('scope_expansion',403,'apply','apply','authorization'),
+    ('invalid_nonce',403,'trust','trust','authorization'),
+    ('unknown_session',404,'events','events','http'),
+    ('snapshot_conflict',409,'trust','trust','http'),
+    ('trust_readback_failed',503,'trust','verify','unavailable'),
+])
+async def test_controlled_error_projection(code, status, route, phase, category):
+    attempted = phase == 'verify'
+    payload = {'status':'rejected', 'outcome': 'unknown' if attempted else 'not_started' if route == 'events' else 'rejected',
+               'writeAttempted':attempted, 'error':{'code':code,'phase':phase,'message':'Bearer TOPSECRET Code123'}}
+    async with scripted(payload, status=status) as (client, calls):
+        with pytest.raises(BridgeHTTPError) as caught:
+            if route == 'apply':
+                await apply(client)
+            elif route == 'open':
+                await create(client)
+            elif route == 'trust':
+                await client.trust('FixtureKey123','abcd-0123',OWNER,'bot-123',CONTEXTS)
+            else:
+                await client.events('FixtureKey123',OWNER,'bot-123',CONTEXTS)
+        error = caught.value
+        assert (error.fault.category,error.fault.phase,error.code,error.status) == (category,phase,code,status)
+        assert error.result.write_attempted is attempted
+        assert 'TOPSECRET' not in repr(vars(error)) and 'Code123' not in str(error)
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize('payload,category', [
+    ({'status':'rejected','error':{'code':'new_remote_code'}},'http'),
+    ({'status':'rejected','error':{'code':'Bearer TOPSECRET'}},'protocol'),
+    ({'status':'rejected','error':{'code':[]}},'protocol'),
+    ({'status':'rejected','error':{'code':'unauthorized'}},'protocol'),
+    ({'status':'rejected','error':{'code':'permission_denied','extra':'TOPSECRET'}},'protocol'),
+    ({'status':'rejected','outcome':'rejected','error':{'code':'permission_denied'}},'protocol'),
+    ({'status':'rejected','outcome':'rejected','writeAttempted':False,'error':{'code':'permission_denied','phase':'verify'}},'protocol'),
+    ({'status':'rejected','outcome':'completed','writeAttempted':True,'error':{'code':'permission_denied','phase':'apply'}},'protocol'),
+    ({'status':'rejected','outcome':'rejected','writeAttempted':False,'error':{'code':'permission_denied','phase':'apply'},'extra':'TOPSECRET'},'protocol'),
+    ({'error':'TOPSECRET'},'protocol'),
+])
+async def test_malicious_error_cannot_prove_rejection(payload, category):
+    async with scripted(payload,status=403) as (client,calls):
+        with pytest.raises(BridgeHTTPError) as caught:
+            await apply(client)
+        assert caught.value.status == 403 and caught.value.code is None
+        assert caught.value.fault.category == category
+        assert caught.value.result.outcome == 'unknown' and caught.value.result.write_attempted
+        assert 'TOPSECRET' not in repr(vars(caught.value)) and len(calls) == 1
+
+
+@pytest.mark.parametrize('code,status,expected', [('snapshot_conflict',409,'unknown'),('holder_missing',503,'unknown'),
+    ('trust_rejected',403,'unknown'),('trust_side_effect_conflict',409,'unknown'),('trust_readback_failed',503,'unknown'),
+    ('permission_denied',403,'rejected'),('socket_unavailable',409,'rejected'),('argument_permission_denied',403,'unknown')])
+async def test_old_trust_rejection_is_conservative(code,status,expected):
+    async with scripted({'status':'rejected','error':{'code':code}},status=status) as (client,calls):
+        with pytest.raises(BridgeHTTPError) as caught:
+            await client.trust('FixtureKey123','abcd-0123',OWNER,'bot-123',CONTEXTS)
+        assert caught.value.result.outcome == expected and len(calls) == 1
+
+
+@pytest.mark.parametrize('update',[{'outcome':'completed'},{'writeAttempted':False},{'fault':None},
+    {'fault':{'code':'permission_denied','phase':'apply'}},{'fault':{'code':'snapshot_conflict','phase':'apply'}},
+    {'secondary':[{'code':'unauthorized','phase':'close'}]},{'retryable':True},{'newSessionId':'Next'},
+    {'unexpected':'TOPSECRET'}])
+async def test_new_success_contradictions_are_protocol(update):
+    response = dict({'sessionId':'FixtureKey123','status':'partial','outcome':'partial','writeAttempted':True,
+                     'fault':{'code':'backend_unavailable','phase':'verify'}},**update)
+    async with scripted(response) as (client,calls):
+        with pytest.raises(BridgeProtocolError) as caught:
+            await apply(client)
+        assert caught.value.result.outcome == 'unknown' and caught.value.fault.phase == 'apply'
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize('event',[{'type':'closed','fault':{'code':'backend_unavailable','phase':'verify'}},
+    {'type':'unknown','fault':{'code':'unauthorized','phase':'apply'}},
+    {'type':'connected','secondary':[]},{'type':'followup_failed','secondary':[{'code':'internal_failure','phase':'cleanup'}]}])
+async def test_events_invalid_fault_batch_rejected(event):
+    async with scripted(event_response([{'type':'applied'},event])) as (client,calls):
+        with pytest.raises(BridgeProtocolError) as caught:
+            await client.events('FixtureKey123',OWNER,'bot-123',CONTEXTS)
+        assert caught.value.result.outcome == 'not_started' and caught.value.fault.phase == 'events'
+
+
+async def test_cancel_error_body_is_not_converted(monkeypatch):
+    class Content:
+        async def iter_chunked(self,size):
+            raise asyncio.CancelledError
+            yield b''
+    class Response:
+        status = 403
+        content_type = 'application/json'
+        content_length = None
+        content = Content()
+    class Request:
+        async def __aenter__(self): return Response()
+        async def __aexit__(self,*args): pass
+    client = EditorBridgeClient('http://127.0.0.1:1','test-secret')
+    await client.start()
+    monkeypatch.setattr(client._session,'request',lambda *a,**kw: Request())
+    try:
+        with pytest.raises(asyncio.CancelledError): await apply(client)
+    finally:
+        await client.close()
+
+
+@pytest.mark.parametrize('status,outcome,binding', [
+    ('applied', 'completed', binding)
+    for binding in ['missing', None, True, 42, [], {}, '', 'foreignId', 'FixtureKey123\n', 'K' * 129]
+] + [
+    ('no_changes', 'completed', 'missing'),
+    ('partial', 'partial', 'missing'),
+    ('unknown', 'unknown', 'missing'),
+])
+async def test_new_apply_requires_exact_request_session_binding(status, outcome, binding):
+    response = {'status': status, 'outcome': outcome, 'writeAttempted': True}
+    if status in {'partial', 'unknown'}:
+        response['fault'] = {'code': 'backend_unavailable', 'phase': 'verify'}
+    if binding != 'missing':
+        response['sessionId'] = binding
+    async with scripted(response) as (client, calls):
+        with pytest.raises(BridgeProtocolError) as caught:
+            await apply(client)
+        fault, result = caught.value.fault, caught.value.result
+        assert (fault.category, fault.phase, fault.source) == ('protocol', 'apply', 'bridge')
+        assert result.outcome == 'unknown' and result.write_attempted is True
+        assert result.completed_steps == () and result.fault is fault
+        assert fault.code is None and 'test-secret' not in repr(vars(caught.value))
+        assert len(calls) == 1 and calls[0]['body']['sessionId'] == 'FixtureKey123'
+
+
+@pytest.mark.parametrize('status,outcome', [('applied', 'completed'), ('no_changes', 'completed'),
+                                          ('partial', 'partial'), ('unknown', 'unknown')])
+async def test_new_apply_bound_response_projects_same_validated_outcome(status, outcome):
+    from nonebot_plugin_onebot_luckperms.editor.bridge import bridge_operation_result
+    response = {'sessionId': 'FixtureKey123', 'status': status,
+                'outcome': outcome, 'writeAttempted': True}
+    if status in {'partial', 'unknown'}:
+        response['fault'] = {'code': 'backend_unavailable', 'phase': 'verify'}
+        response['secondary'] = [{'code': 'internal_failure', 'phase': 'cleanup'}]
+        response['retryable'] = False
+    async with scripted(response) as (client, calls):
+        data = await apply(client)
+        assert data == response
+        result = bridge_operation_result(data, 'apply')
+        assert result.outcome == outcome and result.write_attempted is True
+        assert result.completed_steps == (('apply',) if outcome == 'completed' else ())
+        if status in {'partial', 'unknown'}:
+            assert result.fault.category == 'unavailable' and result.fault.status is None
+            assert result.secondary[0].phase == 'cleanup'
+        assert len(calls) == 1

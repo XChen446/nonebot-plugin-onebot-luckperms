@@ -173,6 +173,42 @@ def test_transport_and_protocol_classification_do_not_render_error(error, write)
 
 def test_bridge_http_and_classifier_are_configuration_independent():
     message._messages['backend_auth_failed'] = '自定义后端鉴权反馈'
-    assert message.format_backend_error(BridgeHTTPError(403)) == 'backend_auth_failed'
-    assert message.msg(message.format_backend_error(BridgeHTTPError(403))) == '自定义后端鉴权反馈'
-    assert message.format_backend_error(BridgeHTTPError(500), True) == 'write_unknown'
+    assert message.format_backend_error(BackendHTTPError(403)) == 'backend_auth_failed'
+    assert message.msg(message.format_backend_error(BackendHTTPError(403))) == '自定义后端鉴权反馈'
+    assert message.format_backend_error(BridgeHTTPError(401, code='unauthorized')) == 'backend_auth_failed'
+    assert message.format_backend_error(BridgeHTTPError(403)) == 'editor_rejected'
+    assert message.format_backend_error(BridgeHTTPError(403, code='permission_denied')) == 'editor_rejected'
+    assert message.format_backend_error(BridgeHTTPError(403), True) == 'editor_unknown'
+    assert message.format_backend_error(BridgeHTTPError(500), True) == 'editor_unknown'
+
+
+@pytest.mark.parametrize('raw',['deny: [Bearer TOPSECRET','deny: !!python/object:TOPSECRET {}'])
+async def test_yaml_error_logging_never_formats_problem_line(tmp_path,monkeypatch,raw):
+    records = []
+    monkeypatch.setattr(message.logger,'warning',lambda text,*args: records.append(text.format(*args)))
+    path = tmp_path / 'TOPSECRET.yml'
+    path.write_text(raw,encoding='utf-8')
+    await message.load_messages(str(path))
+    assert message._loaded_path is None and message.msg('deny') == message._DEFAULT_MESSAGES['deny']
+    assert any('category=configuration' in record and 'phase=message_load' in record for record in records)
+    assert all('TOPSECRET' not in record and str(path) not in record for record in records)
+
+
+async def test_read_failure_does_not_stringify_exception(tmp_path,monkeypatch):
+    class Trap(OSError):
+        def __str__(self): raise AssertionError('secret str')
+        def __repr__(self): raise AssertionError('secret repr')
+    path = tmp_path / 'exists.yml'
+    path.write_text('deny: ok',encoding='utf-8')
+    def fail(path): raise Trap()
+    records = []
+    monkeypatch.setattr(message,'_read_file',fail)
+    monkeypatch.setattr(message.logger,'warning',lambda text,*args: records.append(text.format(*args)))
+    await message.load_messages(str(path))
+    assert message._loaded_path is None and 'category=filesystem' in records[0]
+
+
+def test_template_literal_secret_redacted_even_with_missing_placeholder():
+    message._messages['editor_failed'] = 'Bearer TOPSECRET {missing}'
+    assert 'TOPSECRET' not in message.msg('editor_failed',usage='local')
+    assert 'TOPSECRET' not in message.msg('editor_failed')

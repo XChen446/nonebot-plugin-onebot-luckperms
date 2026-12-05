@@ -128,5 +128,5 @@ def resolve_version(value: str | None = None) -> VersionSpec:
     if value is None or value == "" or value == "latest-compatible":
         value = LATEST_COMPATIBLE
     if not isinstance(value, str) or value not in VERSIONS:
-        raise ValueError(f"Unsupported LuckPerms version: {value!r}")
+        raise ValueError("Unsupported LuckPerms version")
     return VERSIONS[value]

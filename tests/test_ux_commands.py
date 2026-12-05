@@ -14,9 +14,9 @@ async def test_public_help_no_backend_or_authorization(monkeypatch):
     gate.assert_not_awaited()
 
 async def test_read_missing_entity_does_not_claim_unknown_write(monkeypatch):
-    async def missing(*args):
-        raise BackendHTTPError(404)
-    monkeypatch.setattr(admin,'_dispatch',missing)
+    client = SimpleNamespace(get_group=AsyncMock(side_effect=BackendHTTPError(404)))
+    monkeypatch.setattr(admin.permission_adapter, 'check_permission', AsyncMock(return_value=True))
+    monkeypatch.setattr(admin, 'get_backend', lambda: client)
     matcher=SimpleNamespace(send=AsyncMock())
     await admin._handler(None,None,matcher,SimpleNamespace(extract_plain_text=lambda:'group absent info'))
     assert '不存在' in matcher.send.await_args.args[0]

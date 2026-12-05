@@ -9,6 +9,10 @@ import asyncio
 import json
 import math
 from collections.abc import Iterable
+from dataclasses import replace
+from functools import wraps
+
+from ..faults import Fault
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID
 
@@ -179,11 +183,11 @@ class LuckPermsClient:
     async def _request(self, method: str, path: str, *, payload: object = None,
                        params: dict | None = None, response: str = "json", statuses: tuple[int, ...] = (200,)) -> object:
         if self._closed:
-            raise BackendError("LuckPerms REST client is closed; call start explicitly to reopen")
+            raise BackendError("LuckPerms REST client is closed; call start explicitly to reopen", fault=Fault("unavailable", "initialize", "rest"))
         await self.start()
         session = self._session
         if session is None or session.closed:
-            raise BackendError("LuckPerms REST client is closed")
+            raise BackendError("LuckPerms REST client is closed", fault=Fault("unavailable", "initialize", "rest"))
         headers = {"Accept": "application/json"}
         if self._api_key is not None:
             headers["Authorization"] = f"Bearer {self._api_key}"
@@ -210,7 +214,7 @@ class LuckPermsClient:
         except BackendError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-            raise BackendError("LuckPerms REST transport failed") from None
+            raise BackendError("LuckPerms REST transport failed", fault=Fault("transport", "read", "rest")) from None
 
     async def health(self) -> dict:
         data = _object(await self._request("GET", "/health"))
@@ -340,3 +344,28 @@ class LuckPermsClient:
         if subject_id is not None:
             path += "/" + _uuid(subject_id)
         await self._request("POST", path, response="ok", statuses=(202,))
+
+
+def _operation_phase(function, phase):
+    """Attach the logical phase across transport AND wire-model validation."""
+    @wraps(function)
+    async def run(*args, **kwargs):
+        try:
+            return await function(*args, **kwargs)
+        except BackendError as error:
+            if error.fault is not None and error.fault.phase == "read":
+                error.fault = replace(error.fault, phase=phase)
+            raise
+    return run
+
+
+# Explicit operation semantics: POST permission-check is not a write. No retries,
+# context-global last result or shared mutable per-client operation state.
+for _phase, _operations in {
+    "health": ("health",), "permission_check": ("check",),
+    "write": ("create_user", "delete_user", "create_group", "delete_group", "replace_nodes", "clear_nodes", "create_track", "update_track", "delete_track", "promote", "demote", "push_update"),
+    "add": ("add_nodes",), "remove": ("remove_nodes",),
+}.items():
+    for _operation in _operations:
+        setattr(LuckPermsClient, _operation, _operation_phase(getattr(LuckPermsClient, _operation), _phase))
+del _phase, _operations, _operation

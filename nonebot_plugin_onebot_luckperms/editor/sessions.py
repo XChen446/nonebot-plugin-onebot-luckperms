@@ -11,7 +11,8 @@ import re
 import time
 from collections.abc import Mapping
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from contextvars import ContextVar
 from typing import Protocol
 from uuid import UUID
 
@@ -20,12 +21,48 @@ from ..adapter import permission as permission_adapter
 from ..adapter.identity import subject_uuid
 from ..backend.models import ContextSet
 from ..core.registry import NodeRegistry
-from ..message import msg
-from .bridge import BridgeHTTPError, _NONCE, validate_events
+from ..message import msg, format_fault, report_fault
+from ..faults import Fault, OperationResult, CheckResult
+from .bridge import (BridgeProtocolError, _NONCE, validate_events,
+                     bridge_operation_result, _wire_fault, _secondary, _scope)
 
 _CODE = re.compile(r"[A-Za-z0-9]{1,128}\Z", re.ASCII)
 _DENIED = "无权执行此命令（官方权限检查拒绝或不可用）"
 _UNKNOWN = "应用结果未知，可能已有变更；此会话禁止重试，请先查询官方状态。"
+
+
+@dataclass
+class _Execution:
+    phase: str
+    result: OperationResult = field(default_factory=lambda: OperationResult("not_started", False))
+
+
+_execution: ContextVar[_Execution | None] = ContextVar("editor_execution", default=None)
+_last_result: ContextVar[tuple[object, object, OperationResult] | None] = ContextVar("editor_result", default=None)
+
+
+def _finish(text: str, result: OperationResult) -> str:
+    box = _execution.get()
+    if box is not None:
+        box.result = result
+    if result.fault:
+        report_fault(result.fault, result)
+    for fault in result.secondary:
+        report_fault(fault, result)
+    return text
+
+
+def _failure(error: Exception, phase: str) -> OperationResult:
+    result = getattr(error, "result", None)
+    if isinstance(result, OperationResult):
+        return result
+    fault = getattr(error, "fault", None)
+    if not isinstance(fault, Fault):
+        fault = Fault("internal", phase, "command")
+    elif fault.phase == "read":
+        fault = replace(fault, phase=phase)
+    # A local call boundary may have sent a write; raw HTTP status is not proof.
+    return OperationResult("unknown", True, fault=fault)
 
 
 class EditorBridge(Protocol):
@@ -50,8 +87,14 @@ class _Session:
     state: str = "ready"
     realtime: bool = False
     generation: int = 0
-    replay_blocked: bool = False
+    result: OperationResult | None = None
+    trust_result: OperationResult | None = None
     lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+
+    @property
+    def blocked_result(self) -> OperationResult | None:
+        return next((result for result in (self.result, self.trust_result)
+                     if result is not None and result.outcome in {"partial", "unknown"}), None)
 
 
 class EditorSessionManager:
@@ -77,25 +120,79 @@ class EditorSessionManager:
         self._listener_tasks: set[asyncio.Task] = set()
         self._poll_interval = 2.0
 
+    def get_result(self) -> OperationResult | None:
+        snapshot = _last_result.get()
+        return snapshot[2] if snapshot is not None and snapshot[0] is self and snapshot[1] is asyncio.current_task() else None
+
+    def record_delivery(self, result: OperationResult, delivered: bool) -> OperationResult:
+        fault = Fault("transport", "send", "message")
+        updated = replace(result, delivery="sent" if delivered else "failed",
+                          secondary=result.secondary + (() if delivered else (fault,)))
+        _last_result.set((self, asyncio.current_task(), updated))
+        for session in self._sessions.values():
+            if session.result is result:
+                session.result = updated
+            if session.trust_result is result:
+                session.trust_result = updated
+        if not delivered:
+            report_fault(fault, updated)
+        return updated
+
+    async def _execute(self, phase, bot, event, argument, **kwargs):
+        box = _Execution(phase)
+        token = _execution.set(box)
+        try:
+            text = await getattr(self, "_" + phase)(bot, event, argument, **kwargs)
+            return text, box.result
+        finally:
+            _last_result.set((self, asyncio.current_task(), box.result))
+            _execution.reset(token)
+
+    async def open_result(self, bot, event, scope: Mapping) -> OperationResult:
+        return (await self._execute("open", bot, event, scope))[1]
+
+    async def trust_result(self, bot, event, nonce: str) -> OperationResult:
+        return (await self._execute("trust", bot, event, nonce))[1]
+
+    async def apply_result(self, bot, event, code: str, *, session_id=None) -> OperationResult:
+        return (await self._execute("apply", bot, event, code, session_id=session_id))[1]
+
+    async def open(self, bot, event, scope: Mapping) -> str:
+        return (await self._execute("open", bot, event, scope))[0]
+
+    async def trust(self, bot, event, nonce: str) -> str:
+        return (await self._execute("trust", bot, event, nonce))[0]
+
+    async def apply(self, bot, event, code: str, *, session_id=None) -> str:
+        return (await self._execute("apply", bot, event, code, session_id=session_id))[0]
+
     async def _authorize(self, bot, event, permission: str):
         try:
             if not await permission_adapter.check_permission(bot, event, permission):
+                checked = permission_adapter.get_check_result()
+                fault = checked.fault if isinstance(checked, CheckResult) else None
+                _finish(msg(format_fault(fault)) if fault else msg("permission_denied"),
+                        OperationResult("not_started" if fault else "rejected", False, fault=fault))
                 return None
             ctx = context_adapter.get_context()
             if (ctx is None or ctx.query_options.mode != "contextual"
                     or ctx.matched_node != permission):
+                _finish(msg("fault_context"), OperationResult("not_started", False, fault=Fault("context", "context", "adapter")))
                 return None
             owner = str(UUID(ctx.subject_id))
             # Consume the identity from THIS check, not an event ID or cached UUID.
             if owner != ctx.subject_id or subject_uuid(ctx.identity) != owner:
+                _finish(msg("fault_identity"), OperationResult("not_started", False, fault=Fault("identity", "identity", "adapter")))
                 return None
             bot_id = str(bot.self_id)
             if not bot_id or not isinstance(ctx.query_options.contexts, ContextSet):
+                _finish(msg("fault_context"), OperationResult("not_started", False, fault=Fault("context", "context", "adapter")))
                 return None
             return owner, bot_id, ctx.query_options.contexts
         except asyncio.CancelledError:
             raise
         except Exception:
+            _finish(msg("fault_internal"), OperationResult("not_started", False, fault=Fault("internal", "permission_check", "adapter")))
             return None
 
     def _prune(self) -> None:
@@ -117,24 +214,44 @@ class EditorSessionManager:
         task = asyncio.create_task(self._listen(key, session, bot, event, contexts))
         self._listeners[key] = task
         self._listener_tasks.add(task)
-        task.add_done_callback(self._listener_tasks.discard)
+        def settled(done):
+            self._listener_tasks.discard(done)
+            if done.cancelled():
+                report_fault(Fault("unavailable", "events", "lifecycle"), session.result)
+            elif done.exception() is not None:
+                report_fault(Fault("internal", "events", "lifecycle"), session.result)
+        task.add_done_callback(settled)
 
-    async def _send(self, bot, event, text: str) -> None:
+    async def _send(self, bot, event, text: str, session=None) -> None:
         try:
             await bot.send(event, text)
         except asyncio.CancelledError:
+            if session is not None and session.result is not None:
+                session.result = self.record_delivery(session.result, False)
             raise
         except Exception:
-            # Chat delivery does not alter an authorized/persisted apply result.
-            pass
+            if session is not None and session.result is not None:
+                session.result = self.record_delivery(session.result, False)
+            else:
+                report_fault(Fault("transport", "send", "message"))
+        else:
+            if session is not None and session.result is not None:
+                session.result = self.record_delivery(session.result, True)
 
     async def _listen(self, key, session, bot, event, contexts) -> None:
         task = asyncio.current_task()
+        token = _execution.set(None)
         try:
             while True:
                 await asyncio.sleep(self._poll_interval)
-                binding = await self._authorize(bot, event, "luckperms.editor")
+                check_box = _Execution("events")
+                check_token = _execution.set(check_box)
+                try:
+                    binding = await self._authorize(bot, event, "luckperms.editor")
+                finally:
+                    _execution.reset(check_token)
                 if binding is None or binding[:2] != key:
+                    report_fault(check_box.result.fault or Fault("authorization", "permission_check", "adapter"), session.result)
                     await self._send(bot, event, "编辑器实时监听已停止：当前官方权限检查拒绝或不可用。")
                     return
                 async with session.lock:
@@ -143,9 +260,11 @@ class EditorSessionManager:
                                 or self._current.get(key) != session.session_id):
                             return
                         if session.expires_at <= time.time():
-                            session.state = "failed"
+                            if session.result is None:
+                                session.state = "failed"
+                            report_fault(Fault("unavailable", "events", "lifecycle"), session.result)
                             return
-                        if session.state in {"unknown", "failed"} or session.replay_blocked:
+                        if session.state in {"unknown", "failed"} or session.blocked_result is not None:
                             return
                         if session.state == "applying":
                             continue
@@ -166,6 +285,14 @@ class EditorSessionManager:
                         if current != requested_id and (not followups or followups[-1] != current):
                             raise ValueError("unbound editor generation")
                         terminal = False
+                        if current != requested_id and (current in self._sessions or
+                                (session.result is not None and session.result.outcome != "completed")):
+                            raise ValueError("invalid editor followup")
+                        top_secondary = _secondary(data.get("secondary", []), "events")
+                        if session.result is not None and top_secondary:
+                            session.result = replace(session.result, secondary=session.result.secondary + top_secondary)
+                        for reason in top_secondary:
+                            report_fault(reason, session.result)
                         for item in data["events"]:
                             kind = item["type"]
                             if kind == "trust_required":
@@ -174,28 +301,42 @@ class EditorSessionManager:
                                 messages.append("编辑器请求连接" + hint + "。仅在确认这是你打开的页面后，在当前聊天发送 /lp trusteditor " + item["nonce"] + "；请勿转发验证码。")
                             elif kind == "connected":
                                 messages.append("编辑器已通过官方信任连接；网页保存结果将在当前聊天回显，并非私聊发送。")
-                            elif kind == "applied":
-                                if not terminal:
-                                    session.state = "completed"
-                                messages.append(msg('editor_applied'))
-                            elif kind == "partial":
-                                session.state = "completed"
-                                terminal = True
-                                messages.append(msg('editor_partial'))
-                            elif kind == "unknown":
-                                session.state = "unknown"
-                                terminal = True
-                                messages.append(msg('editor_unknown'))
+                            elif kind in {"applied", "partial", "unknown"}:
+                                if session.result is None:
+                                    outcome = "completed" if kind == "applied" else kind
+                                    fault = _wire_fault(item["fault"], route="apply") if "fault" in item else (None if kind == "applied" else Fault("unavailable", "apply", "bridge"))
+                                    session.result = OperationResult(outcome, True, ("apply",) if outcome == "completed" else (), fault)
+                                    session.state = "unknown" if kind == "unknown" else "completed"
+                                terminal = terminal or kind in {"partial", "unknown"}
+                                messages.append(msg("editor_" + ("applied" if session.result.outcome == "completed" else session.result.outcome)))
                             elif kind in {"rejected", "closed"}:
-                                session.state = "failed"
                                 terminal = True
-                                messages.append("编辑器会话已关闭或请求被拒绝；请重新打开编辑器。")
+                                if session.result is None:
+                                    if kind == "rejected":
+                                        fault = _wire_fault(item["fault"], route="apply") if "fault" in item else Fault("authorization", "apply", "bridge")
+                                        session.result = OperationResult("rejected", False, fault=fault)
+                                    session.state = "failed"
+                                if session.result is not None and session.result.outcome in {"partial", "unknown"}:
+                                    messages.append(msg("editor_" + session.result.outcome))
+                                elif session.result is not None and session.result.outcome == "completed":
+                                    messages.append("变更已应用，会话连接已关闭；请查询官方状态，不要重复应用。")
+                                else:
+                                    messages.append("编辑器会话已关闭或请求被拒绝；请重新打开编辑器。")
                             elif kind == "followup_failed":
-                                session.state = "completed"
                                 terminal = True
-                                messages.append("变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。")
-                        if current != requested_id:
-                            if terminal or current in self._sessions:
+                                if session.result is None:
+                                    session.result = OperationResult("completed", True, ("apply",))
+                                    session.state = "completed"
+                                messages.append(msg("editor_" + session.result.outcome) if session.result.outcome in {"partial", "unknown"} else "变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。")
+                            secondary = _secondary(item.get("secondary", []), "events", followup=kind == "followup_failed")
+                            if secondary and session.result is not None:
+                                session.result = replace(session.result, secondary=session.result.secondary + secondary)
+                            if session.result is not None and session.result.fault:
+                                report_fault(session.result.fault, session.result)
+                            for reason in secondary:
+                                report_fault(reason, session.result)
+                        if current != requested_id and not terminal:
+                            if current in self._sessions:
                                 raise ValueError("invalid editor followup")
                             del self._sessions[requested_id]
                             session = _Session(current, key[0], key[1], data["expiresAt"],
@@ -203,70 +344,96 @@ class EditorSessionManager:
                             self._sessions[current] = session
                             self._current[key] = current
                     for text in messages:
-                        await self._send(bot, event, text)
+                        await self._send(bot, event, text, session)
                     if terminal:
                         return
         except asyncio.CancelledError:
+            report_fault(Fault("unavailable", "events", "lifecycle"), session.result)
             raise
-        except Exception:
-            # Never expose raw bridge errors, nonce, tokens or payloads.
+        except Exception as error:
+            fault = getattr(error, "fault", None)
+            if not isinstance(fault, Fault):
+                fault = Fault("internal", "events", "command")
+            elif fault.phase == "read":
+                fault = replace(fault, phase="events")
+            report_fault(fault, session.result)
             async with self._lock:
                 if self._listeners.get(key) is task and self._current.get(key) == session.session_id:
                     if session.state == "ready":
                         session.state = "failed"
             await self._send(bot, event, "编辑器实时监听已停止；请查询官方状态后重新打开，勿重复应用未知变更。")
         finally:
+            _execution.reset(token)
             if self._listeners.get(key) is task:
                 self._listeners.pop(key, None)
 
-    async def trust(self, bot, event, nonce: str) -> str:
+    async def _trust(self, bot, event, nonce: str) -> str:
         binding = await self._authorize(bot, event, "luckperms.trusteditor")
         if binding is None:
-            return msg('permission_denied')
+            result = _execution.get().result
+            return msg(format_fault(result.fault)) if result.fault else msg('permission_denied')
         if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
-            return "信任验证码须为 xxxx-xxxx 格式，每个 x 为小写十六进制字符（0至9、a至f）；不要提交链接。"
+            return _finish("信任验证码须为 xxxx-xxxx 格式，每个 x 为小写十六进制字符（0至9、a至f）；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command")))
         owner, bot_id, contexts = binding
         key = (owner, bot_id)
         async with self._lock:
             session = self._sessions.get(self._current.get(key, ""))
             if self._closed:
-                return "编辑器服务未启用。"
+                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command")))
             if session is None or not session.realtime:
-                return "未找到你在此机器人上的实时编辑会话，请先打开编辑器。"
+                return _finish("未找到你在此机器人上的实时编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
         async with session.lock:
             async with self._lock:
                 if (self._closed or self._current.get(key) != session.session_id
                         or session.state != "ready" or session.expires_at <= time.time()):
-                    return "此编辑会话已结束或过期，请重新打开编辑器。"
+                    return _finish("此编辑会话已结束或过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+            blocked = session.blocked_result
+            if blocked is not None:
+                return _finish("信任结果未知，可能已生效；请查询官方状态，不要重复信任或应用。", blocked)
             try:
+                _execution.get().result = OperationResult("unknown", True)
                 data = await self.bridge.trust(session.session_id, nonce, owner, bot_id, contexts)
-                if data.get("sessionId") != session.session_id or data.get("status") not in {"trusted", "rejected"}:
-                    raise ValueError("invalid trust response")
+                if data.get("sessionId") != session.session_id or data.get("status") not in {"trusted", "rejected", "partial", "unknown"}:
+                    raise BridgeProtocolError("Invalid trust response")
+                try:
+                    result = bridge_operation_result(data, "trust")
+                except (ValueError, TypeError, KeyError):
+                    raise BridgeProtocolError("Invalid trust result") from None
             except asyncio.CancelledError:
+                session.trust_result = OperationResult("unknown", True, fault=Fault("unavailable", "trust", "command"))
+                _execution.get().result = session.trust_result
                 raise
-            except Exception:
-                return "编辑器信任请求失败或被拒绝；请确认当前页面及验证码，不要转发验证码。"
-            if data["status"] == "rejected":
-                return "编辑器信任请求被拒绝；请确认当前页面及验证码。"
-            return "编辑器信任已由官方确认；请等待页面连接后保存。"
+            except Exception as error:
+                result = _failure(error, "trust")
+            session.trust_result = result
+            if result.outcome in {"partial", "unknown"}:
+                return _finish("信任结果未知，可能已生效；请查询官方状态，不要重复信任或应用。", result)
+            if result.outcome == "rejected":
+                return _finish(msg(format_fault(result.fault)) if result.fault else "编辑器信任请求被拒绝；请确认当前页面及验证码。", result)
+            return _finish("编辑器信任已由官方确认；请等待页面连接后保存。", result)
 
-    async def open(self, bot, event, scope: Mapping) -> str:
+    async def _open(self, bot, event, scope: Mapping) -> str:
         binding = await self._authorize(bot, event, "luckperms.editor")
         if binding is None:
-            return msg('permission_denied')
+            result = _execution.get().result
+            return msg(format_fault(result.fault)) if result.fault else msg('permission_denied')
         owner, bot_id, contexts = binding
         # Copy caller data across await. The bridge/Java validate scope semantics.
         if not isinstance(scope, Mapping):
-            return "编辑范围无效；请使用 global、user 或 group 范围。"
+            return _finish("编辑范围无效；请使用 global、user 或 group 范围。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command")))
         scope = deepcopy(dict(scope))
+        try:
+            _scope(scope)
+        except (ValueError, TypeError):
+            return _finish("编辑范围无效；请使用 global、user 或 group 范围。", OperationResult("not_started", False, fault=Fault("arguments", "open", "command")))
         async with self._lock:
             if self._closed:
-                return "编辑器服务未启用。"
+                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command")))
             self._prune()
             key = (owner, bot_id)
             previous = self._sessions.get(self._current.get(key, ""))
             if previous is not None and previous.state == "applying":
-                return "当前会话正在应用，请等待结果后再打开编辑器。"
+                return _finish("当前会话正在应用，请等待结果后再打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             # Replacing a ready session frees its slot only AFTER successful open.
             if len(self._sessions) >= self.max_sessions:
                 removable = next((sid for sid, s in self._sessions.items()
@@ -275,8 +442,9 @@ class EditorSessionManager:
                 if removable is not None:
                     del self._sessions[removable]
                 elif previous is None or previous.state == "applying":
-                    return "编辑会话数量已达上限，请稍后再试。"
+                    return _finish("编辑会话数量已达上限，请稍后再试。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             try:
+                _execution.get().result = OperationResult("unknown", True)
                 data = await self.bridge.create_session(
                     owner, bot_id, contexts, scope,
                     known_permissions=tuple(info["key"] for info in NodeRegistry.list_all()))
@@ -288,11 +456,16 @@ class EditorSessionManager:
                         or data["scope"] != scope or session_id in self._sessions
                         or type(data.get("realtime", False)) is not bool
                         or (data.get("realtime", False) and not callable(getattr(self.bridge, "events", None)))):
-                    raise ValueError("invalid session response")
+                    raise BridgeProtocolError("Invalid session response")
+                try:
+                    result = bridge_operation_result(data, "open")
+                except (ValueError, TypeError, KeyError):
+                    raise BridgeProtocolError("Invalid open result") from None
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                return msg('editor_failed')
+            except Exception as error:
+                result = _failure(error, "open")
+                return _finish(msg('editor_failed') + " " + msg(format_fault(result.fault, result)), result)
             if previous is not None:
                 previous.state = "failed"
                 del self._sessions[previous.session_id]
@@ -305,75 +478,91 @@ class EditorSessionManager:
                 old_listener = self._listeners.pop(key, None)
                 if old_listener is not None:
                     old_listener.cancel()
+            _finish("", result)
             return ("编辑器链接仅供本次发起者使用，请勿转发；本消息回显于当前聊天，并非私聊发送。\n"
                     + data["url"] + ("\n实时模式：请等待当前聊天的验证码提示，确认本人页面后使用 /lp trusteditor xxxx-xxxx；连接后在网页保存，结果回显于当前聊天。"
                                      if session.realtime else "\n完成编辑后使用 /lp applyedits <code>；仅支持现有用户/组，范围由服务端固定。"))
 
-    async def apply(self, bot, event, code: str, *, session_id: str | None = None) -> str:
+    async def _apply(self, bot, event, code: str, *, session_id: str | None = None) -> str:
         binding = await self._authorize(bot, event, "luckperms.applyedits")
         if binding is None:
-            return msg('permission_denied')
+            result = _execution.get().result
+            return msg(format_fault(result.fault)) if result.fault else msg('permission_denied')
         if not isinstance(code, str) or not _CODE.fullmatch(code):
-            return "编辑代码须为1至128位英文字母或数字；不要提交链接。"
+            return _finish("编辑代码须为1至128位英文字母或数字；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command")))
         owner, bot_id, contexts = binding
         async with self._lock:
             if self._closed:
-                return "编辑器服务未启用。"
+                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command")))
             current_id = self._current.get((owner, bot_id))
             # Explicit IDs, if used by a caller, still cannot select another owner,
             # bot or superseded session. Chat normally supplies no session ID.
             if session_id is not None and session_id != current_id:
-                return "未找到你在此机器人上的当前编辑会话，请先打开编辑器。"
+                return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             session = self._sessions.get(current_id or "")
             if session is None or session.owner != owner or session.bot_id != bot_id:
-                return "未找到你在此机器人上的当前编辑会话，请先打开编辑器。"
+                return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+            blocked = session.blocked_result
+            if blocked is not None:
+                return _finish(msg('editor_' + blocked.outcome), blocked)
             if session.state == "unknown":
-                return msg('editor_unknown')
+                return _finish(msg('editor_unknown'), OperationResult("unknown", True))
+            if session.result is not None and session.result.outcome in {"rejected", "not_started"}:
+                return _finish(msg(format_fault(session.result.fault, session.result)) if session.result.fault else msg("editor_rejected"), session.result)
             if session.state == "applying":
-                return "当前会话正在应用，请勿重复提交。"
+                return _finish("当前会话正在应用，请勿重复提交。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             if session.state != "ready":
-                return "此会话已结束，不能重复应用；请重新打开编辑器。"
+                if session.result is not None:
+                    return _finish("此会话已结束，不能重复应用；请查询官方状态，不要重复应用。", session.result)
+                return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             if session.expires_at <= time.time():
                 session.state = "failed"
-                return "编辑会话已过期，请重新打开编辑器。"
+                return _finish("编辑会话已过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
             session.state = "applying"
-        async with session.lock:
-            async with self._lock:
-                if (self._closed or self._current.get((owner, bot_id)) != session.session_id
-                        or session.state != "applying"):
-                    return "此会话已结束，不能重复应用；请重新打开编辑器。"
-            try:
-                # From this boundary onward cancellation/transport failure is
-                # ambiguous: the request may already have reached Java.
-                data = await self.bridge.apply(session.session_id, code, owner, bot_id, contexts)
-                status = data.get("status")
-                if (status not in {"applied", "no_changes", "partial", "unknown"}
-                        or data.get("sessionId") != session.session_id):
-                    raise ValueError("invalid apply response")
-            except asyncio.CancelledError:
-                session.state = "unknown"
-                raise
-            except BridgeHTTPError as exc:
-                # Only documented preflight rejections guarantee no application.
-                if exc.status in {400, 401, 403, 404, 409, 410, 413}:
-                    session.state = "failed"
-                    return msg('editor_rejected')
-                session.state = "unknown"
-                return msg('editor_unknown')
-            except Exception:
-                session.state = "unknown"
-                return msg('editor_unknown')
-            if status == "unknown":
-                session.state = "unknown"
-                return msg('editor_unknown')
-            if status == "partial":
-                session.state = "completed"
-                session.replay_blocked = True
-                return msg('editor_partial')
-            session.state = "completed"
-            if status == "no_changes":
-                return "没有需要应用的变更，会话已完成。"
-            return msg('editor_applied')
+        try:
+            async with session.lock:
+                async with self._lock:
+                    if (self._closed or self._current.get((owner, bot_id)) != session.session_id
+                            or session.state != "applying"):
+                        return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                try:
+                    _execution.get().result = OperationResult("unknown", True)
+                    data = await self.bridge.apply(session.session_id, code, owner, bot_id, contexts)
+                    status = data.get("status")
+                    new = bool(set(data) & {"outcome", "writeAttempted", "fault", "secondary"})
+                    if (new and (type(data.get("sessionId")) is not str or data["sessionId"] != session.session_id)):
+                        raise BridgeProtocolError("Invalid apply binding")
+                    if (status not in {"applied", "no_changes", "partial", "unknown"}
+                            or ("sessionId" in data and data.get("sessionId") != session.session_id)):
+                        raise BridgeProtocolError("Invalid apply response")
+                    try:
+                        result = bridge_operation_result(data, "apply")
+                    except (ValueError, TypeError, KeyError):
+                        raise BridgeProtocolError("Invalid apply result") from None
+                except asyncio.CancelledError:
+                    session.state = "unknown"
+                    session.result = OperationResult("unknown", True, fault=Fault("unavailable", "apply", "command"))
+                    _execution.get().result = session.result
+                    raise
+                except Exception as error:
+                    result = _failure(error, "apply")
+                session.result = result
+                session.state = "unknown" if result.outcome == "unknown" else "failed" if result.outcome in {"rejected", "not_started"} else "completed"
+                if result.outcome == "unknown":
+                    return _finish(msg('editor_unknown'), result)
+                if result.outcome == "partial":
+                    return _finish(msg('editor_partial'), result)
+                if result.outcome != "completed":
+                    return _finish(msg(format_fault(result.fault, result)) if result.fault else msg('editor_rejected'), result)
+                if data.get("followupFailed") or any(f.phase == "followup" for f in result.secondary):
+                    return _finish("变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。", result)
+                if status == "no_changes":
+                    return _finish("没有需要应用的变更，会话已完成。", result)
+                return _finish(msg('editor_applied'), result)
+        except asyncio.CancelledError:
+            if _execution.get().result.outcome == "not_started" and session.state == "applying":
+                session.state = "ready"
+            raise
 
     async def close(self) -> None:
         """Stop accepting sessions and release the injected bridge transport."""
@@ -390,7 +579,11 @@ class EditorSessionManager:
                 task.cancel()
         # Cancellation may require listener finally blocks; do not hold _lock.
         await asyncio.gather(*listeners, return_exceptions=True)
-        await self.bridge.close()
+        try:
+            await self.bridge.close()
+        except Exception:
+            report_fault(Fault("internal", "close", "lifecycle"))
+            raise
 
 
 _manager: EditorSessionManager | None = None

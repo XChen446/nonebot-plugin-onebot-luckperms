@@ -76,7 +76,9 @@ async def test_context_fail_closed(harness, problem):
         contexts[0] = LPContext(ctx.subject_id, ctx.identity, QueryOptions(mode="non_contextual"))
     else:
         gate.side_effect = RuntimeError("SECRET")
-    assert "权限" in await manager.open(bot, event, {"type": "global"})
+    feedback = await manager.open(bot, event, {"type": "global"})
+    assert feedback and "SECRET" not in feedback
+    assert manager.get_result().outcome == "not_started"
     bridge.create_session.assert_not_awaited()
 
 
@@ -138,12 +140,15 @@ async def test_ambiguous_failure_unknown_no_retry(harness, failure):
 
 
 @pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 410, 413])
-async def test_documented_rejection_failed(harness, status):
+async def test_bare_http_status_is_not_no_write_proof(harness, status):
     manager, bridge, _, _, bot, event = harness
     await opened(harness)
     bridge.apply.side_effect = BridgeHTTPError(status)
-    assert "拒绝" in await manager.apply(bot, event, "ABC")
-    assert manager._sessions["abc123"].state == "failed"
+    assert "未知" in await manager.apply(bot, event, "ABC")
+    assert manager._sessions["abc123"].state == "unknown"
+    assert manager.get_result().fault.status == status
+    await manager.apply(bot, event, "ABC")
+    assert bridge.apply.await_count == 1
 
 
 async def test_concurrent_apply_and_cancel_unknown(harness):
@@ -455,6 +460,6 @@ async def test_manual_partial_never_reopened_by_queued_followup(harness):
         assert '部分' in await manager.apply(bot, event, 'ManualCode')
         await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
         bridge.events.assert_not_awaited()
-        assert manager._sessions['abc123'].replay_blocked
+        assert manager._sessions['abc123'].result.outcome == 'partial'
     finally:
         await manager.close()

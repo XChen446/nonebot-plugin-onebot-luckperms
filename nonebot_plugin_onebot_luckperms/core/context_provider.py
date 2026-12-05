@@ -8,12 +8,17 @@ from typing import Dict, List, Protocol
 from nonebot.adapters import Bot, Event
 
 from ..backend.models import ContextSet
+from ..faults import Fault
 
 RESERVED_CONTEXT_KEYS = frozenset({"platform", "user_id", "role", "group_id", "bot_id"})
 
 
 class ContextProviderError(ValueError):
     """Invalid/untrusted contexts or a provider failure; authorization must deny."""
+
+    def __init__(self, *args, fault=None):
+        self.fault = fault or Fault("context", "context", "adapter")
+        super().__init__(*args)
 
 
 class DuplicateProviderError(ContextProviderError):

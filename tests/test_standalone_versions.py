@@ -38,12 +38,12 @@ def test_legacy_version_is_explicit_and_pairs_same_rest_extension():
     "latest", "LATEST-COMPATIBLE", " 5.5.93", "5.5.93 ", "\n5.5.93",
     "v5.5.93", "5.5.093", "5.5.94", "5.5", "5.5.*", ">=5.5.15",
     "5.5.15,5.5.93", "5.5.93-SNAPSHOT", "https://ghcr.io/luckperms/luckperms",
-    "file:///tmp/luckperms.jar", "../5.5.93", 55593, True, [], {},
+    "file:///tmp/luckperms.jar", "../5.5.93", 55593, True, [], {}, "secret-version-value", object(),
 ])
 def test_invalid_versions_fail_offline(value, monkeypatch):
     import socket
     monkeypatch.setattr(socket, "socket", lambda *a, **k: pytest.fail("network used"))
-    with pytest.raises(ValueError, match="Unsupported LuckPerms version"):
+    with pytest.raises(ValueError, match="^Unsupported LuckPerms version$"):
         resolve_version(value)
 
 

@@ -175,9 +175,83 @@ async def test_terminate_deadline_escalates_to_kill_and_wait(monkeypatch, paths)
             child.finish(-9)
 
     monkeypatch.setattr(owner, "_signal", signal)
-    await owner.close(timeout=0.05)
-    assert signals == [False, True] and owner.returncode == -9
-    assert owner.state == "closed"
+    budgets = []
+    real_bound = module._bounded
+
+    async def controlled_bound(awaitable, timeout):
+        budgets.append(timeout)
+        if awaitable is owner._wait_task:
+            await child.waiting.wait()
+            assert signals == [False] and not awaitable.done()
+            raise asyncio.TimeoutError
+        return await real_bound(awaitable, timeout)
+
+    monkeypatch.setattr(module, "_bounded", controlled_bound)
+    try:
+        await asyncio.wait_for(owner.close(timeout=0.05), 1)
+        assert budgets == [0.05, 0.025]
+        assert signals == [False, True] and owner.returncode == -9
+        assert owner.state == "closed" and all(task.done() for task in owner._drainers)
+    finally:
+        child.finish(-9)
+        await asyncio.wait_for(owner.wait_closed(), 1)
+
+
+@pytest.mark.parametrize("order", ["outer_first", "same_tick"])
+async def test_controlled_deadline_order_keeps_pending_cleanup_owned(monkeypatch, paths, order):
+    child = FakeProcess()
+    monkeypatch.setattr(module.asyncio, "create_subprocess_exec", AsyncMock(return_value=child))
+    owner = await ManagedJavaProcess().start(*paths)
+    loop = asyncio.get_running_loop()
+    real_call_later = loop.call_later
+    registered = asyncio.Event()
+    timers, handles, signals = {}, [], []
+    killed = asyncio.Event()
+
+    def call_later(delay, callback, *args, **kwargs):
+        if delay in (0.05, 0.025):
+            handle = real_call_later(3600, callback, *args, **kwargs)
+            handles.append(handle)
+            timers[delay] = lambda: callback(*args)
+            if len(timers) == 2:
+                registered.set()
+            return handle
+        return real_call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", call_later)
+    def signal(kill):
+        signals.append(kill)
+        if kill:
+            killed.set()
+    monkeypatch.setattr(owner, "_signal", signal)
+    caller = asyncio.create_task(owner.close(timeout=0.05))
+    try:
+        await asyncio.wait_for(registered.wait(), 1)
+        assert signals == [False] and child.waiting.is_set()
+        timers[0.05]()
+        if order == "same_tick":
+            timers[0.025]()
+        with pytest.raises(ManagedProcessError, match="pending"):
+            await caller
+        assert owner.state == "stopping" and owner.alive
+        assert not owner._close_task.cancelled() and not owner._wait_task.cancelled()
+        assert not owner._close_task.done() and not owner._wait_task.done()
+        if order == "outer_first":
+            timers[0.025]()
+        await asyncio.wait_for(killed.wait(), 1)
+        assert signals == [False, True]
+        child.finish(-9)
+        await asyncio.wait_for(owner.wait_closed(), 1)
+        assert owner.state == "closed" and owner.returncode == -9
+        assert all(task.done() for task in owner._drainers)
+    finally:
+        for handle in handles:
+            handle.cancel()
+        for fire in timers.values():
+            fire()
+        child.finish(-9)
+        await asyncio.gather(caller, return_exceptions=True)
+        await asyncio.wait_for(owner.wait_closed(), 1)
 
 
 async def test_real_stdout_stderr_flood_invalid_encoding_no_logging(monkeypatch, paths, caplog):

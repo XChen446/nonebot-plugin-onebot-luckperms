@@ -8,13 +8,16 @@ from nonebot.plugin import PluginMetadata
 require_plugin("nonebot_plugin_localstore")
 import nonebot_plugin_localstore as localstore
 
+from .faults import Fault, CheckResult, OperationResult
+from .message import format_fault, report_fault
+from .standalone.retry import fault_for, report_failure
 from .config import OBLPConfig
 from .backend import LuckPermsClient
 from .backend.models import ContextSet, PermissionNode, QueryOptions, PermissionDecision
 from .backend.runtime import get_backend, set_backend
 from .core.registry import register_node
 from .core.context_provider import register_context_provider, ContextProvider
-from .adapter import set_resolver, require, require_any, require_all, get_context
+from .adapter import set_resolver, require, require_any, require_all, get_context, check_permission_result, get_check_result
 from .adapter.context import LPContext
 
 __version__ = "0.2.2"
@@ -32,10 +35,11 @@ __plugin_meta__ = PluginMetadata(
 )
 
 __all__ = [
-    "register_node", "require", "require_any", "require_all", "get_context",
+    "register_node", "require", "require_any", "require_all", "get_context", "check_permission_result", "get_check_result",
     "set_resolver", "ContextSet", "PermissionNode", "QueryOptions",
     "PermissionDecision", "get_backend", "LPContext",
-    "register_context_provider", "ContextProvider",
+    "register_context_provider", "ContextProvider", "get_startup_result",
+    "Fault", "CheckResult", "OperationResult", "format_fault", "report_fault",
 ]
 
 _initialized = False
@@ -45,6 +49,12 @@ _CLEANUP_TIMEOUT = 5.0
 # Keep late cancellation-resistant closers observable, without blocking shutdown.
 _cleanup_tasks: set[asyncio.Task] = set()
 _service = None
+_startup_result = None
+
+
+def get_startup_result():
+    """Last safe initialization snapshot; never an authorization/readiness grant."""
+    return _startup_result
 
 
 def _register_builtin_nodes():
@@ -102,12 +112,15 @@ async def _close_resources(*resources):
     """
     errors = []
     cancellation = None
+    returned = False
 
-    async def close(resource):
+    async def close(resource, label):
         try:
             await resource.close()
         except BaseException as exc:
-            errors.append(exc)
+            report_failure(exc, "cleanup", "lifecycle", label)
+            if not returned:
+                errors.append(exc)
 
     def settled(task):
         _cleanup_tasks.discard(task)
@@ -116,10 +129,11 @@ async def _close_resources(*resources):
 
     tasks = set()
     seen = set()
-    for resource in resources:
+    labels = ("editor", "bridge", "rest", "service")
+    for index, resource in enumerate(resources):
         if resource is not None and id(resource) not in seen:
             seen.add(id(resource))
-            task = asyncio.create_task(close(resource))
+            task = asyncio.create_task(close(resource, labels[index] if index < len(labels) else "observer"))
             tasks.add(task)
             _cleanup_tasks.add(task)
             task.add_done_callback(settled)
@@ -137,19 +151,16 @@ async def _close_resources(*resources):
     if pending:
         for task in pending:
             task.cancel()
-        errors.append(TimeoutError("OBLP resource cleanup deadline exceeded"))
+        error = TimeoutError("OBLP resource cleanup deadline exceeded")
+        report_failure(error, "cleanup", "lifecycle", "observer")
+        errors.append(error)
+    returned = True
     return errors, cancellation
-
-
-def _report_cleanup_errors(errors):
-    for error in errors:
-        # Log types only: backend exception strings can include credentials.
-        logger.warning("OBLP cleanup failed: {}", type(error).__name__)
 
 
 async def _init():
     """Serialize init/init and init/shutdown; publish only a complete startup."""
-    global _initialized, _commands_registered, _service
+    global _initialized, _commands_registered, _service, _startup_result
     async with _lifecycle_lock:
         if _initialized:
             return
@@ -160,10 +171,14 @@ async def _init():
         from .message import load_messages
         from .editor.sessions import set_editor_manager
         client = bridge = editor_manager = service = None
+        phase, steps, write_attempted = "initialize", [], False
+        _startup_result = None
         try:
             service = _create_startup_service()
             if service is not None:
                 await service.start()
+            if service is not None:
+                steps.append("initialize")
             rest_url = service.rest_url if service is not None else plugin_config.oblp_rest_url
             rest_key = service.rest_api_key if service is not None else plugin_config.oblp_rest_api_key
             bridge_url = service.bridge_url if service is not None else plugin_config.oblp_editor_bridge_url
@@ -174,12 +189,20 @@ async def _init():
                 timeout=plugin_config.oblp_request_timeout,
             )
             await client.start()
+            phase = "health"
             health = await client.health()
             if not isinstance(health, dict) or health.get("healthy") is not True:
                 raise RuntimeError("Official LuckPerms backend is unhealthy")
+            steps.append("health")
+            phase = "initialize"
             from .bootstrap import rebuild_envsuperusers
+            write_attempted = True  # Reserved-group rebuild is nontransactional.
             await rebuild_envsuperusers(client, get_driver().config.superusers)
+            steps.append("initialize")
+            phase = "message_load"
             await load_messages(PLUGIN_MESSAGE_FILE)
+            steps.append("message_load")
+            phase = "initialize"
             if get_resolver() is None:
                 set_resolver(OneBotV11Resolver())
             if bridge_url:
@@ -188,9 +211,12 @@ async def _init():
                 bridge = EditorBridgeClient(bridge_url, bridge_key, timeout=plugin_config.oblp_editor_timeout)
                 editor_manager = EditorSessionManager(bridge)
                 await bridge.start()
+                phase = "health"
                 editor_health = await bridge.health()
                 if not isinstance(editor_health, dict) or editor_health.get("healthy") is not True:
                     raise RuntimeError("Official editor bridge is unhealthy")
+                steps.append("health")
+            phase = "initialize"
             if not _commands_registered:
                 register_admin_commands()
                 _commands_registered = True
@@ -199,14 +225,29 @@ async def _init():
             set_backend(client)
             _service = service
             _initialized = True
+            _startup_result = OperationResult("completed", True, tuple(steps))
         except BaseException as primary:
+            fault = report_failure(primary, phase, "lifecycle", "startup")
+            if not isinstance(primary, asyncio.CancelledError):
+                for step in steps:
+                    try:
+                        logger.warning("OBLP startup confirmed_step={}", step)
+                    except Exception:
+                        pass
+            # Do not fabricate a cancellation fault or expose its text.
+            nested = getattr(primary, "operation_result", None)
+            if isinstance(nested, OperationResult):
+                write_attempted = nested.write_attempted
+                steps.extend(nested.completed_steps)
+            _startup_result = None if isinstance(primary, asyncio.CancelledError) else OperationResult("unknown" if write_attempted else "not_started", write_attempted, tuple(steps), fault)
             set_backend(None)
             set_editor_manager(None)
             _initialized = False
             # Bridge close is idempotent and independent: manager.close can fail
             # before reaching bridge.close (or resist cancellation entirely).
             errors, cancellation = await _close_resources(editor_manager, bridge, client, service)
-            _report_cleanup_errors(errors)
+            if _startup_result is not None:
+                _startup_result = OperationResult(_startup_result.outcome, _startup_result.write_attempted, _startup_result.completed_steps, _startup_result.fault, tuple(fault_for(e, "cleanup", "lifecycle") for e in errors if not isinstance(e, asyncio.CancelledError)))
             if cancellation is not None and not isinstance(primary, asyncio.CancelledError):
                 raise cancellation from primary
             raise
@@ -225,7 +266,6 @@ async def _shutdown():
         errors, cancellation = await _close_resources(
             manager, getattr(manager, "bridge", None), client, service,
         )
-        _report_cleanup_errors(errors)
         if cancellation is not None:
             raise cancellation from (errors[0] if errors else None)
         if errors:

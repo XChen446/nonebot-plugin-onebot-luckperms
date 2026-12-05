@@ -24,6 +24,20 @@ import tempfile
 from urllib.parse import urljoin, urlsplit
 import zipfile
 
+if __package__:
+    from ..faults import Fault
+else:
+    # Inspect LocalBridge without importing NoneBot or aiohttp.
+    import importlib.util
+    _name = "_oblp_standalone_faults"
+    if _name not in sys.modules:
+        _spec = importlib.util.spec_from_file_location(_name, Path(__file__).resolve().parents[1] / "faults.py")
+        _module = importlib.util.module_from_spec(_spec)
+        sys.modules[_name] = _module
+        _spec.loader.exec_module(_module)
+    Fault = sys.modules[_name].Fault
+
+
 _REPO = "XChen446/nonebot-plugin-onebot-luckperms"
 _API = "https://api.github.com/repos/" + _REPO
 _MAX_METADATA = 1024 * 1024
@@ -36,6 +50,9 @@ _MIRROR = "https://gh-proxy.org/"
 
 class BridgeResourceError(RuntimeError):
     """Invalid release bridge; never includes response bodies or signed URLs."""
+    def __init__(self, message, *, fault=None):
+        super().__init__(message)
+        self.fault = fault if isinstance(fault, Fault) else Fault("integrity", "validate", "artifact")
 
 
 class _BridgeFilesystemError(BridgeResourceError):
@@ -46,11 +63,12 @@ def _file_io(action, *args):
     try:
         return action(*args)
     except OSError:
-        raise _BridgeFilesystemError("Bridge filesystem failure") from None
+        raise _BridgeFilesystemError("Bridge filesystem failure", fault=Fault("filesystem", "download", "artifact")) from None
 
 
 @contextmanager
 def _output(fd):
+    from .retry import report_failure
     output = os.fdopen(fd, "w+b")
     try:
         yield output
@@ -58,9 +76,10 @@ def _output(fd):
         primary = sys.exc_info()[1]
         try:
             output.close()
-        except OSError:
+        except OSError as error:
+            report_failure(error, "cleanup", "artifact", "output")
             if primary is None:
-                raise _BridgeFilesystemError("Bridge filesystem failure") from None
+                raise _BridgeFilesystemError("Bridge filesystem failure", fault=Fault("filesystem", "cleanup", "artifact")) from None
 
 
 @dataclass(frozen=True)
@@ -84,7 +103,7 @@ def _local_descriptor(local, filename):
                 filename, filename.replace("editor-bridge-lp-", "editor-bridge-1.0.0-lp-")}
             or not isinstance(local.sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", local.sha256)
             or type(local.size) is not int or not 0 < local.size <= _MAX_JAR):
-        raise BridgeResourceError("Local bridge descriptor is invalid")
+        raise BridgeResourceError("Local bridge descriptor is invalid", fault=Fault("arguments", "validate", "artifact"))
 
 
 def _github_token():
@@ -95,7 +114,7 @@ def _github_token():
         return None
     if (not isinstance(token, str) or len(token) > 8192
             or not token.isascii() or any(not 33 <= ord(c) <= 126 for c in token)):
-        raise BridgeResourceError("GitHub API credential is invalid")
+        raise BridgeResourceError("GitHub API credential is invalid", fault=Fault("configuration", "validate", "artifact"))
     return token
 
 
@@ -154,7 +173,7 @@ def release_tag() -> str:
             raise ValueError
         return "v" + version
     except (metadata.PackageNotFoundError, ValueError, TypeError):
-        raise BridgeResourceError("Installed package has no supported stable release version") from None
+        raise BridgeResourceError("Installed package has no supported stable release version", fault=Fault("compatibility", "validate", "artifact")) from None
 
 
 def _asset(raw, tag, filename):
@@ -181,7 +200,7 @@ def _asset(raw, tag, filename):
             raise ValueError
         return digest[7:], size, url
     except (ValueError, TypeError, KeyError, UnicodeError, RecursionError):
-        raise BridgeResourceError("Release metadata or required asset digest is invalid") from None
+        raise BridgeResourceError("Release metadata or required asset digest is invalid", fault=Fault("protocol", "validate", "artifact")) from None
 
 
 def _original_asset_url(url):
@@ -189,7 +208,7 @@ def _original_asset_url(url):
     # arbitrary API/proxy paths may not become initial byte sources.
     from .versions import resolve_version
     if not isinstance(url, str):
-        raise BridgeResourceError("Unapproved bridge asset entry point")
+        raise BridgeResourceError("Unapproved bridge asset entry point", fault=Fault("configuration", "download", "artifact"))
     match = re.fullmatch(re.escape("https://github.com/" + _REPO)
         + r"/releases/download/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
         + r"/editor-bridge-lp-([0-9]+\.[0-9]+\.[0-9]+)\.jar", url)
@@ -197,7 +216,7 @@ def _original_asset_url(url):
         if not match or resolve_version(match[4]).version != match[4]:
             raise ValueError
     except (ValueError, TypeError):
-        raise BridgeResourceError("Unapproved bridge asset entry point") from None
+        raise BridgeResourceError("Unapproved bridge asset entry point", fault=Fault("configuration", "download", "artifact")) from None
     return url
 
 
@@ -216,7 +235,7 @@ def _url(url, *, asset, original=None):
             raise ValueError
         return url
     except (TypeError, ValueError):
-        raise BridgeResourceError("Unapproved bridge download URL") from None
+        raise BridgeResourceError("Unapproved bridge download URL", fault=Fault("configuration", "download", "artifact")) from None
 
 
 async def _response(session, initial_url, operation, *, asset, token=None, original=None):
@@ -225,9 +244,9 @@ async def _response(session, initial_url, operation, *, asset, token=None, origi
     if asset:
         original = _original_asset_url(original if original is not None else initial_url)
         if initial_url not in (original, _MIRROR + original):
-            raise BridgeResourceError("Unapproved bridge asset entry point")
+            raise BridgeResourceError("Unapproved bridge asset entry point", fault=Fault("configuration", "download", "artifact"))
     if not asset and not re.fullmatch(re.escape(_API) + r"/releases/tags/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", url):
-        raise BridgeResourceError("Unapproved bridge API path")
+        raise BridgeResourceError("Unapproved bridge API path", fault=Fault("configuration", "download", "artifact"))
     for hop in range(4):
         _url(url, asset=asset, original=original)
         headers = {"Accept-Encoding": "identity",
@@ -247,16 +266,16 @@ async def _response(session, initial_url, operation, *, asset, token=None, origi
             location = response.headers.get("Location")
             response.close()
             if not asset or hop == 3 or not location:
-                raise BridgeResourceError("Bridge redirect rejected")
+                raise BridgeResourceError("Bridge redirect rejected", fault=Fault("protocol", "download", "artifact"))
             # Validate before urljoin, which would otherwise strip control bytes.
             _url(location, asset=True, original=original)
             url = urljoin(url, location)
             continue
         if response.status != 200 or response.headers.get("Content-Encoding", "identity").lower() != "identity":
             response.close()
-            raise BridgeResourceError("Bridge HTTP response rejected")
+            raise BridgeResourceError("Bridge HTTP response rejected", fault=Fault("http", "download", "artifact", status=response.status, attempts=operation.attempts, requests=operation.budget.requests))
         return response
-    raise BridgeResourceError("Bridge redirect limit exceeded")
+    raise BridgeResourceError("Bridge redirect limit exceeded", fault=Fault("protocol", "download", "artifact"))
 
 
 async def _read(session, url, operation, *, limit, output=None, token=None, original=None):
@@ -289,10 +308,10 @@ async def _read(session, url, operation, *, limit, output=None, token=None, orig
 
 
 async def _cached(path, digest, size):
-    from .cache import _regular_open
+    from .cache import _regular_context
     from .download import ArtifactError
     try:
-        with _regular_open(path) as file:
+        with _regular_context(path) as file:
             if os.fstat(file.fileno()).st_size != size:
                 return None
             raw = bytearray()
@@ -311,14 +330,14 @@ async def _cached(path, digest, size):
 
 
 async def _local_bytes(local):
-    from .cache import _regular_open
+    from .cache import _regular_context
     # Only an initially absent path selects Release. Linked, corrupt, unreadable
     # or concurrently removed files fail closed instead of silently falling back.
     try:
         local.path.lstat()
     except FileNotFoundError:
         return None
-    with _regular_open(local.path) as file:
+    with _regular_context(local.path) as file:
         if os.fstat(file.fileno()).st_size != local.size:
             raise BridgeResourceError("Local bridge digest or size mismatch")
         raw = bytearray()
@@ -335,12 +354,13 @@ async def _local_bytes(local):
 
 
 async def _ensure(version, cache_dir, operation, local, credentials):
+    from .retry import cleanup_call, report_failure
     filename = "editor-bridge-lp-" + version + ".jar"
     if local is not None:
         try:
             raw = await _local_bytes(local)
         except OSError:
-            raise _BridgeFilesystemError("Bridge filesystem failure") from None
+            raise _BridgeFilesystemError("Bridge filesystem failure", fault=Fault("filesystem", "cache", "artifact")) from None
         if raw is not None:
             return BridgeResource(filename, local.sha256, raw)
     if not credentials:
@@ -362,9 +382,10 @@ async def _ensure(version, cache_dir, operation, local, credentials):
             _validate_cache_directory(root)
             target = root / (digest + ".jar")
             async with _async_lock(target):
-                async with _ProcessLock(root / (digest + ".lock")):
+                async with _ProcessLock(root / (digest + ".lock")) as process_lock:
                     raw = await _cached(target, digest, size)
                     if raw is not None:
+                        process_lock.confirmed = True
                         return BridgeResource(filename, digest, raw)
                     from .retry import ReadRetryExhausted
                     # Each byte source has its own <=4 tries; metadata and both byte
@@ -372,6 +393,7 @@ async def _ensure(version, cache_dir, operation, local, credentials):
                     for source in (_MIRROR + url, url):
                         fd, name = tempfile.mkstemp(prefix=".bridge-", dir=root)
                         attempt = Path(name)
+                        published = False
                         try:
                             try:
                                 with _output(fd) as output:
@@ -385,7 +407,8 @@ async def _ensure(version, cache_dir, operation, local, credentials):
                             except _BridgeFilesystemError:
                                 raise
                             except (BridgeResourceError, ReadRetryExhausted,
-                                    aiohttp.ClientError, ConnectionResetError):
+                                    aiohttp.ClientError, ConnectionResetError) as error:
+                                report_failure(error, "download", "artifact", "release" if source == url else "mirror")
                                 if source == url:
                                     raise
                                 # Failed mirror bytes never survive into the
@@ -394,17 +417,14 @@ async def _ensure(version, cache_dir, operation, local, credentials):
                             # Honour pending cancellation before publishing verified bytes.
                             await asyncio.sleep(0)
                             os.replace(attempt, target)
+                            published = True
                             _sync_directory(root)
+                            process_lock.confirmed = True
                             return BridgeResource(filename, digest, raw)
                         finally:
-                            primary = sys.exc_info()[1]
-                            try:
-                                attempt.unlink(missing_ok=True)
-                            except OSError:
-                                if primary is None:
-                                    raise _BridgeFilesystemError("Bridge filesystem failure") from None
+                            cleanup_call(lambda: attempt.unlink(missing_ok=True), primary=sys.exc_info()[1], resource="artifact", confirmed=published)
         except OSError:
-            raise _BridgeFilesystemError("Bridge filesystem failure") from None
+            raise _BridgeFilesystemError("Bridge filesystem failure", fault=Fault("filesystem", "cache", "artifact")) from None
 
 
 def _budget():
@@ -429,7 +449,7 @@ async def ensure_bridge_resource(version: str, cache_dir: Path, *,
         if not isinstance(version, str) or resolve_version(version).version != version:
             raise ValueError
     except (ValueError, TypeError):
-        raise BridgeResourceError("Unsupported LuckPerms bridge version") from None
+        raise BridgeResourceError("Unsupported LuckPerms bridge version", fault=Fault("compatibility", "validate", "artifact")) from None
     _local_descriptor(local, "editor-bridge-lp-" + version + ".jar")
     import aiohttp
     from .download import ArtifactError
@@ -439,6 +459,12 @@ async def ensure_bridge_resource(version: str, cache_dir: Path, *,
         credentials = []  # Lazy read once, even if the session-open operation retries.
         return await budget.run(lambda op: _ensure(version, cache_dir, op, local, credentials))
     except ReadRetryExhausted as error:
-        raise BridgeResourceError(str(error)) from None
-    except (ArtifactError, aiohttp.ClientError, OSError, ValueError, TypeError):
-        raise BridgeResourceError("Bridge transport, cache or policy failure") from None
+        raise BridgeResourceError(str(error), fault=error.fault) from None
+    except ArtifactError as error:
+        raise BridgeResourceError("Bridge transport, cache or policy failure", fault=error.fault) from None
+    except aiohttp.ClientError:
+        raise BridgeResourceError("Bridge transport, cache or policy failure", fault=Fault("transport", "download", "artifact")) from None
+    except OSError:
+        raise BridgeResourceError("Bridge transport, cache or policy failure", fault=Fault("filesystem", "cache", "artifact")) from None
+    except (ValueError, TypeError):
+        raise BridgeResourceError("Bridge transport, cache or policy failure", fault=Fault("configuration", "validate", "artifact")) from None
