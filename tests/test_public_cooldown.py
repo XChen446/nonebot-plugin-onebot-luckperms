@@ -65,7 +65,7 @@ async def test_429_waits_only_for_next_different_request(tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", ["121", "900", "9999999"])
+@pytest.mark.parametrize("value", ["661", "900", "9999999"])
 async def test_long_retry_after_persisted_in_full_not_clipped(tmp_path, value):
     original = await pc.PublicCooldown.create(tmp_path)
     scope, clock = clock_scope(original)
@@ -81,12 +81,40 @@ async def test_long_retry_after_persisted_in_full_not_clipped(tmp_path, value):
 @pytest.mark.asyncio
 async def test_total_wait_budget_is_shared_and_not_per_request(tmp_path):
     scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
-    await scope.observe_429("100")
+    await scope.observe_429("600")
     await scope.reserve("snapshot_reservations")
-    assert (await scope.summary())["wait_seconds"] == pytest.approx(100, rel=0, abs=1)
+    assert (await scope.summary())["wait_seconds"] == pytest.approx(600, rel=0, abs=1)
     with pytest.raises(pc.CooldownStop, match="PUBLIC_WAIT_EXCEEDS_BOUND"):
-        await scope.observe_429("21")
-    assert clock.sleeps == pytest.approx([100], rel=0, abs=1)
+        await scope.observe_429("61")
+    assert [int(delay) for delay in clock.sleeps] == [600]
+
+
+@pytest.mark.asyncio
+async def test_pacing_wait_does_not_consume_cooldown_budget(tmp_path):
+    scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
+    state = scope._read()
+    state["not_before_wall"] = clock.wall + 130
+    state["not_before_mono"] = clock.mono + 130
+    scope._write(state)
+    await scope.reserve("snapshot_reservations")
+    assert (await scope.summary())["wait_seconds"] == 0
+    assert int((await scope.summary())["pacing_seconds"]) == 130
+    await scope.observe_429("600")
+    await scope.reserve("python_public_posts")
+    assert [int(delay) for delay in clock.sleeps] == [130, 600]
+    assert int((await scope.summary())["wait_seconds"]) == 600
+
+
+@pytest.mark.asyncio
+async def test_final_429_retains_delay_without_attempting_another_wait(tmp_path):
+    scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
+    assert await scope.observe_429("900", final=True) == 900
+    state = scope._read()
+    assert state["cooldown_until_wall"] == clock.wall + 900
+    assert state["rate_limits"] == 1 and not clock.sleeps
+    with pytest.raises(pc.CooldownStop, match="PUBLIC_WAIT_EXCEEDS_BOUND"):
+        await scope.reserve("python_public_posts")
+    assert (await scope.summary())["used"] == 0
 
 
 @pytest.mark.asyncio
@@ -217,7 +245,8 @@ async def test_cancelled_wait_keeps_prior_charge_and_wait_budget(tmp_path):
     with pytest.raises(asyncio.CancelledError):
         await scope.reserve("snapshot_reservations")
     summary = await original.summary()
-    assert summary["used"] == 1 and int(summary["wait_seconds"]) == 1
+    assert summary["used"] == 1 and summary["wait_seconds"] == 0
+    assert int(summary["pacing_seconds"]) == 1
     # OS lock has been released even on cancellation.
     assert original.lock_path.exists()
 
@@ -312,8 +341,8 @@ async def test_integration_wrapper_counts_post_and_snapshot_no_retry(monkeypatch
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("header,expected,exhausted", [
-    (None, [10, 20, 40], False), ("30", [30, 30, 40], False),
-    (None, [10, 20, 40], True)])
+    (None, [90, 180, 360], False), ("120", [120, 180, 360], False),
+    (None, [90, 180, 360], True)])
 async def test_actual_upload_wrapper_retries_429_with_exponential_backoff(monkeypatch, tmp_path, header, expected, exhausted):
     import aiohttp
     from nonebot_plugin_onebot_luckperms.editor.bridge import EditorBridgeClient

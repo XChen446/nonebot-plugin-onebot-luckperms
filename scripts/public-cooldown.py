@@ -30,7 +30,7 @@ import time
 
 SCOPE_KEYS = ("OBLP_PUBLIC_RUN_ROOT", "OBLP_PUBLIC_RUN_TOKEN", "OBLP_PUBLIC_RUN_STATE")
 MAX_BUDGET = 48
-MAX_WAIT = 120.0
+MAX_WAIT = 660.0
 TOTAL_DEADLINE = 900.0
 MAX_ATTEMPTS = 4  # includes initial dispatch; POST has exactly one permitted dispatch
 CLOCK_TOLERANCE = 2.0
@@ -151,7 +151,8 @@ class PublicCooldown:
             instance._write({"version": 1, "owner_hash": hashlib.sha256(token.encode()).hexdigest(),
                 "budget": budget, "used": 0, "snapshot_reservations": 0,
                 "python_public_posts": 0, "rate_limits": 0, "retry_attempts": 0,
-                "wait_events": 0, "wait_seconds": 0.0,
+                "wait_events": 0, "wait_seconds": 0.0, "pacing_seconds": 0.0,
+                "cooldown_until_wall": now, "cooldown_until_mono": mono,
                 "created_wall": now, "deadline_wall": now + TOTAL_DEADLINE,
                 "created_mono": mono, "deadline_mono": mono + TOTAL_DEADLINE,
                 "last_wall": now, "last_mono": mono,
@@ -241,7 +242,8 @@ class PublicCooldown:
                     or type(state["used"]) is not int or not 0 <= state["used"] <= state["budget"]):
                 raise ValueError
             for field in ("created_wall", "deadline_wall", "created_mono", "deadline_mono",
-                          "last_wall", "last_mono", "not_before_wall", "not_before_mono"):
+                          "last_wall", "last_mono", "not_before_wall", "not_before_mono",
+                          "cooldown_until_wall", "cooldown_until_mono"):
                 if type(state[field]) not in (int, float) or not math.isfinite(state[field]):
                     raise ValueError
             if (abs(state["deadline_wall"] - state["created_wall"] - TOTAL_DEADLINE) > .001
@@ -250,6 +252,9 @@ class PublicCooldown:
             for field in ("snapshot_reservations", "python_public_posts", "rate_limits", "retry_attempts", "wait_events"):
                 if type(state[field]) is not int or state[field] < 0:
                     raise ValueError
+            if (type(state.get("pacing_seconds")) not in (int, float)
+                    or not math.isfinite(state["pacing_seconds"]) or state["pacing_seconds"] < 0):
+                raise ValueError
             if (type(state["wait_seconds"]) not in (int, float)
                     or not math.isfinite(state["wait_seconds"]) or not 0 <= state["wait_seconds"] <= MAX_WAIT
                     or state["snapshot_reservations"] + state["python_public_posts"] + state.get("read_attempts", 0) != state["used"]
@@ -308,19 +313,20 @@ class PublicCooldown:
             raise ValueError("Invalid rejected-upload accounting")
         if kind != "read_attempts" and attempt != 1 and not rejected_upload:
             raise CooldownStop("PUBLIC_WRITE_REPLAY_FORBIDDEN")
-        waiting_started = self.mono()
         while True:
             async with self._locked():
                 state = self._read()
                 now, mono = self._clock(state)
                 remaining = min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
                 delay = max(0.0, state["not_before_wall"] - now, state["not_before_mono"] - mono)
+                cooldown_delay = max(0.0, state.get("cooldown_until_wall", now) - now,
+                                     state.get("cooldown_until_mono", mono) - mono)
                 reason = state["stop_reason"]
                 if remaining <= 0:
                     reason = "PUBLIC_TOTAL_DEADLINE"
                 elif state["used"] >= state["budget"]:
                     reason = "PUBLIC_BUDGET_EXHAUSTED"
-                elif delay > MAX_WAIT - state["wait_seconds"] or delay >= remaining or self.mono() - waiting_started + delay > MAX_WAIT:
+                elif cooldown_delay > MAX_WAIT - state["wait_seconds"] or delay >= remaining:
                     reason = "PUBLIC_WAIT_EXCEEDS_BOUND"
                 if reason:
                     state["last_stop_reason"] = reason
@@ -335,17 +341,18 @@ class PublicCooldown:
                     self._write(state)
                     return remaining
                 state["wait_events"] += 1
-                state["wait_seconds"] += delay
+                state["wait_seconds"] += cooldown_delay
+                state["pacing_seconds"] = state.get("pacing_seconds", 0.0) + max(0.0, delay - cooldown_delay)
                 self._write(state)
             await self.sleep(delay)  # cancelled wait leaves all prior charges intact
 
-    async def observe_429(self, header=None, *, minimum=0.0):
+    async def observe_429(self, header=None, *, minimum=0.0, final=False):
         """Every observed 429 updates shared cooldown, regardless of method.
 
         Unknown write outcomes are never retried. A long valid header is stored
         in full before stopping, so later authorized work cannot erase cooldown.
         """
-        if type(minimum) not in (int, float) or not math.isfinite(minimum) or minimum < 0:
+        if type(minimum) not in (int, float) or not math.isfinite(minimum) or minimum < 0 or type(final) is not bool:
             raise ValueError("Invalid backoff delay")
         async with self._locked():
             state = self._read()
@@ -360,11 +367,13 @@ class PublicCooldown:
                 raise
             state["not_before_wall"] = max(state["not_before_wall"], now + delay)
             state["not_before_mono"] = max(state["not_before_mono"], mono + delay)
+            state["cooldown_until_wall"] = max(state.get("cooldown_until_wall", now), now + delay)
+            state["cooldown_until_mono"] = max(state.get("cooldown_until_mono", mono), mono + delay)
             exceeded = delay > MAX_WAIT - state["wait_seconds"] or delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
-            if exceeded:
+            if exceeded and not final:
                 state["last_stop_reason"] = "PUBLIC_WAIT_EXCEEDS_BOUND"
             self._write(state)
-            if exceeded:
+            if exceeded and not final:
                 raise CooldownStop("PUBLIC_WAIT_EXCEEDS_BOUND")
             return delay
 
@@ -382,7 +391,8 @@ class PublicCooldown:
             # Read-only summary works even when deadline/clock is poisoned.
             fields = ("budget", "used", "snapshot_reservations", "python_public_posts",
                       "rate_limits", "retry_attempts", "wait_events", "wait_seconds", "stop_reason")
-            return {**{key: state[key] for key in fields}, "readonly_accounting_max_attempts_including_initial": MAX_ATTEMPTS,
+            return {**{key: state[key] for key in fields}, "pacing_seconds": state.get("pacing_seconds", 0.0),
+                    "readonly_accounting_max_attempts_including_initial": MAX_ATTEMPTS,
                     "http_retry_implemented": True,
                      "retry_scope": "exact_bytebin_upload_429_only",
                     "last_stop_reason": state.get("last_stop_reason"),

@@ -190,9 +190,11 @@ def install_public_pacing():
                 if direct_post:
                     response.release()
                 header = response.headers.get("Retry-After")
-                minimum = min(40, 10 * 2 ** (attempt - 1)) if replayable else 0
+                # Local no-header policy spans the upstream source's 10-minute default window.
+                # Deployment limits may differ; server Retry-After remains authoritative.
+                minimum = min(360, 90 * 2 ** (attempt - 1)) if replayable else 0
                 try:
-                    delay = (await cooldown.observe_429(header, minimum=minimum) if replayable else
+                    delay = (await cooldown.observe_429(header, minimum=minimum, final=attempt == 4) if replayable else
                              await cooldown.observe_429(header))
                 except BaseException:
                     response.release()
