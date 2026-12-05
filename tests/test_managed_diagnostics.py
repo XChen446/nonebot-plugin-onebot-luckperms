@@ -25,6 +25,8 @@ official = load("managed_diagnostic_official", "tests/test_managed_official_inte
 
 class HealthSession:
     statuses = []
+    requests = []
+    version = None
 
     def __init__(self, *args, **kwargs):
         pass
@@ -35,12 +37,25 @@ class HealthSession:
     async def __aexit__(self, *exc):
         pass
 
-    def get(self, *args, **kwargs):
-        status = self.statuses.pop(0)
+    def get(self, url, **kwargs):
+        label = "bridge" if url == "http://127.0.0.1:2/health" else "rest"
+        assert url == ("http://127.0.0.1:2/health" if label == "bridge" else "http://127.0.0.1:1/health")
+        self.requests.append(label)
+        if label == "bridge":
+            status = 200
+            raw = json.dumps({"healthy": True, "version": "2", "mode": "trust_realtime",
+                              "luckPermsVersion": self.version, "profile": "lp-" + self.version}).encode()
+            class Content:
+                async def iter_chunked(self, size):
+                    yield raw
+            response = SimpleNamespace(status=status, content_type="application/json", content=Content())
+        else:
+            status = self.statuses.pop(0)
+            # The fatal REST 500 body must not be read, even by the observer.
+            response = SimpleNamespace(status=status, content_type="text/plain")
         class Request:
             async def __aenter__(self):
-                # The fatal 500 body must not be read, even by the observer.
-                return SimpleNamespace(status=status, content_type="text/plain")
+                return response
 
             async def __aexit__(self, *exc):
                 pass
@@ -68,8 +83,10 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     monkeypatch.setattr(runtime.aiohttp, "ClientSession", HealthSession)
     monkeypatch.setattr(runtime.asyncio, "create_subprocess_exec", AsyncMock(side_effect=AssertionError("NO JVM")))
     HealthSession.statuses = [500]
+    HealthSession.requests = []
     allocated = []
     async def fake_start(self, spec):
+        HealthSession.version = spec.version
         allocated.append(self)
         self._rest_url, self._bridge_url = "http://127.0.0.1:1", "http://127.0.0.1:2"
         self._rest_key = self._bridge_key = "fake-private-key"
@@ -94,7 +111,9 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     assert runtime.ManagedJavaProcess is original_process
     assert report["stage"] == "startup" and report["cycles"][0]["stages"]["startup"] == "FAIL"
     diagnostic = report["cycles"][0]["diagnostic"]
-    assert diagnostic["health_observations"][0]["status"] == 500
+    assert [(item["endpoint"], item["status"]) for item in diagnostic["health_observations"]] == [
+        ("bridge", 200), ("rest", 500)]
+    assert HealthSession.requests == ["bridge", "rest"]
     assert diagnostic["failure_class"] == "ManagedStandaloneError"
     assert report["finally_all_owned_resources_closed"] == ("UNCONFIRMED" if cleanup_fails else "PASS")
     assert bool(report.get("cleanup_errors")) is cleanup_fails
@@ -213,3 +232,20 @@ def test_changed_properties_cannot_replace_failure_with_pass_and_repeated_identi
         checker.pytest_runtest_logreport(SimpleNamespace(nodeid=node, when="teardown", passed=status == "PASS",
             failed=False, skipped=False, user_properties=[("managed_result", json.dumps(result))]))
     assert checker.managed_results[node]["reasons"] == ["DIAGNOSTIC_INVALID"] and checker.failed
+
+
+def test_unknown_worker_never_inspects_transferred_bridge_metadata(monkeypatch, tmp_path):
+    directory = tmp_path / "managed-unknown-fixture"
+    directory.mkdir()
+    monkeypatch.chdir(directory)
+    monkeypatch.setenv("OBLP_MANAGED_INTEGRATION_ALLOW_WRITES", "1")
+    monkeypatch.setenv("OBLP_MANAGED_WORKER_ROOT", str(directory))
+    monkeypatch.setenv("OBLP_MANAGED_WORKER_TOKEN", "a" * 32)
+    (directory / ".managed-test-owner").write_text("a" * 32)
+    monkeypatch.setenv("OBLP_TEST_BRIDGE_ASSET_ROOT", "untrusted-missing-assets")
+    monkeypatch.setattr(managed, "bootstrap", lambda directory: SimpleNamespace())
+    monkeypatch.setattr(managed, "bridge_helper", lambda: pytest.fail("unknown mode must not inspect assets"))
+    async def unknown(root, directory, report, spawns):
+        report["unknown_version_before_download_java_directory_io"] = "PASS"
+    monkeypatch.setattr(managed, "unknown_version", unknown)
+    assert managed.worker("unknown") == 0

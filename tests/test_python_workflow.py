@@ -30,9 +30,10 @@ def test_seven_python_combinations_grouped():
 
 @pytest.mark.parametrize('job_id,required', [
     ('validate', {'verify'}),
-    ('public-integration', {'verify', 'validate'}),
-    ('build', {'verify', 'validate', 'public-integration'}),
-    ('publish', {'verify', 'validate', 'public-integration', 'build'}),
+    ('public-integration', {'verify', 'validate', 'build'}),
+    ('build', {'verify'}),
+    ('release', {'verify', 'validate', 'public-integration', 'build'}),
+    ('publish', {'verify', 'validate', 'public-integration', 'build', 'release'}),
 ])
 def test_publish_requires_current_run_validation_dependencies(job_id, required):
     config = yaml.safe_load((ROOT / '.github/workflows/publish.yml').read_text())
@@ -56,7 +57,9 @@ def test_publish_requires_current_run_validation_dependencies(job_id, required):
         assert job['with'] == {'ref': '${{ needs.verify.outputs.sha }}'}
     elif job_id == 'public-integration':
         assert job['uses'] == './.github/workflows/integration.yml'
-        assert job['with'] == {'ref': '${{ needs.verify.outputs.sha }}', 'scope': 'full'}
+        assert job['with']['ref'] == '${{ needs.verify.outputs.sha }}'
+        assert job['with']['scope'] == 'full'
+        assert job['with']['bridge_artifact_id'] == '${{ needs.build.outputs.bridge_artifact_id }}'
 
 
 @pytest.mark.parametrize('python,major', [

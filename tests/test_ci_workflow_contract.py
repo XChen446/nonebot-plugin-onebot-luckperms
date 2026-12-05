@@ -49,9 +49,10 @@ def test_compatibility_visible_phases_are_real_nonrepeating_cli_steps():
     steps = [s for s in job['steps'] if 'scripts/ci-compatibility.py --phase' in s.get('run', '')]
     assert steps[0]['name'] == 'Resolve and verify official artifacts'
     assert steps[1]['name'] == 'Compile exact profile and run six Java suites + ABI'
-    assert len(steps) == 5 and sum('--phase build ' in s['run'] for s in steps) == 1
+    assert len(steps) == 4 and sum('--phase build ' in s['run'] for s in steps) == 1
     assert len({s['run'].split('--cache ', 1)[1] for s in steps}) == 1
-    assert steps[3]['if'] == "matrix.lp != 'latest'"
+    assert [s['run'].split('--phase ')[1].split()[0] for s in steps] == ['prepare', 'build', 'runtimefresh', 'finalize']
+    assert all('runtimebundled' not in s['run'] for s in steps)
     assert all('continue-on-error' not in s for s in steps)
 
 
@@ -150,6 +151,10 @@ def test_reusable_workflow_has_explicit_immutable_ref_contract(filename):
         for index, step in enumerate(steps):
             if not step.get('uses', '').startswith('actions/checkout@'):
                 continue
+            if step['with'].get('path') == 'trusted-tools':
+                assert filename == 'integration.yml'
+                assert step['with'] == {'ref': '${{ github.sha }}', 'path': 'trusted-tools', 'persist-credentials': False}
+                continue
             checkouts += 1
             assert step['with'] == {'ref': '${{ inputs.ref || github.sha }}', 'persist-credentials': False}
             confirm = steps[index + 1]
@@ -233,7 +238,7 @@ def test_actual_integration_scope_fails_closed_before_runtime(monkeypatch, event
     allowed = scope_expression(runtime['env']['OBLP_REQUIRED_PUBLIC_ALLOW_WRITES'], event, scope)
     assert allowed == ('1' if event == 'schedule' or (event == 'workflow_dispatch' and scope != 'local') else '0')
     assert runtime['env']['OBLP_REQUIRED_LOCAL_ALLOW_WRITES'] == '1'
-    assert runtime['run'] == 'python scripts/test-required-integration.py --scope "$SCOPE" --public-budget 48 --report required-integration-report.json'
+    assert runtime['run'] == 'python scripts/test-required-integration.py --scope "$SCOPE" --public-budget 48 --report required-integration-report.json --bridge-build java-editor-bridge/target/release-assets/bridge-build.json'
     monkeypatch.setenv('SCOPE', effective)
     monkeypatch.setenv('EVENT_NAME', event)
     accepted = effective in ('local', 'editor-core', 'editor-safety', 'editor-security', 'full') and (
@@ -247,3 +252,84 @@ def test_actual_integration_scope_fails_closed_before_runtime(monkeypatch, event
         assert allowed == '0'
     if event == 'schedule':
         assert effective == 'full' and allowed == '1'
+
+
+@pytest.mark.parametrize('filename', ['publish.yml', 'integration.yml', 'compatibility.yml', 'stress.yml'])
+def test_github_trigger_is_literal_on_not_yaml_boolean_serialization(filename):
+    raw = (ROOT / '.github/workflows' / filename).read_text(encoding='utf-8')
+    document = yaml.load(raw, Loader=yaml.BaseLoader)
+    assert 'on' in document and 'true' not in document, 'GitHub requires literal on, not serialized YAML1.1 bool'
+    assert isinstance(document['on'], dict)
+
+
+def test_integration_receiver_uses_same_run_transport_and_data_only_verification():
+    config = reusable_workflow('integration.yml')
+    steps = config['jobs']['owned-local-integration']['steps']
+    producer = next(s for s in steps if s.get('name') == 'Validate complete fixed bridge producer identity')
+    download = next(s for s in steps if s.get('name') == 'Download only the same-run source-compiled release bridge artifact')
+    verify = next(s for s in steps if s.get('name') == 'Verify downloaded bridge bytes with independent producer outputs')
+    compile_local = next(s for s in steps if s.get('name') == 'Prepare official inputs and source-compile both local bridge profiles')
+    runtime = next(s for s in steps if s.get('name') == 'Real owned pinned-profile integration')
+    assert steps.index(producer) < steps.index(download) < steps.index(verify) < steps.index(runtime)
+    assert download['with'] == {'artifact-ids': '${{ inputs.bridge_artifact_id }}', 'path': 'java-editor-bridge/target/release-assets', 'merge-multiple': True}
+    assert download['if'] == verify['if'] == "inputs.bridge_artifact_id != ''"
+    assert compile_local['if'] == "inputs.bridge_artifact_id == ''"
+    assert verify['run'].startswith('python -I trusted-tools/scripts/verify-bridge-assets.py --mode recheck ')
+    assert verify['env']['VERIFIED_SHA'] == '${{ inputs.ref || github.sha }}'
+    assert ' --source-sha "$VERIFIED_SHA"' in compile_local['run']
+    assert ' --bridge-build java-editor-bridge/target/release-assets/bridge-build.json' in runtime['run']
+    assert not any(key in download['with'] for key in ('run-id', 'repository', 'github-token', 'name', 'pattern'))
+
+
+@pytest.mark.parametrize('attack', [None, 'empty', 'partial', 'id', 'digest', 'manifest', 'jar', 'size', 'oversize'])
+def test_integration_actual_producer_input_validation_is_all_or_none(monkeypatch, attack):
+    config = reusable_workflow('integration.yml')
+    step = next(s for s in config['jobs']['owned-local-integration']['steps'] if s.get('name') == 'Validate complete fixed bridge producer identity')
+    values = {'BRIDGE_ARTIFACT_ID': '123', 'BRIDGE_ARTIFACT_DIGEST': 'a' * 64,
+              'BRIDGE_MANIFEST_SHA': 'b' * 64, 'BRIDGE_5_5_15_SHA': 'c' * 64, 'BRIDGE_5_5_15_SIZE': '1234',
+              'BRIDGE_5_5_93_SHA': 'd' * 64, 'BRIDGE_5_5_93_SIZE': '5678'}
+    if attack == 'empty':
+        values = dict.fromkeys(values, '')
+    elif attack == 'partial':
+        values['BRIDGE_MANIFEST_SHA'] = ''
+    elif attack is not None:
+        key, value = {'id': ('BRIDGE_ARTIFACT_ID', '1,2'), 'digest': ('BRIDGE_ARTIFACT_DIGEST', 'A' * 64),
+                      'manifest': ('BRIDGE_MANIFEST_SHA', 'a' * 64 + '\n'), 'jar': ('BRIDGE_5_5_93_SHA', 'x' * 64),
+                      'size': ('BRIDGE_5_5_15_SIZE', '-1'), 'oversize': ('BRIDGE_5_5_93_SIZE', str(8 * 1024 * 1024 + 1))}[attack]
+        values[key] = value
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    if attack in (None, 'empty'):
+        exec(compile(step['run'], 'integration-producer', 'exec'), {})
+    else:
+        with pytest.raises(AssertionError):
+            exec(compile(step['run'], 'integration-producer', 'exec'), {})
+
+
+def test_stress_latest_never_consumes_an_approved_profile_bridge_receipt():
+    steps = reusable_workflow('stress.yml')['jobs']['stress']['steps']
+    prepare = next(s for s in steps if s.get('name') == 'Prepare official inputs and source-compile owned bridge profiles')
+    runtime = next(s for s in steps if s.get('name') == 'Owned isolated official REST and bridge health pressure')
+    assert prepare['if'] == "matrix.lp != 'latest'"
+    command = runtime['run']
+    assert 'bridge_args=()' in command
+    assert 'if [ "$VERSION" != latest ]; then' in command
+    assert 'bridge_args=(--bridge-build java-editor-bridge/target/release-assets/bridge-build.json)' in command
+    assert command.endswith('"${bridge_args[@]}"\n')
+    assert 'candidate' not in runtime['env'] and 'ALLOW_LATEST' not in command
+
+
+@pytest.mark.parametrize("filename,runtime_name", [
+    ("compatibility.yml", "Real private runtime with source-built bridge (not a published Release)"),
+    ("integration.yml", "Real owned pinned-profile integration"),
+    ("stress.yml", "Owned isolated official REST and bridge health pressure"),
+])
+def test_github_download_token_is_runtime_step_only(filename, runtime_name):
+    config = reusable_workflow(filename)
+    assert config["permissions"] == {"contents": "read"}
+    assert "GH_TOKEN" not in config.get("env", {})
+    for job in config["jobs"].values():
+        assert "GH_TOKEN" not in job.get("env", {})
+        for step in job.get("steps", []):
+            token = step.get("env", {}).get("GH_TOKEN")
+            assert token == ("${{ github.token }}" if step.get("name") == runtime_name else None)

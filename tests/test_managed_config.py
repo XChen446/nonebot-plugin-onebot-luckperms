@@ -15,7 +15,7 @@ import pytest
 
 CONFIG_PATH = Path(__file__).resolve().parents[1] / "nonebot_plugin_onebot_luckperms" / "config.py"
 TIMEOUTS = (
-    ("oblp_standalone_download_timeout", 120.0, 600),
+    ("oblp_standalone_download_timeout", 240.0, 600),
     ("oblp_standalone_startup_timeout", 60.0, 300),
     ("oblp_standalone_shutdown_timeout", 10.0, 60),
 )

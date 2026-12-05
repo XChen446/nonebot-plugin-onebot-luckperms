@@ -193,3 +193,41 @@ def test_collision_refuses_external_listener_without_touching_it():
         with pytest.raises(OSError):
             gate.fixed_ports()
         assert listener.fileno() >= 0
+
+
+def test_bridge_receipt_forwarded_only_from_current_marked_parent(monkeypatch, tmp_path):
+    h = gate.helper()
+    bridge = h.bridge_helper()
+    directory = tmp_path / "managed-parent"
+    directory.mkdir()
+    token = "a" * 32
+    (directory / ".managed-test-owner").write_text(token)
+    monkeypatch.chdir(directory)
+    monkeypatch.setenv("OBLP_MANAGED_WORKER_ROOT", str(directory))
+    monkeypatch.setenv("OBLP_MANAGED_WORKER_TOKEN", token)
+    for key, value in zip(bridge.ENV_KEYS, ("missing-test-assets", "b" * 64, "c" * 64)):
+        monkeypatch.setenv(key, value)
+    monkeypatch.setenv("LUCKPERMS_REST_AUTH_KEYS", "must-not-inherit")
+    child = directory / "child"
+    child.mkdir()
+    env = h.child_environment(child)
+    assert all(env[key] == __import__("os").environ[key] for key in bridge.ENV_KEYS)
+    assert "LUCKPERMS_REST_AUTH_KEYS" not in env
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(ValueError, match="current private parent"):
+        h.child_environment(child)
+
+
+@pytest.mark.parametrize("provided", [None, {}])
+def test_download_token_is_inherited_without_adopting_external_bridge(monkeypatch, tmp_path, provided):
+    h = gate.helper()
+    monkeypatch.setenv("GH_TOKEN", "fake-download-only")
+    monkeypatch.setenv("LUCKPERMS_REST_AUTH_KEYS", "must-not-inherit")
+    for key in h.bridge_helper().ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    if provided is not None:
+        monkeypatch.setenv(h.bridge_helper().ENV_KEYS[0], "untrusted-missing-assets")
+    env = h.child_environment(tmp_path, bridge_env=provided)
+    assert env["GH_TOKEN"] == "fake-download-only"
+    assert "LUCKPERMS_REST_AUTH_KEYS" not in env
+    assert not any(key in env for key in h.bridge_helper().ENV_KEYS)

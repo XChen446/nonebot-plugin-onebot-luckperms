@@ -24,7 +24,6 @@ permissions:
   contents: read
 concurrency:
   group: manual-release
-
   cancel-in-progress: false
 jobs:
   verify:
@@ -67,23 +66,36 @@ jobs:
     needs:
     - verify
     - validate
+    - build
     uses: ./.github/workflows/integration.yml
     with:
       ref: ${{ needs.verify.outputs.sha }}
       scope: full
+      bridge_artifact_id: ${{ needs.build.outputs.bridge_artifact_id }}
+      bridge_artifact_digest: ${{ needs.build.outputs.bridge_artifact_digest }}
+      bridge_manifest_sha: ${{ needs.build.outputs.bridge_manifest_sha }}
+      bridge_5_5_15_sha: ${{ needs.build.outputs.bridge_5_5_15_sha }}
+      bridge_5_5_15_size: ${{ needs.build.outputs.bridge_5_5_15_size }}
+      bridge_5_5_93_sha: ${{ needs.build.outputs.bridge_5_5_93_sha }}
+      bridge_5_5_93_size: ${{ needs.build.outputs.bridge_5_5_93_size }}
     permissions:
       contents: read
   build:
     needs:
     - verify
-    - validate
-    - public-integration
     runs-on: ubuntu-latest
     outputs:
       artifact_id: ${{ steps.artifact.outputs.artifact-id }}
       wheel_sha: ${{ steps.hashes.outputs.wheel_sha }}
       sdist_sha: ${{ steps.hashes.outputs.sdist_sha }}
       manifest_sha: ${{ steps.hashes.outputs.manifest_sha }}
+      bridge_artifact_id: ${{ steps.bridge_artifact.outputs.artifact-id }}
+      bridge_artifact_digest: ${{ steps.bridge_artifact.outputs.artifact-digest }}
+      bridge_manifest_sha: ${{ steps.bridge_hashes.outputs.bridge_manifest_sha }}
+      bridge_5_5_15_sha: ${{ steps.bridge_hashes.outputs.bridge_5_5_15_sha }}
+      bridge_5_5_15_size: ${{ steps.bridge_hashes.outputs.bridge_5_5_15_size }}
+      bridge_5_5_93_sha: ${{ steps.bridge_hashes.outputs.bridge_5_5_93_sha }}
+      bridge_5_5_93_size: ${{ steps.bridge_hashes.outputs.bridge_5_5_93_size }}
     steps:
     - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
       with:
@@ -111,6 +123,16 @@ jobs:
     - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
       with:
         python-version: '3.14'
+    - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3
+      with:
+        distribution: temurin
+        java-version: '21'
+    - name: Verify official source bridge build tools (no substitute JDK)
+      run: |-
+        command -v pwsh
+        docker info
+        java -version
+        javac -version
     - name: Build and validate exact tested source without publishing permissions
       env:
         VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
@@ -137,14 +159,164 @@ jobs:
         path: source/dist/*
         if-no-files-found: error
         retention-days: 7
+    - name: Prepare official inputs and compile both same-SHA bridge profiles
+      env:
+        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+      run: python scripts/prepare-test-bridges.py --cache-root .cache/compatibility --output java-editor-bridge/target/release-assets
+        --source-sha "$VERIFIED_SHA"
+      working-directory: source
+    - name: Bind independently produced bridge bytes and source SHA
+      id: bridge_hashes
+      env:
+        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+      run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode create --directory source/java-editor-bridge/target/release-assets
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      id: bridge_artifact
+      with:
+        name: release-bridges-${{ github.run_id }}-${{ github.run_attempt }}
+        path: source/java-editor-bridge/target/release-assets/*
+        if-no-files-found: error
+        retention-days: 7
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
+  release:
+    needs:
+    - verify
+    - validate
+    - public-integration
+    - build
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.verify.outputs.target
+      != 'none'
+    runs-on: ubuntu-latest
+    environment: ${{ needs.verify.outputs.target }}
+    permissions:
+      contents: write
+    steps:
+    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      with:
+        ref: ${{ github.sha }}
+        path: trusted-tools
+        persist-credentials: false
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        artifact-ids: ${{ needs.build.outputs.artifact_id }}
+        path: dist
+        merge-multiple: true
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+      with:
+        artifact-ids: ${{ needs.build.outputs.bridge_artifact_id }}
+        path: bridge-assets
+        merge-multiple: true
+    - name: Recheck tag and bytes before creating release
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        WHEEL_SHA: ${{ needs.build.outputs.wheel_sha }}
+        SDIST_SHA: ${{ needs.build.outputs.sdist_sha }}
+        MANIFEST_SHA: ${{ needs.build.outputs.manifest_sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        WORKFLOW_REF: ${{ github.ref }}
+        WORKFLOW_SHA: ${{ github.sha }}
+        REQUESTED_TAG: ${{ needs.verify.outputs.tag }}
+        EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
+        REQUESTED_TARGET: ${{ inputs.publish_target }}
+        BRIDGE_MANIFEST_SHA: ${{ needs.build.outputs.bridge_manifest_sha }}
+        BRIDGE_5_5_15_SHA: ${{ needs.build.outputs.bridge_5_5_15_sha }}
+        BRIDGE_5_5_15_SIZE: ${{ needs.build.outputs.bridge_5_5_15_size }}
+        BRIDGE_5_5_93_SHA: ${{ needs.build.outputs.bridge_5_5_93_sha }}
+        BRIDGE_5_5_93_SIZE: ${{ needs.build.outputs.bridge_5_5_93_size }}
+      run: |-
+        python -I trusted-tools/scripts/release-gate.py --mode recheck
+        python -I trusted-tools/scripts/verify-release-packages.py --mode recheck --directory dist
+        python -I trusted-tools/scripts/verify-bridge-assets.py --mode recheck --directory bridge-assets
+    - name: Create complete draft Release without moving or creating the tag
+      env:
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        RELEASE_TARGET: ${{ needs.verify.outputs.target }}
+      run: 'gh release create "$VERIFIED_TAG" dist/*.whl dist/*.tar.gz dist/manifest.json bridge-assets/*.jar bridge-assets/bridge-build.json
+        --draft --verify-tag --title "$VERIFIED_TAG" --notes "Validated package and bridge bytes. Publishing target:
+        $RELEASE_TARGET. If subsequent PyPI upload fails, preserve this usable Release and recover manually; do
+        not clobber assets."'
+    - name: Verify all draft uploads against independent producer hashes and sizes
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        WHEEL_SHA: ${{ needs.build.outputs.wheel_sha }}
+        SDIST_SHA: ${{ needs.build.outputs.sdist_sha }}
+        MANIFEST_SHA: ${{ needs.build.outputs.manifest_sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        WORKFLOW_REF: ${{ github.ref }}
+        WORKFLOW_SHA: ${{ github.sha }}
+        REQUESTED_TAG: ${{ needs.verify.outputs.tag }}
+        EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
+        REQUESTED_TARGET: ${{ inputs.publish_target }}
+        BRIDGE_MANIFEST_SHA: ${{ needs.build.outputs.bridge_manifest_sha }}
+        BRIDGE_5_5_15_SHA: ${{ needs.build.outputs.bridge_5_5_15_sha }}
+        BRIDGE_5_5_15_SIZE: ${{ needs.build.outputs.bridge_5_5_15_size }}
+        BRIDGE_5_5_93_SHA: ${{ needs.build.outputs.bridge_5_5_93_sha }}
+        BRIDGE_5_5_93_SIZE: ${{ needs.build.outputs.bridge_5_5_93_size }}
+      run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode release-draft --directory bridge-assets
+        --package-directory dist
+    - name: Publish only the complete verified draft
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        WHEEL_SHA: ${{ needs.build.outputs.wheel_sha }}
+        SDIST_SHA: ${{ needs.build.outputs.sdist_sha }}
+        MANIFEST_SHA: ${{ needs.build.outputs.manifest_sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        WORKFLOW_REF: ${{ github.ref }}
+        WORKFLOW_SHA: ${{ github.sha }}
+        REQUESTED_TAG: ${{ needs.verify.outputs.tag }}
+        EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
+        REQUESTED_TARGET: ${{ inputs.publish_target }}
+        BRIDGE_MANIFEST_SHA: ${{ needs.build.outputs.bridge_manifest_sha }}
+        BRIDGE_5_5_15_SHA: ${{ needs.build.outputs.bridge_5_5_15_sha }}
+        BRIDGE_5_5_15_SIZE: ${{ needs.build.outputs.bridge_5_5_15_size }}
+        BRIDGE_5_5_93_SHA: ${{ needs.build.outputs.bridge_5_5_93_sha }}
+        BRIDGE_5_5_93_SIZE: ${{ needs.build.outputs.bridge_5_5_93_size }}
+        GH_REPO: ${{ github.repository }}
+      run: |-
+        python -I trusted-tools/scripts/release-gate.py --mode recheck
+        gh release edit "$VERIFIED_TAG" --draft=false
+    - name: Require publicly downloadable bridge assets before PyPI can run
+      env:
+        GH_TOKEN: ${{ github.token }}
+        REPOSITORY: ${{ github.repository }}
+        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
+        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
+        WHEEL_SHA: ${{ needs.build.outputs.wheel_sha }}
+        SDIST_SHA: ${{ needs.build.outputs.sdist_sha }}
+        MANIFEST_SHA: ${{ needs.build.outputs.manifest_sha }}
+        EVENT_NAME: ${{ github.event_name }}
+        WORKFLOW_REF: ${{ github.ref }}
+        WORKFLOW_SHA: ${{ github.sha }}
+        REQUESTED_TAG: ${{ needs.verify.outputs.tag }}
+        EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
+        REQUESTED_TARGET: ${{ inputs.publish_target }}
+        BRIDGE_MANIFEST_SHA: ${{ needs.build.outputs.bridge_manifest_sha }}
+        BRIDGE_5_5_15_SHA: ${{ needs.build.outputs.bridge_5_5_15_sha }}
+        BRIDGE_5_5_15_SIZE: ${{ needs.build.outputs.bridge_5_5_15_size }}
+        BRIDGE_5_5_93_SHA: ${{ needs.build.outputs.bridge_5_5_93_sha }}
+        BRIDGE_5_5_93_SIZE: ${{ needs.build.outputs.bridge_5_5_93_size }}
+      run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode release-public --directory bridge-assets
+        --package-directory dist
   publish:
     needs:
     - verify
     - validate
     - public-integration
     - build
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.verify.outputs.target != 'none'
+    - release
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.verify.outputs.target
+      != 'none'
     runs-on: ubuntu-latest
     environment: ${{ needs.verify.outputs.target }}
     permissions:
@@ -180,7 +352,8 @@ jobs:
         python -I trusted-tools/scripts/release-gate.py --mode recheck
         python -I trusted-tools/scripts/verify-release-packages.py --mode recheck --directory dist
     - name: Stage only verified distributions for package upload
-      run: python -I trusted-tools/scripts/verify-release-packages.py --mode stage --directory dist --stage-directory verified-packages
+      run: python -I trusted-tools/scripts/verify-release-packages.py --mode stage --directory dist --stage-directory
+        verified-packages
       env:
         VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
         VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
@@ -193,50 +366,3 @@ jobs:
         packages-dir: verified-packages/
         repository-url: ${{ needs.verify.outputs.target == 'testpypi' && 'https://test.pypi.org/legacy/' || 'https://upload.pypi.org/legacy/'
           }}
-  release:
-    needs:
-    - verify
-    - build
-    - publish
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.verify.outputs.target != 'none'
-    runs-on: ubuntu-latest
-    environment: ${{ needs.verify.outputs.target }}
-    permissions:
-      contents: write
-    steps:
-    - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-      with:
-        ref: ${{ github.sha }}
-        path: trusted-tools
-        persist-credentials: false
-    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
-      with:
-        artifact-ids: ${{ needs.build.outputs.artifact_id }}
-        path: dist
-        merge-multiple: true
-    - name: Recheck tag and bytes before creating release
-      env:
-        GH_TOKEN: ${{ github.token }}
-        REPOSITORY: ${{ github.repository }}
-        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
-        VERIFIED_SHA: ${{ needs.verify.outputs.sha }}
-        WHEEL_SHA: ${{ needs.build.outputs.wheel_sha }}
-        SDIST_SHA: ${{ needs.build.outputs.sdist_sha }}
-        MANIFEST_SHA: ${{ needs.build.outputs.manifest_sha }}
-        EVENT_NAME: ${{ github.event_name }}
-        WORKFLOW_REF: ${{ github.ref }}
-        WORKFLOW_SHA: ${{ github.sha }}
-        REQUESTED_TAG: ${{ needs.verify.outputs.tag }}
-        EXPECTED_SHA: ${{ needs.verify.outputs.sha }}
-        REQUESTED_TARGET: ${{ inputs.publish_target }}
-      run: |-
-        python -I trusted-tools/scripts/release-gate.py --mode recheck
-        python -I trusted-tools/scripts/verify-release-packages.py --mode recheck --directory dist
-    - name: Create GitHub Release without moving or creating the tag
-      env:
-        GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
-        VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
-        RELEASE_TARGET: ${{ needs.verify.outputs.target }}
-      run: |
-        gh release create "$VERIFIED_TAG" dist/*.whl dist/*.tar.gz --verify-tag --title "$VERIFIED_TAG" --notes "Validated release packages. Publishing target: $RELEASE_TARGET."

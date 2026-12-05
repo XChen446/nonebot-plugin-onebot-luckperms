@@ -64,11 +64,10 @@ jobs:
         env:
           JAVA_TOOL_OPTIONS: '-Xmx256m -XX:ActiveProcessorCount=2'
         run: python scripts/ci-compatibility.py --phase build --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
-      - name: Real private runtime with fresh source bridge
+      - name: Real private runtime with source-built bridge (not a published Release)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python scripts/ci-compatibility.py --phase runtimefresh --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
-      - name: Independent approved bundled bridge runtime
-        if: matrix.lp != 'latest'
-        run: python scripts/ci-compatibility.py --phase runtimebundled --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
       - name: Finalize all required phases from the same snapshot
         run: python scripts/ci-compatibility.py --phase finalize --version '${{ matrix.lp }}' --cache '${{ runner.temp }}/compatibility-cache' --output test-results/compatibility
       # Job identity stays literal latest; results.json separately records the

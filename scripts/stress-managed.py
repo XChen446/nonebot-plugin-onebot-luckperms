@@ -15,7 +15,6 @@ import asyncio
 from collections import Counter
 import importlib.util
 import hashlib
-from contextlib import nullcontext
 import json
 import math
 import os
@@ -30,6 +29,10 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 PREFIX = "OBLP_STRESS_RESULT="
+
+
+def bridge_helper():
+    return candidate_helper().source_module("_oblp_stress_test_bridge", "test-only-bridge.py")
 
 
 def candidate_helper():
@@ -90,8 +93,8 @@ def safe_reason(error):
         "Owned Standalone exited before readiness": "owned_jvm_exited_before_readiness",
         "Owned Standalone exited during readiness": "owned_jvm_exited_during_readiness",
         "REST extension changed after cache validation": "rest_artifact_changed",
-        "Bundled bridge profile is missing or failed integrity validation": "bundled_bridge_integrity",
-        "Bundled bridge JAR is invalid or contains LuckPerms": "bundled_bridge_invalid",
+        "Bridge Release resource is missing or failed integrity validation": "release_bridge_integrity",
+        "Bridge JAR is invalid or contains LuckPerms": "release_bridge_invalid",
         "Could not start managed process": "owned_jvm_spawn_failed",
         "Could not start managed process within deadline": "owned_jvm_spawn_deadline",
         "Managed startup cleanup is still pending": "startup_cleanup_pending",
@@ -115,12 +118,13 @@ def parser():
     result.add_argument("--lifecycle-loops", type=bounded(1, 2), default=1)
     result.add_argument("--version", choices=("5.5.15", "5.5.93", "latest"), default="latest")
     result.add_argument("--report", type=Path, default=Path("stress-report.json"))
+    result.add_argument("--bridge-build", type=Path, help="Explicit test-only exact-two source build receipt for pinned channels")
     result.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     return result
 
 
 def child_environment(directory):
-    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "JAVA_HOME", "LANG", "LC_ALL",
+    allowed = {"PATH", "SYSTEMROOT", "WINDIR", "JAVA_HOME", "LANG", "LC_ALL", "GH_TOKEN",
                "OBLP_STRESS_ALLOW_WRITES", "OBLP_STRESS_CACHE", "OBLP_STRESS_LIBS", "OBLP_STRESS_JAVA"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     env.update(HOME=str(directory), USERPROFILE=str(directory), TEMP=str(directory), TMP=str(directory),
@@ -467,13 +471,15 @@ def worker(args):
         if args.version == 'latest':
             fresh = Path(os.environ['OBLP_STRESS_CANDIDATE_BRIDGE'])
             expected = os.environ.get('OBLP_STRESS_CANDIDATE_BRIDGE_SHA256', '')
-            if (fresh.is_symlink() or not fresh.is_file() or fresh.stat().st_size > 8 * 1024 * 1024
-                    or len(expected) != 64 or hashlib.sha256(fresh.read_bytes()).hexdigest() != expected):
+            if (fresh.is_symlink() or len(expected) != 64 or fresh.exists() and (not fresh.is_file()
+                    or fresh.stat().st_size > 8 * 1024 * 1024 or hashlib.sha256(fresh.read_bytes()).hexdigest() != expected)):
                 raise ValueError('Candidate fresh bridge parent attestation mismatch')
-            report['tested_bridge_sha256'] = expected
+            report['expected_bridge_sha256'] = expected
+            if fresh.exists():
+                report['tested_bridge_sha256'] = expected
         activation = (candidate_helper().activate_candidate(
             os.environ['OBLP_STRESS_CANDIDATE'], os.environ['OBLP_STRESS_CANDIDATE_PREPARED'],
-            os.environ['OBLP_STRESS_CANDIDATE_BRIDGE']) if args.version == 'latest' else nullcontext())
+            os.environ['OBLP_STRESS_CANDIDATE_BRIDGE']) if args.version == 'latest' else bridge_helper().activate(args.version))
         with activation:
             asyncio.run(asyncio.wait_for(run(), 1000))
     except BaseException as error:
@@ -489,6 +495,8 @@ def worker(args):
 def main():
     args = parser().parse_args()
     if args.worker:
+        if args.bridge_build:
+            raise ValueError("Worker only accepts marked parent bridge transfer")
         return worker(args)
     if os.environ.get("OBLP_STRESS_ALLOW_WRITES") != "1":
         result = {"status": "FAIL", "error_type": "MissingExplicitWriteAuthorization", "request_count": 0}
@@ -497,6 +505,9 @@ def main():
         temporary = None
         preparation = {}
         try:
+            if args.bridge_build and args.version == "latest":
+                raise ValueError("Latest candidate builds its own exact source profile; pinned receipt cannot override it")
+            bridge_env = bridge_helper().environment(args.bridge_build) if args.bridge_build else {}
             home = Path("D:/.cache/oblp-stress") if os.name == "nt" else Path.home() / ".cache" / "oblp-stress"
             home.mkdir(parents=True, exist_ok=True, mode=0o700)
             temporary = tempfile.TemporaryDirectory(prefix='ci-runtime-oblp-stress-' if args.version == 'latest' else 'oblp-stress-', dir=home)
@@ -505,6 +516,7 @@ def main():
             token = uuid4().hex
             (directory / ".oblp-stress-worker").write_text(token, encoding="ascii")
             env = child_environment(directory)
+            env.update(bridge_env)
             if args.version == 'latest':
                 # Do not accept caller-supplied candidate paths through environment.
                 # Parent prepares in its own fresh private root before spawning.

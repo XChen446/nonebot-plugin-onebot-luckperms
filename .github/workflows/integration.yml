@@ -13,6 +13,41 @@ on:
         type: string
         required: false
         default: local
+      bridge_artifact_id:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
+      bridge_artifact_digest:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
+      bridge_manifest_sha:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
+      bridge_5_5_15_sha:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
+      bridge_5_5_15_size:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
+      bridge_5_5_93_sha:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
+      bridge_5_5_93_size:
+        description: Fixed current-run bridge producer output; all bridge fields are required together
+        type: string
+        required: false
+        default: ''
   workflow_dispatch:
     inputs:
       scope:
@@ -50,6 +85,11 @@ jobs:
           expected = os.environ['VERIFIED_SHA']
           assert re.fullmatch(r'[0-9a-f]{40}', expected), 'an exact verified commit SHA is required'
           assert subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip() == expected, 'checkout differs from verified SHA'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: trusted-tools
+          persist-credentials: false
       - name: Validate explicit integration scope
         env:
           SCOPE: ${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'local' }}
@@ -71,14 +111,73 @@ jobs:
         run: |
           python -m pip install --require-hashes --only-binary=:all: -r requirements/ci-pydantic2.txt
           python -m pip install --no-deps --no-build-isolation '.[test]'
+      - name: Verify official source bridge build tools
+        run: |-
+          command -v pwsh
+          docker info
+          java -version
+          javac -version
+      - name: Validate complete fixed bridge producer identity
+        env:
+          BRIDGE_ARTIFACT_ID: ${{ inputs.bridge_artifact_id }}
+          BRIDGE_ARTIFACT_DIGEST: ${{ inputs.bridge_artifact_digest }}
+          BRIDGE_MANIFEST_SHA: ${{ inputs.bridge_manifest_sha }}
+          BRIDGE_5_5_15_SHA: ${{ inputs.bridge_5_5_15_sha }}
+          BRIDGE_5_5_15_SIZE: ${{ inputs.bridge_5_5_15_size }}
+          BRIDGE_5_5_93_SHA: ${{ inputs.bridge_5_5_93_sha }}
+          BRIDGE_5_5_93_SIZE: ${{ inputs.bridge_5_5_93_size }}
+        shell: python
+        run: |
+          import os, re
+          keys = ('BRIDGE_ARTIFACT_ID', 'BRIDGE_ARTIFACT_DIGEST', 'BRIDGE_MANIFEST_SHA', 'BRIDGE_5_5_15_SHA', 'BRIDGE_5_5_15_SIZE', 'BRIDGE_5_5_93_SHA', 'BRIDGE_5_5_93_SIZE')
+          values = {key: os.environ[key] for key in keys}
+          assert not any(values.values()) or all(values.values()), 'partial bridge producer metadata forbidden'
+          if any(values.values()):
+              assert re.fullmatch(r'[1-9][0-9]*', values['BRIDGE_ARTIFACT_ID'])
+              assert re.fullmatch(r'(?:sha256:)?[0-9a-f]{64}', values['BRIDGE_ARTIFACT_DIGEST'])
+              for key in keys[2:]:
+                  assert re.fullmatch(r'[1-9][0-9]*' if key.endswith('_SIZE') else r'[0-9a-f]{64}', values[key])
+                  if key.endswith('_SIZE'):
+                      assert int(values[key]) <= 8 * 1024 * 1024
+      - name: Download only the same-run source-compiled release bridge artifact
+        if: inputs.bridge_artifact_id != ''
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          artifact-ids: ${{ inputs.bridge_artifact_id }}
+          path: java-editor-bridge/target/release-assets
+          merge-multiple: true
+      - name: Verify downloaded bridge bytes with independent producer outputs
+        if: inputs.bridge_artifact_id != ''
+        env:
+          BRIDGE_ARTIFACT_ID: ${{ inputs.bridge_artifact_id }}
+          BRIDGE_ARTIFACT_DIGEST: ${{ inputs.bridge_artifact_digest }}
+          BRIDGE_MANIFEST_SHA: ${{ inputs.bridge_manifest_sha }}
+          BRIDGE_5_5_15_SHA: ${{ inputs.bridge_5_5_15_sha }}
+          BRIDGE_5_5_15_SIZE: ${{ inputs.bridge_5_5_15_size }}
+          BRIDGE_5_5_93_SHA: ${{ inputs.bridge_5_5_93_sha }}
+          BRIDGE_5_5_93_SIZE: ${{ inputs.bridge_5_5_93_size }}
+          VERIFIED_SHA: ${{ inputs.ref || github.sha }}
+        run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode recheck --directory java-editor-bridge/target/release-assets
+      - name: Prepare official inputs and source-compile both local bridge profiles
+        if: inputs.bridge_artifact_id == ''
+        env:
+          VERIFIED_SHA: ${{ inputs.ref || github.sha }}
+        run: python scripts/prepare-test-bridges.py --cache-root .cache/compatibility --output java-editor-bridge/target/release-assets --source-sha
+          "$VERIFIED_SHA"
+      - name: Validate locally built bridge source binding and exact asset inventory
+        if: inputs.bridge_artifact_id == ''
+        env:
+          VERIFIED_SHA: ${{ inputs.ref || github.sha }}
+        run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode create --directory java-editor-bridge/target/release-assets
       - name: Offline fail-closed gate regressions
         run: python -m pytest tests/test_required_integration_gate.py -q
       - name: Real owned pinned-profile integration
         env:
+          GH_TOKEN: ${{ github.token }}
           OBLP_REQUIRED_LOCAL_ALLOW_WRITES: "1"
           OBLP_REQUIRED_PUBLIC_ALLOW_WRITES: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.scope != 'local')) && '1' || '0' }}
           SCOPE: ${{ github.event_name == 'schedule' && 'full' || inputs.scope || 'local' }}
-        run: python scripts/test-required-integration.py --scope "$SCOPE" --public-budget 48 --report required-integration-report.json
+        run: python scripts/test-required-integration.py --scope "$SCOPE" --public-budget 48 --report required-integration-report.json --bridge-build java-editor-bridge/target/release-assets/bridge-build.json
       - name: Summarize exact passed, failed, and unexecuted integration cases
         if: always()
         run: python scripts/summarize-integration.py --report required-integration-report.json --markdown required-integration-summary.md --github-step-summary "$GITHUB_STEP_SUMMARY"

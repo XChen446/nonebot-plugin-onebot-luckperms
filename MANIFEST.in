@@ -5,3 +5,5 @@ include .env.example
 recursive-include tests *.py
 recursive-include scripts *.ps1 *.py
 recursive-include requirements *.txt
+prune nonebot_plugin_onebot_luckperms/standalone/resources
+global-exclude *.jar *.class

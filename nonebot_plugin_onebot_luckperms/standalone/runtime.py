@@ -15,7 +15,7 @@ import tempfile
 import aiohttp
 
 from .cache import ensure_cached_artifact
-from .loader import load_bridge_resource
+from .loader import ensure_bridge_resource
 from .process import ManagedJavaProcess, check_java_version
 from .versions import resolve_version
 
@@ -235,8 +235,11 @@ class ManagedStandalone:
             self._starting_task = None
 
     async def _start(self, spec):
-        bridge = load_bridge_resource(spec.version)  # fail before official downloads
-        await check_java_version(self.config.oblp_java_command, timeout=min(5.0, self.config.oblp_standalone_startup_timeout))
+        bridge = await ensure_bridge_resource(spec.version, self.cache_dir,
+                                              timeout=self.config.oblp_standalone_download_timeout)
+        java_env = {key: value for key, value in os.environ.items() if key not in {"GH_TOKEN", "GITHUB_TOKEN"}}
+        await check_java_version(self.config.oblp_java_command, env=java_env,
+                                 timeout=min(5.0, self.config.oblp_standalone_startup_timeout))
         _private_directory(self.data_dir)
         self._lease = _DataLease(self.data_dir / ".managed.lock")
         await asyncio.wait_for(self._lease.acquire(), self.config.oblp_standalone_startup_timeout)
@@ -272,6 +275,10 @@ class ManagedStandalone:
         self._rest_url, self._bridge_url = f"http://127.0.0.1:{rest_port}", f"http://127.0.0.1:{bridge_port}"
         self._rest_key, self._bridge_key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         env = os.environ.copy()
+        # GitHub credentials are for Python's fixed-origin download requests,
+        # never for the Java engine or its external editor transports.
+        env.pop("GH_TOKEN", None)
+        env.pop("GITHUB_TOKEN", None)
         env.update({
             "LUCKPERMS_STORAGE_METHOD": "h2",
             "LUCKPERMS_REST_AUTH": "true", "LUCKPERMS_REST_AUTH_KEYS": self._rest_key,
@@ -316,23 +323,32 @@ class ManagedStandalone:
                 if not self._process.alive:
                     raise ManagedStandaloneError("Owned Standalone exited before readiness")
                 try:
-                    rest = await self._health(session, self._rest_url, self._rest_key)
-                    if type(rest.get("healthy")) is not bool or not isinstance(rest.get("details"), dict):
-                        raise ManagedStandaloneError("Malformed REST health response")
+                    # Official REST listens before its routes/logger are registered.
+                    # Bridge health's official running barrier must pass before REST
+                    # is touched; an early REST 500 is still fatal, never retried.
                     bridge = await self._health(session, self._bridge_url, self._bridge_key)
-                except (_ManagedNotReady, aiohttp.ClientConnectionError, asyncio.TimeoutError):
-                    # Fresh owned JVMs can accept HTTP before routes register (404)
-                    # or finish initialization (503). This is startup-only and is
-                    # bounded by the existing spawn + readiness deadline in _start.
-                    await asyncio.sleep(0.05)
-                    continue
-                if (type(bridge.get("healthy")) is not bool or bridge.get("version") != "2"
-                        or bridge.get("mode") != "trust_realtime" or bridge.get("luckPermsVersion") != version
-                        or bridge.get("profile") != "lp-" + version):
-                    raise ManagedStandaloneError("Bridge runtime version/profile mismatch")
-                if rest["healthy"] is True and bridge["healthy"] is True:
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")
+                    if (type(bridge.get("healthy")) is not bool or bridge.get("version") != "2"
+                            or bridge.get("mode") != "trust_realtime" or bridge.get("luckPermsVersion") != version
+                            or bridge.get("profile") != "lp-" + version):
+                        raise ManagedStandaloneError("Bridge runtime version/profile mismatch")
+                    if bridge["healthy"] is False:
+                        await asyncio.sleep(0.05)
+                        continue
+                    rest = await self._health(session, self._rest_url, self._rest_key)
+                    if not self._process.alive:
+                        raise ManagedStandaloneError("Owned Standalone exited during readiness")
+                    if type(rest.get("healthy")) is not bool or not isinstance(rest.get("details"), dict):
+                        raise ManagedStandaloneError("Malformed REST health response")
+                except (_ManagedNotReady, aiohttp.ClientConnectionError, asyncio.TimeoutError):
+                    if not self._process.alive:
+                        raise ManagedStandaloneError("Owned Standalone exited during readiness")
+                    # Startup-only 404/503 and connection retries remain bounded by
+                    # the existing combined spawn + readiness deadline in _start.
+                    await asyncio.sleep(0.05)
+                    continue
+                if rest["healthy"] is True:
                     return
                 await asyncio.sleep(0.05)
 

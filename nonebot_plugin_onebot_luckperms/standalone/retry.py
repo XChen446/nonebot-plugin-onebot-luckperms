@@ -7,7 +7,6 @@ import math
 import random
 import socket
 import time
-from contextlib import suppress
 from email.utils import parsedate_to_datetime
 
 import aiohttp
@@ -46,25 +45,41 @@ def retryable_transport(error):
 class ReadRetryBudgetAsync:
     """One chain deadline/request budget; each byte/blob operation gets <=4 tries.
 
-    Equal jitter defaults to base 2s, cap 30s. Retry-After overrides jitter and
-    is never clipped to the cap or remaining time. Clock/sleep/rng are injectable.
+    Equal jitter defaults to base 2s, cap 30s and a 120s deadline ceiling.
+    Optional rate_limit_delays/deadline_cap opt GET consumers into a bounded
+    403/429 schedule without altering generic retry statuses or OCI/Probe policy.
+    Retry-After is never clipped; scheduled waits use max(schedule, Retry-After).
+    Clock/sleep/rng are injectable.
     """
     def __init__(self, *, timeout=120.0, deadline=None, max_attempts=4,
                  max_requests=32, base=2.0, cap=30.0, jitter="equal",
                  clock=time.monotonic, wall_clock=time.time, sleep=asyncio.sleep,
-                 rng=random.random):
-        numeric = lambda value: type(value) in (int, float) and math.isfinite(value)
+                 rng=random.random, rate_limit_delays=None, deadline_cap=120.0):
+        def numeric(value):
+            try:
+                return type(value) in (int, float) and math.isfinite(value)
+            except OverflowError:
+                return False
         if (not numeric(timeout) or timeout <= 0
                 or type(max_attempts) is not int or not 1 <= max_attempts <= 4
                 or type(max_requests) is not int or not 1 <= max_requests <= 32
                 or not numeric(base) or base < 0 or not numeric(cap) or cap < 0
                 or (deadline is not None and not numeric(deadline))
-                or jitter not in {"equal", "full"}):
+                or not numeric(deadline_cap) or not 0 < deadline_cap <= 600
+                or type(jitter) is not str or jitter not in {"equal", "full"}
+                or (rate_limit_delays is not None and
+                    (type(rate_limit_delays) is not tuple or len(rate_limit_delays) != 3
+                     or any(type(delay) is not int or not 0 < delay <= 600
+                            for delay in rate_limit_delays)))):
             raise ValueError("invalid read retry policy")
         self.clock, self.wall_clock, self.sleep, self.rng = clock, wall_clock, sleep, rng
-        self.deadline = min(clock() + min(timeout, 120.0), deadline if deadline is not None else math.inf)
+        now = clock()
+        if not numeric(now):
+            raise ValueError("invalid read retry policy")
+        self.deadline = min(now + min(timeout, deadline_cap), deadline if deadline is not None else math.inf)
         self.max_attempts, self.max_requests = max_attempts, max_requests
         self.base, self.cap, self.jitter = base, cap, jitter
+        self.rate_limit_delays = rate_limit_delays
         self.requests = self.retries = 0
         self.reasons = {}  # Fixed keys only, bounded by the request budget.
 
@@ -153,7 +168,10 @@ class _ReadOperation:
         if budget.requests >= budget.max_requests:
             raise ReadRetryExhausted("read_request_budget")
         delay = budget.retry_after(retry_after)
-        if delay is None:
+        scheduled = budget.rate_limit_delays is not None and type(status) is int and status in (403, 429)
+        if scheduled:
+            delay = max(budget.rate_limit_delays[self.attempts - 1], delay if delay is not None else 0)
+        elif delay is None:
             ceiling = min(budget.cap, budget.base * 2 ** (self.attempts - 1))
             unit = budget.rng()
             if type(unit) not in (int, float) or not math.isfinite(unit):
@@ -162,7 +180,7 @@ class _ReadOperation:
             delay = ceiling * (unit if budget.jitter == "full" else (1 + unit) / 2)
         if not math.isfinite(delay) or delay >= budget.remaining:
             raise ReadRetryExhausted("read_deadline")
-        key = "http_" + str(status) if status in RETRY_STATUSES else "transport"
+        key = "http_" + str(status) if type(status) is int and (status in RETRY_STATUSES or scheduled) else "transport"
         budget.reasons[key] = budget.reasons.get(key, 0) + 1
         budget.retries += 1
         self.attempts += 1

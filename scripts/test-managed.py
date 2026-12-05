@@ -20,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+from contextlib import nullcontext
 import shutil
 import subprocess
 import sys
@@ -44,6 +45,16 @@ PASS_FIELDS = frozenset({"unknown_version_before_download_java_directory_io", "o
     "second_owned_cycle_no_extra_process", "shutdown_publication_clear_pid_reaped_ports_closed",
     "manual_apply_readback_replay"})
 CLEANUP_REASONS = frozenset({"retained_root_cleanup_not_settled", "retained_root_cleanup_failed"})
+
+
+def bridge_helper():
+    name = "_oblp_managed_test_bridge"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, ROOT / "scripts/test-only-bridge.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
 
 
 def diagnostics_helper():
@@ -215,15 +226,16 @@ def authorized():
         raise RuntimeError("OBLP_MANAGED_INTEGRATION_ALLOW_WRITES=1 is required")
 
 
-def child_environment(directory):
+def child_environment(directory, *, bridge_env=None):
     # Explicit allowlist: no app credentials, SUPERUSERS, editor/REST external
     # URLs, .env files, Java option injection, or per-plugin localstore maps.
     env = {key: value for key, value in os.environ.items() if key.upper() in {
-        "PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "JAVA_HOME",
+        "PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "JAVA_HOME", "GH_TOKEN",
         "OBLP_MANAGED_INTEGRATION_ALLOW_WRITES", "OBLP_REQUIRE_REAL_TESTS",
         "OBLP_MANAGED_TEST_CACHE", "OBLP_MANAGED_TEST_LIBS", "OBLP_MANAGED_TEST_JAVA",
         "OBLP_PUBLIC_RUN_ROOT", "OBLP_PUBLIC_RUN_TOKEN", "OBLP_PUBLIC_RUN_STATE",
     }}
+    env.update(bridge_helper().forwarded_environment(os.environ) if bridge_env is None else bridge_env)
     token = uuid4().hex
     marker = directory / ".managed-test-owner"
     marker.write_text(token, encoding="ascii")
@@ -609,8 +621,9 @@ async def unknown_version(root, directory, report, spawns):
     service = ManagedStandalone(OBLPConfig(oblp_standalone_version="unknown-integration-release"),
                                 data_dir=directory / "unknown-data", cache_dir=directory / "unknown-cache")
     # Audit rejects actual IO boundaries instead of substituting a fake server.
+    audit_active = True
     def deny(event, arguments):
-        if event in {"subprocess.Popen", "socket.connect", "socket.bind"}:
+        if audit_active and event in {"subprocess.Popen", "socket.connect", "socket.bind"}:
             raise AssertionError("Unknown version attempted process/network IO")
     sys.addaudithook(deny)
     try:
@@ -624,7 +637,10 @@ async def unknown_version(root, directory, report, spawns):
         assert not service.data_dir.exists() and not service.cache_dir.exists()
         report["unknown_version_before_download_java_directory_io"] = "PASS"
     finally:
-        await service.close()
+        try:
+            await service.close()
+        finally:
+            audit_active = False  # Python audit hooks cannot be unregistered.
 
 
 def worker(mode):
@@ -643,26 +659,40 @@ def worker(mode):
     root = bootstrap(directory)
     report = {"mode": mode, "status": "PASS", "stage": "provision"}
     spawns = []
+    audit_active = True
+    audit_failed = False
     def audit(event, arguments):
-        if event == "subprocess.Popen":
+        nonlocal audit_failed
+        if not audit_active or event != "subprocess.Popen":
+            return
+        try:
             argv = arguments[1]
             if isinstance(argv, str):
-                # Windows audit exposes a quoted command-line string, POSIX a
-                # sequence. Iterating a Windows string would count characters.
+                # Windows exposes command-line text, not a POSIX argv. Malformed
+                # observation must never prevent another program from starting.
                 import shlex
                 argv = shlex.split(argv, posix=False)
             spawns.append(tuple(str(part) for part in argv))
+        except Exception:
+            audit_failed = True  # Payload-free failure evidence, not acceptance.
     sys.addaudithook(audit)
     try:
-        coroutine = unknown_version(root, directory, report, spawns) if mode == "unknown" else real_cycle(root, directory, mode, report, spawns)
         # Cooperative deadline: permits both provisioning/start cycles and
         # always awaits owned cleanup. Not an unsafe hard kill of parent Python.
-        asyncio.run(asyncio.wait_for(coroutine, 1000))
+        # Unknown mode must not inspect bridge metadata or install any override.
+        activation = nullcontext() if mode == "unknown" else bridge_helper().activate("5.5.93")
+        with activation:
+            coroutine = unknown_version(root, directory, report, spawns) if mode == "unknown" else real_cycle(root, directory, mode, report, spawns)
+            asyncio.run(asyncio.wait_for(coroutine, 1000))
     except BaseException as error:
         if report["status"] != "actualBlocked":
             report["status"] = "FAIL"
         report["error_type"] = safe_error_type(error)
         # Never dump exceptions/tracebacks containing HTTP payloads or credentials.
+    finally:
+        audit_active = False  # A direct fixture call must not leak into later tests.
+    if audit_failed:
+        report.update(status="FAIL", error_type="ObserverError")
     report = sanitize_managed_result(report)
     print(RESULT_PREFIX + json.dumps(report, ensure_ascii=True))
     return 0 if report["status"] == "PASS" else 1
@@ -670,18 +700,22 @@ def worker(mode):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bridge-build", type=Path, help="Explicit test-only checked source build receipt (not production Release metadata)")
     parser.add_argument("--worker", choices=("unknown", "lifecycle", "editor"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.worker:
+        if args.bridge_build:
+            raise ValueError("Worker only accepts parent-attested bridge transfer")
         return worker(args.worker)
     authorized()
+    bridge_env = bridge_helper().environment(args.bridge_build) if args.bridge_build else {}
     home = cache_home()
     home.mkdir(parents=True, exist_ok=True)
     # A new Python/pytest process cannot inherit stale root lifecycle locks or
     # monkeypatches from unit fixtures. Do not load repository conftest here.
     with tempfile.TemporaryDirectory(prefix="managed-pytest-", dir=home) as name:
         directory = Path(name).resolve()
-        env = child_environment(directory)
+        env = child_environment(directory, bridge_env=bridge_env)
         command = [sys.executable, "-m", "pytest", "--noconftest", "-p", "no:cacheprovider",
                    "--rootdir", str(directory), str(ROOT / "tests/test_managed_official_integration.py"), "-q", "-s"]
         return subprocess.run(command, cwd=directory, env=env).returncode

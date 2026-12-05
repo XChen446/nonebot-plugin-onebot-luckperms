@@ -29,7 +29,10 @@ build-backend = "setuptools.build_meta"
 include = ["nonebot_plugin_onebot_luckperms*"]
 
 [tool.setuptools.package-data]
-nonebot_plugin_onebot_luckperms = ["py.typed", "standalone/resources/*.json", "standalone/resources/*.jar"]
+nonebot_plugin_onebot_luckperms = ["py.typed"]
+
+[tool.setuptools.exclude-package-data]
+nonebot_plugin_onebot_luckperms = ["standalone/resources/*", "**/*.jar", "**/*.class"]
 
 [tool.nonebot]
 plugins = ["nonebot_plugin_onebot_luckperms"]

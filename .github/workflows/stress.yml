@@ -65,17 +65,28 @@ jobs:
           python -m pip install --no-deps --no-build-isolation '.[test]'
       - name: Local fake-owned bounded orchestration (not JVM E2E)
         run: python -m pytest tests/test_managed_stress.py -q --junitxml=stress-unit.xml
+      - name: Prepare official inputs and source-compile owned bridge profiles
+        if: matrix.lp != 'latest'
+        env:
+          VERIFIED_SHA: ${{ github.sha }}
+        run: python scripts/prepare-test-bridges.py --cache-root .cache/compatibility --output java-editor-bridge/target/release-assets --source-sha
+          "$VERIFIED_SHA"
       - name: Owned isolated official REST and bridge health pressure
         env:
+          GH_TOKEN: ${{ github.token }}
           OBLP_STRESS_ALLOW_WRITES: "1"
           VERSION: ${{ matrix.lp }}
           DURATION: ${{ inputs.duration || '10' }}
           CONCURRENCY: ${{ inputs.concurrency || '4' }}
           MAX_REQUESTS: ${{ inputs.max_requests || '500' }}
-        run: >-
-          python scripts/stress-managed.py --version "$VERSION"
-          --duration "$DURATION" --concurrency "$CONCURRENCY"
-          --max-requests "$MAX_REQUESTS" --report stress-report.json
+        run: |
+          bridge_args=()
+          if [ "$VERSION" != latest ]; then
+            bridge_args=(--bridge-build java-editor-bridge/target/release-assets/bridge-build.json)
+          fi
+          python scripts/stress-managed.py --version "$VERSION" \
+            --duration "$DURATION" --concurrency "$CONCURRENCY" \
+            --max-requests "$MAX_REQUESTS" --report stress-report.json "${bridge_args[@]}"
       - name: Explain baseline limitations
         if: always()
         run: |

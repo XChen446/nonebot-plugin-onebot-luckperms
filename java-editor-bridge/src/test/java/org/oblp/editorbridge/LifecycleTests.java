@@ -29,6 +29,21 @@ public final class LifecycleTests {
         long beforeClose=System.nanoTime();blocked.close();check(TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-beforeClose)<2500,"Engine close never waits for active official apply lock");unlock.countDown();holder.join(5000);check(!holder.isAlive(),"Lock fixture reclaimed");
         AtomicInteger serverCloses=new AtomicInteger();BridgeServer server=new BridgeServer(engine(serverCloses),new BridgeServer.Config("127.0.0.1",0,"local-key",1));server.start();server.close();server.close();check(serverCloses.get()==1,"Server close idempotent");
     }
+    static void healthFailure()throws Exception{
+        ProfileTests.HealthFixture fixture=new ProfileTests.HealthFixture();fixture.running=true;
+        fixture.healthFailure=new IllegalStateException("ordinary official health failure");
+        OfficialEditorEngine official=new OfficialEditorEngine(fixture.api);
+        try{
+            check(!official.healthy(),"Ordinary API health failure remains unhealthy without escaping");
+            check(fixture.healthCalls==1&&fixture.groupQueries==0&&fixture.groupLoads==0&&fixture.sideEffects==0,"Failed health probe never loads owners/groups, mutates storage or initializes sockets");
+            var sessions=OfficialEditorEngine.class.getDeclaredField("sessions");sessions.setAccessible(true);
+            check(((java.util.Map<?,?>)sessions.get(official)).isEmpty(),"Failed health creates no editor/realtime session");
+            fixture.healthFailure=null;fixture.cachePlugin(official);
+            check(official.healthy(),"A later successful official health probe can recover");
+            official.close();check(!official.healthy(),"Cached plugin cannot make a closed engine healthy");
+            check(fixture.groupQueries==0&&fixture.groupLoads==0&&fixture.sideEffects==0,"Recovery/closed probes preserve public side-effect boundary");
+        }finally{official.close();}
+    }
     static void operationQueue()throws Exception{
         BridgeServer.WorkQueue q=new BridgeServer.WorkQueue(1,2,"oblp-test-operation");CountDownLatch started=new CountDownLatch(1),release=new CountDownLatch(1);AtomicInteger writes=new AtomicInteger();
         Future<Integer> active=q.submit(()->{started.countDown();gate(release);return writes.incrementAndGet();});gate(started);
@@ -63,5 +78,5 @@ public final class LifecycleTests {
         AtomicInteger selfClosed=new AtomicInteger();RealtimeEditor self=new RealtimeEditor(new Object(),boundary(selfClosed,true),()->{throw new IllegalStateException("socket cleanup fault");});CountDownLatch finished=new CountDownLatch(1);
         self.enqueue(()->{self.close();finished.countDown();});gate(finished);check(self.awaitClosed(5000)&&selfClosed.get()==1,"Self-close and cleanup observer faults do not leak worker");
     }
-    public static void main(String[] args)throws Exception{init();operationQueue();serverInFlight();realtime();System.out.println("PASS "+checks+" deterministic lifecycle checks (real queues/init boundaries; no public socket/storage E2E)");}
+    public static void main(String[] args)throws Exception{init();healthFailure();operationQueue();serverInFlight();realtime();System.out.println("PASS "+checks+" deterministic lifecycle checks (real queues/init boundaries; no public socket/storage E2E)");}
 }

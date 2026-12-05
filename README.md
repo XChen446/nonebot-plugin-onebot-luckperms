@@ -12,7 +12,7 @@ English: [README_EN.md](./README_EN.md)
 
 ### 插件下载并托管启动
 
-本机需要 **Java 21 或更高版本**。插件不内嵌官方Standalone或REST二进制；托管模式从官方GHCR读取固定版本制品，逐层验哈希后缓存。只使用已验证的版本，未知版本在下载前拒绝，不自动跟踪上游latest。
+本机需要 **Java 21 或更高版本**。Git、wheel 和源码包都不内嵌 Java 二进制。托管模式从官方 GHCR 读取固定版本 Standalone／REST，逐层验哈希后缓存；编辑桥从本插件版本对应的正式 GitHub Release 下载。只使用已验证的版本，未知版本在下载前拒绝，不自动跟踪上游latest。
 
 ```dotenv
 OBLP_BACKEND_MODE=managed
@@ -27,11 +27,11 @@ OBLP_JAVA_COMMAND=java
 |---|---|---|
 | `OBLP_STANDALONE_CACHE_DIR` | localstore插件缓存 | 经校验的内容寻址缓存 |
 | `OBLP_STANDALONE_DATA_DIR` | localstore插件数据下standalone | 独立运行目录，含版本标记与排他租约 |
-| `OBLP_STANDALONE_DOWNLOAD_TIMEOUT` | 120秒 | 每个制品下载及锁等待截止 |
+| `OBLP_STANDALONE_DOWNLOAD_TIMEOUT` | 240秒 | 每个制品下载及锁等待截止；为20／40／60秒退避预留时间 |
 | `OBLP_STANDALONE_STARTUP_TIMEOUT` | 60秒 | 排他租约、JVM启动和健康检查截止 |
 | `OBLP_STANDALONE_SHUTDOWN_TIMEOUT` | 10秒 | 前台关闭截止，未确认退出时保留清理观察与租约 |
 
-版本标记表示目录归属，不表示启动成功。不能自动接管已有未标记数据目录或未知扩展；换版本应使用另一个数据目录并核验迁移结果，不自动迁移生产数据库。自编匹配编辑桥作为插件资源分发，但没有打包第二个权限引擎。
+版本标记表示目录归属，不表示启动成功。不能自动接管已有未标记数据目录或未知扩展；换版本应使用另一个数据目录并核验迁移结果，不自动迁移生产数据库。编辑桥按两个精确 LP profile 单独发布为 Release 资产；运行时以固定仓库、版本标签的 GitHub HTTPS API 资产摘要与大小校验，缓存命中也重新验证。指定的本地桥存在时校验后使用，缺失时由同一获取函数下载；正式运行和测试运行使用相同逻辑。工作流为下载请求提供 `GH_TOKEN`，凭据只发给固定 GitHub API，不传给资产重定向域名或 Java。403／429 最多重试三次，依次等待20／40／60秒；服务端要求更久则遵守 `Retry-After`，但不越过总截止。此信任来源由 GitHub 和仓库维护者控制，不是独立签名或包内哈希固定；缺少正式资产或摘要时失败，不回退到内嵌文件。
 
 ### 连接外部官方后端
 
@@ -244,7 +244,7 @@ python -m pytest tests/test_official_integration.py -v
 
 LP5.5.15、5.5.93、真实上游latest与Java21/25组成六格矩阵，聚合测试必须源码、安装轮子及全部格成功。latest每次解析官方快照后实际构建/ABI/运行，未兼容可在CI失败但不会自动扩大生产清单；独立只读探测继续保留。压力定时/all按同三通道运行，只测试自有隔离REST与bridgehealth，不压测官网编辑服务。
 
-CI 使用精确哈希依赖锁，构建和 wheel 安装不二次解析依赖。完整兼容结果以对应提交的 Actions 作业为准，不以工作流配置代替实际执行。
+CI 使用精确哈希依赖锁，构建和 wheel 安装不二次解析依赖。完整兼容结果以对应提交的 Actions 作业为准，不以工作流配置代替实际执行。托管启动先严格验证桥的官方整体就绪状态，再检查 REST，避免探测尚在注册中的服务；就绪后出现的 500、鉴权失败或畸形健康响应仍立即失败。
 
 全量源码步骤直接生成收集/通过/失败/错误/跳过摘要，Java兼容阶段显示prepare、六suite＋ABI、真实运行与finalize。额外required本地集成为9项无公网门禁，完整28项公网功能套件仅低频显式/每周有预算运行；缺环境、skip、cleanup不确认都不能通过。公网限流或服务不可用会导致集成失败，不能算作通过。
 
@@ -255,14 +255,16 @@ CI 使用精确哈希依赖锁，构建和 wheel 安装不二次解析依赖。�
 在 Actions 中从可信 `master` 工作流运行 [release-and-publish](<.github/workflows/publish.yml>)，选择 `publish_target` 即可。`target_branch` 默认 `master`；`release_tag` 留空时，程序固定该分支 HEAD，沿所有提交父边寻找距离最近的合法版本标签，不按标签创建日期或版本号大小选择。不需要填写 SHA。可填写已有祖先标签作为覆盖；无标签或最近位置存在多个候选时失败。
 
 - `none`：只验证和构建，不创建 GitHub Release 或上传 PyPI；**仍会执行一次有预算的公网28项集成**。
-- `PYPI`：验证通过后上传正式 PyPI，再创建 GitHub Release。
-- `testPYPI`：上传 TestPyPI，再创建 GitHub Release。
+- `PYPI`：验证通过后发布完整 GitHub Release 桥资产，再上传正式 PyPI。
+- `testPYPI`：发布完整 GitHub Release 桥资产，再上传 TestPyPI。
 
 发现后冻结标签及其 SHA：即使目标分支 HEAD 在标签之后，也只发布标签对应的代码，不把后续未标记代码冒充该版本。整个过程不创建或移动标签。可信发布工具仍来自默认分支，与待发布源码分离。
 
-同一次运行会重新执行冻结 SHA 的七组 Python、六组 LP/Java、本地真实集成和完整公网集成。全部通过并清理成功后才构建、检查包元数据和 SHA-256。发布前再次核对标签；不创建或移动标签，不复用无关提交的 CI 绿灯。构建没有发布权限，发布任务只执行可信默认分支的校验工具与制品上传，不执行标签源码。
+同一次运行会重新执行冻结 SHA 的七组 Python、六组 LP/Java、本地真实集成和完整公网集成。无发布权限的构建与 CI 并行，检查包元数据及 SHA-256；发布仍需所有验收、清理和构建成功。发布前再次核对标签；不创建或移动标签，不复用无关提交的 CI 绿灯。构建没有发布权限，发布任务只执行可信默认分支的校验工具与制品上传，不执行标签源码。
 
-需预先配置对应 `pypi` / `testpypi` environment 和 Trusted Publisher，工作流文件名保持 `publish.yml`。PyPI 与 GitHub Release 不是原子事务；如前者成功、后者失败，先人工核查远端版本和制品，不能盲目重传同一版本或覆盖标签。
+需预先配置对应 `pypi` / `testpypi` environment 和 Trusted Publisher，工作流文件名保持 `publish.yml`。GitHub Release 先以草稿上传并校验两个桥 JAR、两个 Python 包和两份制品清单，资产完整可下载后才公开，再允许 PyPI 上传，避免安装时缺桥。发布前的 CI 使用同一源码构建并校验的桥资产，不依赖尚未发布的 Release；这些测试入口不向生产加载器开放任意本地 JAR。
+
+PyPI 与 GitHub Release 不是原子事务；如 Release 已公开、PyPI 失败，应保留可用资产并人工核查恢复，不能盲目覆盖版本或标签。
 
 ## License
 

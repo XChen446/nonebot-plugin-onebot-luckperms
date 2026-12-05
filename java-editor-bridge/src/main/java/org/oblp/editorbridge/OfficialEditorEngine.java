@@ -68,7 +68,10 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     private synchronized void ready() {if(closed)throw new BridgeError(503,"engine_closed","Bridge closed");if(plugin!=null)return;var group=await(api.getGroupManager().loadGroup("default")).orElseThrow(()->new BridgeError(503,"backend_not_ready","Official initial storage is not ready; existing default group required"));plugin=me.lucko.luckperms.common.api.implementation.ApiGroup.cast(group).getPlugin();}
     @Override public String luckPermsVersion() {return api.getPluginMetadata().getVersion();}
     @Override public String profile() {return LpProfile.ID;}
-    @Override public boolean healthy() {try{ready();return true;}catch(RuntimeException e){return false;}catch(LinkageError e){System.err.println("OBLP bridge internal linkage incompatible type="+e.getClass().getName());return false;}}
+    @Override public boolean healthy() {try{
+        if(!api.runHealthCheck().isHealthy())return false;
+        ready();return true;
+    }catch(RuntimeException e){return false;}catch(LinkageError e){System.err.println("OBLP bridge internal linkage incompatible type="+e.getClass().getName());return false;}}
     static String string(JsonObject o,String key) {if(!o.has(key)||!o.get(key).isJsonPrimitive()||!o.get(key).getAsJsonPrimitive().isString()) throw BridgeError.bad("String field required: "+key);String s=o.get(key).getAsString();if(s.isBlank()||s.length()>256) throw BridgeError.bad("Invalid string: "+key);return s;}
     static void fields(JsonObject o,String... allowed) {Set<String> a=Set.of(allowed);for(String k:o.keySet())if(!a.contains(k))throw BridgeError.bad("Unknown field: "+k);}
     static String opaque(JsonObject o,String key) {String s=string(o,key);if(!s.matches("[A-Za-z0-9]{1,128}"))throw BridgeError.bad("Invalid opaque code");return s;}

@@ -143,12 +143,34 @@ def runnable(job, ctx):
     return expression(job.get("if", "success()"), ctx, needs(job))
 
 
+def graph_outcomes(document, ctx):
+    """Propagate fixture outcomes through the actual YAML DAG, including skips.
+
+    This models only job guards/dependencies, not hosted execution or matrix work.
+    A supplied outcome cannot make a job run before its real prerequisites pass.
+    """
+    jobs = document["jobs"]
+    requested = ctx["outcomes"]
+    assert set(requested) <= set(jobs), "fixture outcome must belong to an actual job"
+    assert all(set(needs(job)) <= set(jobs) for job in jobs.values()), "unknown DAG prerequisite"
+    pending = dict(jobs)
+    outcomes = {}
+    while pending:
+        ready = [key for key, job in pending.items() if all(dep in outcomes for dep in needs(job))]
+        assert ready, "actual workflow DAG contains a cycle"
+        for key in ready:
+            job = pending.pop(key)
+            current = dict(ctx, outcomes=outcomes)
+            outcomes[key] = requested.get(key, "success") if runnable(job, current) else "skipped"
+    return outcomes
+
+
 def steps(document, role):
     return document["jobs"][roles(document)[role]]["steps"]
 
 
 def inline_steps(document, role):
-    found = [s for s in steps(document, role) if "release-gate.py --mode recheck" in s.get("run", "")]
+    found = [s for s in steps(document, role) if "release-gate.py --mode recheck" in s.get("run", "") and not 'gh release edit "$VERIFIED_TAG"' in s.get("run", "")]
     assert found, "actual trusted tag gate command must exist"
     return found
 
@@ -233,10 +255,16 @@ def test_verified_sha_flows_through_full_same_run_prerequisites():
     assert needs(jobs[ids["validate"]]) == [ids["verify"]]
     assert set(needs(jobs[ids["public"]])) >= {ids["verify"], ids["validate"]}
     assert jobs[ids["validate"]]["with"]["ref"] == verified
-    assert jobs[ids["public"]]["with"] == {"ref": verified, "scope": "full"}
-    assert set(needs(jobs[ids["build"]])) >= {ids["verify"], ids["validate"], ids["public"]}
+    assert jobs[ids["public"]]["with"]["ref"] == verified
+    assert jobs[ids["public"]]["with"]["scope"] == "full"
+    assert set(needs(jobs[ids["public"]])) == {ids[k] for k in ("verify", "validate", "build")}
+    for key in jobs[ids["build"]]["outputs"]:
+        if key.startswith("bridge_"):
+            assert jobs[ids["public"]]["with"][key] == "${{ needs." + ids["build"] + ".outputs." + key + " }}"
+    assert needs(jobs[ids["build"]]) == [ids["verify"]]
     assert set(needs(jobs[ids["publish"]])) >= {ids[k] for k in ("verify", "validate", "public", "build")}
-    assert set(needs(jobs[ids["release"]])) >= {ids[k] for k in ("verify", "build", "publish")}
+    assert set(needs(jobs[ids["release"]])) >= {ids[k] for k in ("verify", "validate", "public", "build")}
+    assert ids["release"] in needs(jobs[ids["publish"]])
     checkouts = [s for s in jobs[ids["build"]]["steps"] if s.get("uses", "").startswith("actions/checkout@")]
     assert len(checkouts) == 2
     assert checkouts[0]["with"] == {"ref": "${{ github.sha }}", "path": "trusted-tools", "persist-credentials": False}
@@ -263,14 +291,85 @@ def test_each_actual_prerequisite_non_success_blocks_downstream(role, bad):
 
 
 @pytest.mark.parametrize("target", ["none", "pypi", "testpypi"])
+def test_verified_tag_starts_readonly_build_and_ci_in_parallel(target):
+    doc = workflow()
+    ids = roles(doc)
+    jobs = doc["jobs"]
+    ctx = context(target=target, outcomes={ids["verify"]: "success"})
+    ready = {key for key, job in jobs.items() if needs(job) and runnable(job, ctx)}
+    assert ready == {ids["build"], ids["validate"]}
+    assert needs(jobs[ids["build"]]) == [ids["verify"]]
+    assert jobs[ids["build"]].get("permissions", doc["permissions"]) == {"contents": "read"}
+    assert jobs[ids["public"]]["with"]["scope"] == "full"
+
+
+@pytest.mark.parametrize("role", ["validate", "public"])
+@pytest.mark.parametrize("bad", ["failure", "cancelled", "skipped", "", "timed_out", "neutral"])
+@pytest.mark.parametrize("target", ["none", "pypi", "testpypi"])
+def test_actual_ci_non_success_does_not_block_build_but_blocks_all_writes(role, bad, target):
+    doc = workflow()
+    ids = roles(doc)
+    outcomes = graph_outcomes(doc, context(target=target, outcomes={ids[role]: bad}))
+    assert outcomes[ids["verify"]] == "success"
+    assert outcomes[ids["build"]] == "success"
+    assert outcomes[ids[role]] == bad
+    if role == "validate":
+        assert outcomes[ids["public"]] == "skipped"
+    assert outcomes[ids["publish"]] == outcomes[ids["release"]] == "skipped"
+
+
+@pytest.mark.parametrize("role", ["verify", "build", "release", "publish"])
+@pytest.mark.parametrize("bad", ["failure", "cancelled", "skipped", "", "timed_out", "neutral"])
+def test_actual_dag_propagates_verify_build_and_publisher_failures(role, bad):
+    doc = workflow()
+    ids = roles(doc)
+    outcomes = graph_outcomes(doc, context(outcomes={ids[role]: bad}))
+    assert outcomes[ids[role]] == bad
+    if role != "publish":
+        assert outcomes[ids["publish"]] == "skipped"
+    if role not in ("release", "publish"):
+        assert outcomes[ids["release"]] == "skipped"
+    if role == "verify":
+        assert all(outcomes[ids[key]] == "skipped" for key in ("validate", "public", "build", "publish"))
+    elif role == "build":
+        assert outcomes[ids["validate"]] == "success"
+        assert outcomes[ids["public"]] == "skipped"
+        assert outcomes[ids["publish"]] == "skipped"
+    else:
+        assert outcomes[ids["build"]] == outcomes[ids["public"]] == "success"
+        if role == "publish":
+            assert outcomes[ids["release"]] == "success", "PyPI failure leaves the already usable Release intact"
+
+
+def test_actual_graph_fixture_rejects_unknown_ownership_and_cycles():
+    doc = workflow()
+    ids = roles(doc)
+    with pytest.raises(AssertionError, match="actual job"):
+        graph_outcomes(doc, context(outcomes={"not-an-actual-job": "success"}))
+    unknown = copy.deepcopy(doc)
+    unknown["jobs"][ids["build"]]["needs"].append("not-an-actual-job")
+    with pytest.raises(AssertionError, match="unknown DAG prerequisite"):
+        graph_outcomes(unknown, context())
+    cycle = copy.deepcopy(doc)
+    cycle["jobs"][ids["verify"]]["needs"] = [ids["release"]]
+    with pytest.raises(AssertionError, match="cycle"):
+        graph_outcomes(cycle, context())
+    reversed_doc = dict(doc, jobs=dict(reversed(list(doc["jobs"].items()))))
+    assert graph_outcomes(reversed_doc, context()) == graph_outcomes(doc, context())
+
+
+@pytest.mark.parametrize("target", ["none", "pypi", "testpypi"])
 def test_validate_only_target_skips_only_writes_not_full_validation(target):
     doc = workflow()
     ids = roles(doc)
     outcomes = {key: "success" for key in doc["jobs"]}
+    actual = graph_outcomes(doc, context(target=target))
     for role in ("validate", "public", "build"):
         assert runnable(doc["jobs"][ids[role]], context(target=target, outcomes=outcomes))
+        assert actual[ids[role]] == "success"
     for role in ("publish", "release"):
         assert runnable(doc["jobs"][ids[role]], context(target=target, outcomes=outcomes)) is (target != "none")
+        assert actual[ids[role]] == ("skipped" if target == "none" else "success")
 
 
 def test_all_actual_actions_are_sha_pinned_and_inputs_are_env_only():
@@ -311,7 +410,7 @@ def test_fixed_current_run_artifact_id_is_only_package_transport():
     assert output == "${{ steps." + upload["id"] + ".outputs.artifact-id }}"
     for role in ("publish", "release"):
         downloads = [s for s in steps(doc, role) if "download-artifact@" in s.get("uses", "")]
-        assert len(downloads) == 1
+        assert len(downloads) == (2 if role == "release" else 1)
         options = downloads[0]["with"]
         assert options["artifact-ids"] == "${{ needs." + ids["build"] + ".outputs.artifact_id }}"
         assert options["path"] == "dist"
@@ -349,7 +448,7 @@ def test_privileged_jobs_never_checkout_install_test_build_or_execute_app_source
                         assert not name.startswith(("subprocess.", "os.system", "os.popen", "runpy."))
                         assert not name.endswith((".extractall", ".extract"))
             else:
-                assert not re.search(r"\b(?:pip|pytest|twine|build)\b|pyproject|setup\.py", script)
+                assert not re.search(r"\b(?:pip|pytest|twine|build)\b|pyproject|setup\.py", script.replace("bridge-build.json", "bridge-manifest.json"))
             if script and step.get("shell") != "python":
                 for line in script.splitlines():
                     line = line.strip()
@@ -358,10 +457,10 @@ def test_privileged_jobs_never_checkout_install_test_build_or_execute_app_source
                     if line.startswith("python "):
                         words = shlex.split(line)
                         assert words[:2] == ["python", "-I"]
-                        assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py"}
+                        assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py", "trusted-tools/scripts/verify-bridge-assets.py"}
                     else:
-                        assert role == "release" and line.startswith('gh release create "$VERIFIED_TAG"')
-                        assert "--verify-tag" in line
+                        assert role == "release" and line.startswith(('gh release create "$VERIFIED_TAG"', 'gh release edit "$VERIFIED_TAG"'))
+                        assert ("--verify-tag" in line and "--draft" in line) if line.startswith("gh release create") else line.endswith("--draft=false")
                         assert not re.search(r"--target|git\s+tag|gh\s+api|curl|wget", line)
         assert inline_steps(doc, role)
 
@@ -672,7 +771,7 @@ def exec_inline(step, label="actual-trusted-tool"):
             continue
         words = shlex.split(line)
         assert words[:2] == ["python", "-I"]
-        assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py"}
+        assert words[2] in {"trusted-tools/scripts/release-gate.py", "trusted-tools/scripts/verify-release-packages.py", "trusted-tools/scripts/verify-bridge-assets.py"}
         filename = words[2].rsplit("/", 1)[1]
         module = load_tool(filename)
         if filename == "release-gate.py":
@@ -725,6 +824,7 @@ def build_fixture(tmp_path, monkeypatch):
         assert re.fullmatch(r"[0-9a-f]{64}", value)
         monkeypatch.setenv(key.upper(), value)
         env[key.upper()] = value
+    bridge_fixture(tmp_path, monkeypatch)
     return dist, env
 
 
@@ -924,7 +1024,7 @@ def test_every_source_or_privileged_checkout_is_job_guarded(role, event, ref):
     assert not runnable(job, context(event=event, ref=ref, outcomes={key: "success" for key in doc["jobs"]}))
 
 
-@pytest.mark.parametrize("filename", ["release-gate.py", "verify-release-packages.py"])
+@pytest.mark.parametrize("filename", ["release-gate.py", "verify-release-packages.py", "verify-bridge-assets.py"])
 def test_actual_trusted_tools_have_no_project_import_or_execution(filename):
     tree = ast.parse((ROOT / "scripts" / filename).read_text(encoding="utf-8"))
     allowed = {"__future__", "argparse", "json", "os", "re", "sys", "urllib", "pathlib", "typing", "stat", "email", "gzip", "hashlib", "io", "tarfile", "zipfile"}
@@ -951,3 +1051,234 @@ def test_actual_trusted_tools_have_no_project_import_or_execution(filename):
                 assert isinstance(node.args[0], ast.List) and isinstance(node.args[0].elts[0], ast.Constant)
                 assert node.args[0].elts[0].value == "git"
             assert not name.endswith((".extractall", ".extract"))
+
+
+def bridge_fixture(tmp_path, monkeypatch):
+    root = tmp_path / 'bridge-assets'
+    root.mkdir(exist_ok=True)
+    profiles = {}
+    for version in ('5.5.15', '5.5.93'):
+        name = 'editor-bridge-lp-' + version + '.jar'
+        data = ('fixture bridge ' + version).encode()
+        (root / name).write_bytes(data)
+        profiles[version] = {'file': name, 'size': len(data), 'sha256': hashlib.sha256(data).hexdigest()}
+    manifest = {'schema': 1, 'source_sha': SHA, 'source_sha256': 'e' * 64, 'profiles': profiles}
+    (root / 'bridge-build.json').write_text(json.dumps(manifest), encoding='utf-8')
+    output = tmp_path / 'bridge-output'
+    monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    assert load_tool('verify-bridge-assets.py').main(['--mode', 'create', '--directory', str(root)]) == 0
+    outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+    for key, value in outputs.items():
+        monkeypatch.setenv(key.upper(), value)
+    return root
+
+
+def test_bridge_independent_producer_gate_positive(tmp_path, monkeypatch):
+    package_fixture(tmp_path, monkeypatch)
+    root = bridge_fixture(tmp_path, monkeypatch)
+    module = load_tool('verify-bridge-assets.py')
+    assert module.main(['--mode', 'recheck', '--directory', str(root)]) == 0
+
+
+@pytest.mark.parametrize('attack', ['manifest-bytes', 'jar-bytes', 'self-auth', 'manifest-output', 'jar-output', 'size-output', 'source-sha', 'profile-name', 'extra-field', 'extra-file', 'missing-file', 'duplicate-json', 'manifest-size', 'jar-size', 'symlink'])
+def test_bridge_gate_denies_tamper_and_self_authenticated_artifacts(tmp_path, monkeypatch, attack):
+    package_fixture(tmp_path, monkeypatch)
+    root = bridge_fixture(tmp_path, monkeypatch)
+    manifest = root / 'bridge-build.json'
+    jar = root / 'editor-bridge-lp-5.5.15.jar'
+    module = load_tool('verify-bridge-assets.py')
+    if attack == 'manifest-bytes':
+        manifest.write_bytes(manifest.read_bytes() + b' ')
+    elif attack == 'jar-bytes':
+        jar.write_bytes(jar.read_bytes() + b'x')
+    elif attack == 'self-auth':
+        jar.write_bytes(b'forged artifact')
+        data = json.loads(manifest.read_text())
+        data['profiles']['5.5.15'].update(size=jar.stat().st_size, sha256=hashlib.sha256(jar.read_bytes()).hexdigest())
+        manifest.write_text(json.dumps(data))
+        # Forging a self-consistent artifact and rebinding only its manifest is insufficient.
+        monkeypatch.setenv('BRIDGE_MANIFEST_SHA', hashlib.sha256(manifest.read_bytes()).hexdigest())
+    elif attack in ('manifest-output', 'jar-output', 'size-output'):
+        key = {'manifest-output': 'BRIDGE_MANIFEST_SHA', 'jar-output': 'BRIDGE_5_5_15_SHA', 'size-output': 'BRIDGE_5_5_15_SIZE'}[attack]
+        monkeypatch.setenv(key, '1' if attack == 'size-output' else 'f' * 64)
+    elif attack in ('source-sha', 'profile-name', 'extra-field'):
+        data = json.loads(manifest.read_text())
+        if attack == 'source-sha':
+            data['source_sha'] = OTHER
+        elif attack == 'profile-name':
+            data['profiles']['5.5.15']['file'] = '../outside.jar'
+        else:
+            data['execute'] = 'source.py'
+        manifest.write_text(json.dumps(data))
+        monkeypatch.setenv('BRIDGE_MANIFEST_SHA', hashlib.sha256(manifest.read_bytes()).hexdigest())
+    elif attack == 'extra-file':
+        (root / 'untrusted.py').write_text('raise AssertionError("never execute")')
+    elif attack == 'missing-file':
+        jar.unlink()
+    elif attack == 'duplicate-json':
+        manifest.write_bytes(b'{"schema":1,"schema":1}')
+        monkeypatch.setenv('BRIDGE_MANIFEST_SHA', hashlib.sha256(manifest.read_bytes()).hexdigest())
+    elif attack == 'manifest-size':
+        monkeypatch.setattr(module, 'MAX_METADATA', 1)
+    elif attack == 'jar-size':
+        monkeypatch.setattr(module, 'MAX_JAR', 1)
+    else:
+        target = tmp_path / 'outside'
+        target.write_bytes(jar.read_bytes())
+        jar.unlink()
+        jar.symlink_to(target)
+    with pytest.raises((RuntimeError, OSError, ValueError)):
+        module.main(['--mode', 'recheck', '--directory', str(root)])
+
+
+@pytest.mark.parametrize('member', ['nonebot_plugin_onebot_luckperms/standalone/resources/editor-bridge-lp-5.5.93.jar', 'JAVA/Bridge.JAR', 'JAVA/Bridge.class', 'nonebot_plugin_onebot_luckperms/standalone/resources/bridges.json'])
+def test_python_distributions_cannot_ship_bridge_jars(tmp_path, monkeypatch, member):
+    dist, _ = package_fixture(tmp_path, monkeypatch)
+    wheel, sdist = next(dist.glob('*.whl')), next(dist.glob('*.tar.gz'))
+    write_archives(wheel, sdist, member=member)
+    with pytest.raises(AssertionError, match='embed JAR'):
+        load_tool('verify-release-packages.py').validate_packages(list(dist.iterdir()))
+    write_archives(wheel, sdist)
+    with tarfile.open(sdist, 'w:gz') as archive:
+        metadata = b'Metadata-Version: 2.1\nName: nonebot-plugin-onebot-luckperms\nVersion: 0.2.0\n\n'
+        entry = tarfile.TarInfo('nonebot_plugin_onebot_luckperms-0.2.0/PKG-INFO')
+        entry.size = len(metadata)
+        archive.addfile(entry, io.BytesIO(metadata))
+        entry = tarfile.TarInfo('nonebot_plugin_onebot_luckperms-0.2.0/' + member)
+        entry.size = 1
+        archive.addfile(entry, io.BytesIO(b'x'))
+    with pytest.raises(AssertionError, match='embed JAR'):
+        load_tool('verify-release-packages.py').validate_packages(list(dist.iterdir()))
+
+
+def release_metadata(root, dist, *, draft):
+    assets = []
+    for index, path in enumerate(list(root.iterdir()) + list(dist.iterdir()), 1):
+        assets.append({'id': index, 'name': path.name, 'state': 'uploaded', 'size': path.stat().st_size,
+                       'digest': 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest(),
+                       'browser_download_url': 'https://github.com/' + REPO + '/releases/download/' + TAG + '/' + path.name})
+    return {'id': 10, 'tag_name': TAG, 'draft': draft, 'prerelease': False, 'assets': assets}
+
+
+@pytest.mark.parametrize('draft', [True, False])
+@pytest.mark.parametrize('attack', [None, 'missing-bridge', 'extra-asset', 'duplicate-name', 'duplicate-id', 'not-uploaded', 'missing-digest', 'wrong-digest', 'wrong-size', 'wrong-url', 'wrong-tag', 'wrong-draft', 'prerelease', 'redirect', 'origin', 'metadata-size'])
+def test_actual_release_api_requires_complete_uploaded_independent_digest_assets(tmp_path, monkeypatch, transport, draft, attack):
+    dist, _ = build_fixture(tmp_path, monkeypatch)
+    root = tmp_path / 'bridge-assets'
+    path = '/releases/tags/' + TAG
+    data = release_metadata(root, dist, draft=draft)
+    if attack == 'missing-bridge':
+        data['assets'].pop(0)
+    elif attack == 'extra-asset':
+        data['assets'].append(dict(data['assets'][0], name='unexpected.jar', id=42))
+    elif attack == 'duplicate-name':
+        data['assets'][1]['name'] = data['assets'][0]['name']
+    elif attack == 'duplicate-id':
+        data['assets'][1]['id'] = data['assets'][0]['id']
+    elif attack in ('not-uploaded', 'missing-digest', 'wrong-digest', 'wrong-size', 'wrong-url'):
+        field, value = {'not-uploaded': ('state', 'new'), 'missing-digest': ('digest', None), 'wrong-digest': ('digest', 'sha256:' + 'f' * 64), 'wrong-size': ('size', 1), 'wrong-url': ('browser_download_url', 'https://evil.invalid/asset')}[attack]
+        data['assets'][0][field] = value
+    elif attack == 'wrong-tag':
+        data['tag_name'] = 'v0.2.1'
+    elif attack == 'wrong-draft':
+        data['draft'] = not draft
+    elif attack == 'prerelease':
+        data['prerelease'] = True
+    elif attack == 'redirect':
+        transport.changes[path] = {'status': 302}
+    elif attack == 'origin':
+        transport.changes[path] = {'url': 'https://evil.invalid/metadata'}
+    elif attack == 'metadata-size':
+        transport.changes[path] = {'raw': b' ' * (CAP + 1)}
+    transport.routes[path] = data
+    args = ['--mode', 'release-draft' if draft else 'release-public', '--directory', str(root), '--package-directory', str(dist)]
+    if attack is None:
+        assert load_tool('verify-bridge-assets.py').main(args) == 0
+    else:
+        with pytest.raises((RuntimeError, ValueError)):
+            load_tool('verify-bridge-assets.py').main(args)
+    assert transport.calls == [path]
+    assert transport.responses[0].read_sizes in ([CAP + 1], [])
+
+
+def test_release_order_and_separate_bridge_transport_are_explicit():
+    doc = workflow()
+    jobs, ids = doc['jobs'], roles(doc)
+    build = jobs[ids['build']]
+    uploads = [s for s in build['steps'] if 'upload-artifact@' in s.get('uses', '')]
+    assert len(uploads) == 2
+    bridge = next(s for s in uploads if s['id'] == 'bridge_artifact')
+    assert bridge['with']['path'] == 'source/java-editor-bridge/target/release-assets/*'
+    assert build['outputs']['bridge_artifact_id'] == '${{ steps.bridge_artifact.outputs.artifact-id }}'
+    assert build['outputs']['bridge_artifact_digest'] == '${{ steps.bridge_artifact.outputs.artifact-digest }}'
+    release = jobs[ids['release']]
+    downloads = [s for s in release['steps'] if 'download-artifact@' in s.get('uses', '')]
+    assert downloads[1]['with']['artifact-ids'] == '${{ needs.build.outputs.bridge_artifact_id }}'
+    assert downloads[1]['with']['path'] == 'bridge-assets'
+    commands = [s.get('run', '') for s in release['steps']]
+    create = next(i for i, text in enumerate(commands) if text.startswith('gh release create'))
+    draft = next(i for i, text in enumerate(commands) if '--mode release-draft ' in text)
+    edit = next(i for i, text in enumerate(commands) if 'gh release edit "$VERIFIED_TAG"' in text)
+    public = next(i for i, text in enumerate(commands) if '--mode release-public ' in text)
+    assert create < draft < edit < public
+    assert commands[edit].splitlines() == ['python -I trusted-tools/scripts/release-gate.py --mode recheck', 'gh release edit "$VERIFIED_TAG" --draft=false']
+    assert 'bridge-assets/*.jar' in commands[create] and '--draft --verify-tag' in commands[create]
+    assert '--clobber' not in json.dumps(doc)
+    assert ids['release'] in needs(jobs[ids['publish']])
+
+
+@pytest.mark.parametrize('field,value', [('source_sha256', 'x' * 64), ('source_sha256', None), ('schema', True), ('source_sha', 'A' * 40), ('source_sha', SHA + '\n')])
+def test_bridge_manifest_schema_and_source_proof_are_exact(tmp_path, monkeypatch, field, value):
+    package_fixture(tmp_path, monkeypatch)
+    root = bridge_fixture(tmp_path, monkeypatch)
+    path = root / 'bridge-build.json'
+    data = json.loads(path.read_text())
+    data[field] = value
+    path.write_text(json.dumps(data))
+    monkeypatch.setenv('BRIDGE_MANIFEST_SHA', hashlib.sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(RuntimeError):
+        load_tool('verify-bridge-assets.py').main(['--mode', 'recheck', '--directory', str(root)])
+
+
+def test_bridge_gate_size_contract_matches_installed_runtime():
+    assert load_tool('verify-bridge-assets.py').MAX_JAR == 8 * 1024 * 1024
+
+
+@pytest.mark.parametrize('attack', [None, 'moved-tag', 'missing-tag', 'ref-drift', 'annotation-drift', 'default-branch', 'repository', 'api-origin', 'api-too-large'])
+def test_actual_pre_publish_draft_tag_recheck_denies_upload_window_drift(tmp_path, monkeypatch, transport, attack):
+    build_fixture(tmp_path, monkeypatch)
+    step = next(s for s in steps(workflow(), 'release') if s.get('name') == 'Publish only the complete verified draft')
+    lines = step['run'].splitlines()
+    assert lines == ['python -I trusted-tools/scripts/release-gate.py --mode recheck', 'gh release edit "$VERIFIED_TAG" --draft=false']
+    assert step['env']['EXPECTED_SHA'] == '${{ needs.verify.outputs.sha }}'
+    assert step['env']['REQUESTED_TAG'] == '${{ needs.verify.outputs.tag }}'
+    path = '/git/ref/tags/' + TAG
+    if attack == 'moved-tag':
+        transport.routes[path]['object']['sha'] = OTHER
+    elif attack == 'missing-tag':
+        del transport.routes[path]
+    elif attack == 'ref-drift':
+        original = copy.deepcopy(transport.routes[path])
+        transport.sequences[path] = [original, dict(original, object={'type': 'commit', 'sha': OTHER})]
+    elif attack == 'annotation-drift':
+        ids = transport.annotate(2)
+        path = '/git/tags/' + ids[-1]
+        original = copy.deepcopy(transport.routes[path])
+        transport.sequences[path] = [original, dict(original, object={'type': 'commit', 'sha': OTHER})]
+    elif attack == 'default-branch':
+        transport.routes['']['default_branch'] = 'main'
+    elif attack == 'repository':
+        transport.routes['']['full_name'] = 'fork/project'
+    elif attack == 'api-origin':
+        transport.changes[''] = {'url': 'https://evil.invalid/metadata'}
+    elif attack == 'api-too-large':
+        transport.changes[''] = {'raw': b' ' * (CAP + 1)}
+    gate = dict(step, run=lines[0])
+    if attack is None:
+        assert exec_inline(gate)['verified']['sha'] == SHA
+    else:
+        with pytest.raises(RuntimeError):
+            exec_inline(gate)
+    # We run only the actual data-only first command. The edit is never executed;
+    # YAML shell's failure-stop semantics prohibit it when this recheck fails.
+    assert not any(path.startswith('/releases/') for path in transport.calls)

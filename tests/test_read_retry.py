@@ -454,3 +454,102 @@ async def test_same_tick_cancel_already_failed_child_retrieves_exception(child_e
         assert unhandled == []
     finally:
         loop.set_exception_handler(previous)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"deadline_cap": True}, {"deadline_cap": 0}, {"deadline_cap": 601},
+    {"deadline_cap": float("inf")}, {"deadline_cap": float("nan")},
+    {"rate_limit_delays": [20, 40, 60]}, {"rate_limit_delays": ()},
+    {"rate_limit_delays": (20, 40)}, {"rate_limit_delays": (20, 40, 60, 80)},
+    {"rate_limit_delays": (True, 40, 60)}, {"rate_limit_delays": (20.0, 40, 60)},
+    {"rate_limit_delays": (0, 40, 60)}, {"rate_limit_delays": (-1, 40, 60)},
+    {"rate_limit_delays": (20, float("nan"), 60)}, {"rate_limit_delays": (20, 40, 601)},
+    {"jitter": []}, {"timeout": 10 ** 1000}, {"clock": lambda: float("nan")},
+])
+def test_optional_rate_limit_policy_strict_invalid(kwargs):
+    with pytest.raises(ValueError):
+        ReadRetryBudgetAsync(**kwargs)
+
+
+def test_optional_deadline_cap_does_not_change_generic_default():
+    clock = Clock()
+    assert clock.budget(timeout=600).remaining == 120
+    assert clock.budget(timeout=240, deadline_cap=600).remaining == 240
+    assert clock.budget(timeout=1000, deadline_cap=600).remaining == 600
+    assert clock.budget(timeout=240, deadline_cap=600, deadline=100).remaining == 100
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_opt_in_rate_schedule_exact_and_exhaustion(status):
+    clock = Clock()
+    budget = clock.budget(timeout=240, deadline_cap=600, rate_limit_delays=(20, 40, 60))
+    op = budget.operation()
+    for _ in range(3):
+        budget.request()
+        await op.retry(status=status)
+    budget.request()
+    with pytest.raises(ReadRetryExhausted, match="read_attempt_budget"):
+        await op.retry(status=status)
+    assert clock.sleeps == [20, 40, 60] and budget.requests == 4
+    assert budget.stats == {"requests": 4, "retries": 3, "reasons": {f"http_{status}": 3}}
+
+
+@pytest.mark.parametrize("status", [403, 429])
+async def test_opt_in_rate_retry_after_max_sequence_not_jitter(status):
+    clock = Clock()
+    budget = clock.budget(timeout=240, deadline_cap=600, rate_limit_delays=(20, 40, 60))
+    budget.rng = lambda: pytest.fail("scheduled rate limits must not use jitter")
+    op = budget.operation()
+    await op.retry(status=status, retry_after="1")
+    await op.retry(status=status, retry_after="50")
+    await op.retry(status=status, retry_after=formatdate(1700000005, usegmt=True))
+    assert clock.sleeps == [20, 50, 60]
+
+
+@pytest.mark.parametrize("status", [403, 429])
+@pytest.mark.parametrize("after", ["invalid", "nan", "-1", "", "x" * 129])
+async def test_opt_in_rate_invalid_header_no_schedule_fallback(status, after):
+    clock = Clock()
+    budget = clock.budget(timeout=240, deadline_cap=600, rate_limit_delays=(20, 40, 60))
+    with pytest.raises(ReadRetryExhausted, match="read_retry_after_invalid"):
+        await budget.operation().retry(status=status, retry_after=after)
+    assert clock.sleeps == [] and budget.retries == 0
+
+
+@pytest.mark.parametrize("timeout,after", [(20, None), (240, "240"), (240, "300")])
+async def test_opt_in_rate_wait_cannot_be_truncated(timeout, after):
+    clock = Clock()
+    budget = clock.budget(timeout=timeout, deadline_cap=600, rate_limit_delays=(20, 40, 60))
+    with pytest.raises(ReadRetryExhausted, match="read_deadline"):
+        await budget.operation().retry(status=403, retry_after=after)
+    assert not clock.sleeps and budget.retries == 0
+
+
+async def test_opt_in_rate_schedule_still_503_jitter_and_generic_403_permanent():
+    clock = Clock()
+    budget = clock.budget(timeout=240, deadline_cap=600, rate_limit_delays=(20, 40, 60))
+    await budget.operation().retry(status=503)
+    assert clock.sleeps == [1]
+    session = Session([Response(status=403)])
+    with pytest.raises(dl.ArtifactError):
+        await dl._bytes(session, "https://ghcr.io/token", budget=budget)
+    assert len(session.calls) == 1 and clock.sleeps == [1]
+
+
+async def test_opt_in_rate_cancel_drain_cleanup_error_retains_cancel():
+    entered, cleaned = asyncio.Event(), asyncio.Event()
+    async def sleep(_):
+        try:
+            entered.set()
+            await asyncio.Event().wait()
+        finally:
+            cleaned.set()
+            raise ValueError("invalid cleanup")
+    budget = ReadRetryBudgetAsync(timeout=240, deadline_cap=600,
+        rate_limit_delays=(20, 40, 60), sleep=sleep)
+    async def action(op): await op.retry(status=403)
+    caller = asyncio.create_task(budget.run(action))
+    await entered.wait()
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError): await caller
+    assert cleaned.is_set() and budget.retries == 1

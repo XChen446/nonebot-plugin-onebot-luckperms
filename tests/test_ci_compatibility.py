@@ -270,7 +270,9 @@ def test_malformed_failure_evidence_preserves_original_failure_json(tmp_path, mo
 
 def test_build_environment_utf8_is_child_only(monkeypatch):
     monkeypatch.delenv('PYTHONIOENCODING', raising=False)
+    monkeypatch.setenv('GH_TOKEN', 'fake-download-only')
     assert ci.build_environment()['PYTHONIOENCODING'] == 'utf-8'
+    assert 'GH_TOKEN' not in ci.build_environment()
     assert 'PYTHONIOENCODING' not in ci.os.environ
 
 
@@ -289,9 +291,15 @@ async def test_runtime_observation_preserves_404_404_500_and_primary_failure(tmp
     (cache / 'artifacts').mkdir()
     directory.mkdir()
     monkeypatch.setattr(ci, 'managed_helper', lambda: SimpleNamespace(bootstrap=lambda _: None))
-    monkeypatch.setattr(loader, 'load_bridge_resource', lambda _: SimpleNamespace(content=b'fixture'))
+    fresh = directory / 'fresh.jar'
+    fresh.write_bytes(b'fixture')
+    monkeypatch.setattr(loader, '_validate_jar', lambda _: None)
+    monkeypatch.setattr(ci.test_bridge_helper(), 'validate_jar', lambda _: None)
+    monkeypatch.setenv('OBLP_CI_FRESH_BRIDGE_SHA256', ci.digest(fresh))
+    monkeypatch.setenv('OBLP_CI_FRESH_BRIDGE_SIZE', str(fresh.stat().st_size))
+    monkeypatch.setenv('OBLP_CI_SOURCE_SHA256', ci.test_bridge_helper().source_sha256())
     monkeypatch.setattr(ci, 'bridge_summary', lambda _: {'sha256': 'a' * 64})
-    original_process, original_loader, original_resolver = runtime.ManagedJavaProcess, runtime.load_bridge_resource, runtime.resolve_version
+    original_process, original_loader, original_resolver = runtime.ManagedJavaProcess, runtime.ensure_bridge_resource, runtime.resolve_version
     class Child:
         pid, returncode = 123456, None
         def __init__(self):
@@ -352,11 +360,11 @@ async def test_runtime_observation_preserves_404_404_500_and_primary_failure(tmp
         monkeypatch.setattr(ci, 'close_all', fail_cleanup)
     report = {}
     with pytest.raises(runtime.ManagedStandaloneError, match='authentication/status'):
-        await ci.runtime_case('5.5.93', cache, directory, report)
+        await ci.runtime_case('5.5.93', cache, directory, report, fresh)
     assert [item['status'] for item in report['health_observations']] == [404, 404, 500]
     assert len(responses) == 3 and child.returncode is not None
     assert runtime.ManagedJavaProcess is original_process
-    assert runtime.load_bridge_resource is original_loader and runtime.resolve_version is original_resolver
+    assert runtime.ensure_bridge_resource is original_loader and runtime.resolve_version is original_resolver
     assert 'private' not in json.dumps(report) and 'opaqueSensitiveValue' not in json.dumps(report)
     assert report['stages']['STARTUP'] == 'FAIL'
     if failure == 'snapshot':
@@ -382,8 +390,88 @@ def test_worker_write_failure_does_not_mask_leaf_class(tmp_path, monkeypatch):
 
 
 def test_workflow_has_six_channels_and_always_evidence():
+    import yaml
     source = (ROOT / ".github/workflows/compatibility.yml").read_text()
-    assert "workflow_call:" in source and "max-parallel: 2" in source
-    assert "lp: ['5.5.15', '5.5.93', 'latest']" in source and "java: ['21', '25']" in source
-    assert "if: always()" in source and "test-results/" in source
-    assert "workflow_dispatch:" in source and "contents: read" in source
+    workflow = yaml.load(source, Loader=yaml.BaseLoader)
+    assert "workflow_call" in workflow["on"] and "workflow_dispatch" in workflow["on"]
+    job = workflow["jobs"]["compatibility"]
+    assert job["strategy"]["max-parallel"] == "2"
+    assert job["strategy"]["matrix"]["lp"] == ['5.5.15', '5.5.93', 'latest']
+    assert job["strategy"]["matrix"]["java"] == ['21', '25']
+    assert "always()" in source and "test-results/" in source
+    assert workflow["permissions"]["contents"] == "read"
+
+
+@pytest.mark.parametrize("local_mode", ["default", "missing_attested", "missing_proof"])
+async def test_runtime_missing_bridge_calls_same_loader_without_source_proof_fabrication(tmp_path, monkeypatch, local_mode):
+    from types import SimpleNamespace
+    from nonebot_plugin_onebot_luckperms.standalone import runtime, loader
+    cache, directory = tmp_path / "cache", tmp_path / "worker"
+    (cache / "libs").mkdir(parents=True)
+    (cache / "artifacts").mkdir()
+    directory.mkdir()
+    monkeypatch.setattr(ci, "managed_helper", lambda: SimpleNamespace(bootstrap=lambda _: None))
+    for key in ("OBLP_CI_FRESH_BRIDGE_SHA256", "OBLP_CI_FRESH_BRIDGE_SIZE", "OBLP_CI_SOURCE_SHA256"):
+        monkeypatch.delenv(key, raising=False)
+    fresh = None if local_mode == "default" else directory / "missing.jar"
+    if local_mode == "missing_attested":
+        monkeypatch.setenv("OBLP_CI_FRESH_BRIDGE_SHA256", "a" * 64)
+        monkeypatch.setenv("OBLP_CI_FRESH_BRIDGE_SIZE", "123")
+        monkeypatch.setenv("OBLP_CI_SOURCE_SHA256", ci.test_bridge_helper().source_sha256())
+    calls = []
+    async def download(selected, cache_dir, *, timeout, local):
+        calls.append(local)
+        assert selected == "5.5.93" and cache_dir == directory / "artifacts"
+        raise loader.BridgeResourceError("fake Release asset missing")
+    monkeypatch.setattr(runtime, "ensure_bridge_resource", download)
+    async def start(self):
+        await runtime.ensure_bridge_resource("5.5.93", directory / "artifacts", timeout=240)
+    async def close(self):
+        pass
+    monkeypatch.setattr(runtime.ManagedStandalone, "start", start)
+    monkeypatch.setattr(runtime.ManagedStandalone, "close", close)
+    report = {}
+    with pytest.raises(ValueError if local_mode == "missing_proof" else loader.BridgeResourceError):
+        await ci.runtime_case("5.5.93", cache, directory, report, fresh)
+    assert runtime.ensure_bridge_resource is download
+    assert "tested_bridge" not in report  # no downloaded/local bytes observed
+    if local_mode == "missing_proof":
+        assert not calls and not (directory / "managed").exists()
+    elif local_mode == "default":
+        assert calls == [None] and "expected_bridge_sha256" not in report
+        assert "no source-build attestation" in report["runtime_profile"]
+    else:
+        assert len(calls) == 1 and calls[0].path == fresh
+        assert calls[0].sha256 == "a" * 64 and calls[0].size == 123
+
+
+def test_parent_runtime_missing_source_receipt_never_invents_attestation(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(ci, "managed_helper", lambda: SimpleNamespace(cache_home=lambda: tmp_path / "home"))
+    monkeypatch.setattr(ci, "cli", lambda *a, **k: pytest.fail("unattested worker spawned"))
+    fresh = tmp_path / "missing.jar"
+    with pytest.raises(ValueError, match="Missing bounded"):
+        ci.run_runtime("5.5.93", tmp_path, tmp_path, fresh)
+    assert not fresh.with_suffix(".source.json").exists()
+
+
+async def test_existing_ci_build_filename_uses_real_loader_without_network(tmp_path, monkeypatch):
+    import hashlib
+    import io
+    import aiohttp
+    from nonebot_plugin_onebot_luckperms.standalone.loader import LocalBridge, ensure_bridge_resource
+    stream = io.BytesIO()
+    with zipfile.ZipFile(stream, "w") as jar:
+        jar.writestr("extension.json", '{"class":"org.oblp.editorbridge.EditorBridgeExtension"}')
+        for name in ("EditorBridgeExtension", "LpProfile", "BridgeServer"):
+            jar.writestr("org/oblp/editorbridge/" + name + ".class", b"\xca\xfe\xba\xbe\x00\x00\x00\x41")
+    raw = stream.getvalue()
+    fresh = tmp_path / "editor-bridge-1.0.0-lp-5.5.93.jar"
+    fresh.write_bytes(raw)
+    ci.record_bridge_build(fresh, ci.test_bridge_helper().source_sha256(), ci.digest(fresh))
+    assert json.loads(fresh.with_suffix(".source.json").read_text())["bridge_size"] == len(raw)
+    monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **k: pytest.fail("local CI bridge opened network session"))
+    resource = await ensure_bridge_resource("5.5.93", tmp_path / "cache",
+        local=LocalBridge(fresh, hashlib.sha256(raw).hexdigest(), len(raw)))
+    assert resource.content == raw and resource.filename == "editor-bridge-lp-5.5.93.jar"
+    assert not (tmp_path / "cache").exists()

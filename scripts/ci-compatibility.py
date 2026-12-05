@@ -3,9 +3,9 @@
 Preparation creates, copies and removes stopped official linux/amd64 containers;
 no image is started and no Jar preload command is executed. Docker daemon and
 pwsh/JDK must already be installed (ubuntu-24.04 hosted runners include pwsh).
-Build tests use fresh source classes. Fresh managed acceptance installs that
-validated Jar through a worker-only resource seam; a separate bundled smoke
-uses the normal resource loader. Different compiler bytecode is allowed; class
+Build tests use fresh source classes. Managed acceptance passes an attested local
+Jar to the production loader; missing bytes use its Release download and must
+match the same receipt. No missing build/source proof is invented. Different compiler bytecode is allowed; class
 cap is Java 21. Runtime owns one private JVM and always awaits its cleanup.
 """
 from __future__ import annotations
@@ -77,7 +77,8 @@ def log_text(path):
 
 
 def build_environment():
-    return dict(os.environ, JAVA_TOOL_OPTIONS='-Xmx256m -XX:ActiveProcessorCount=2',
+    return dict({k: v for k, v in os.environ.items() if k.upper() != 'GH_TOKEN'},
+                JAVA_TOOL_OPTIONS='-Xmx256m -XX:ActiveProcessorCount=2',
                 PYTHONIOENCODING='utf-8')
 
 
@@ -195,6 +196,7 @@ def bridge_summary(raw):
 
 
 def build(version, cache, output, executor=cli):
+    source_sha = test_bridge_helper().source_sha256()
     env = build_environment()
     toolchain = {name: executor([name, "-version"], env=env, timeout=10).strip()
                  for name in ("java", "javac")}
@@ -213,12 +215,20 @@ def build(version, cache, output, executor=cli):
         if (output / 'build.log').exists():
             safe_print(log_text(output / 'build.log'))
     artifact = artifacts / f'editor-bridge-1.0.0-lp-{version}.jar'
+    if test_bridge_helper().source_sha256() != source_sha:
+        raise ValueError("Bridge source changed during compilation")
     evidence = bridge_summary(artifact.read_bytes())
+    evidence["source_sha256"] = source_sha
     evidence["toolchain"] = toolchain
     shutil.copyfile(artifact, output / artifact.name)
     for name in ("test-results.txt", "official-abi-refs.txt", "production-javap.txt", "java-suites.json"):
         shutil.copyfile(artifact.parent / name, output / name)
+    record_bridge_build(output / artifact.name, source_sha, evidence["sha256"])
     return evidence
+
+
+def record_bridge_build(bridge, source_sha, bridge_sha):
+    bridge.with_suffix(".source.json").write_text(json.dumps({"source_sha256": source_sha, "bridge_sha256": bridge_sha, "bridge_size": bridge.stat().st_size}), encoding="utf-8")
 
 
 def managed_helper():
@@ -226,6 +236,10 @@ def managed_helper():
     helper = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(helper)
     return helper
+
+
+def test_bridge_helper():
+    return candidate_helper().source_module("_oblp_ci_test_bridge", "test-only-bridge.py")
 
 
 def startup_diagnostics_helper():
@@ -250,45 +264,56 @@ async def close_all(resources):
 
 
 async def runtime_case(version, cache, directory, report, fresh_bridge=None, candidate=None):
+    if not candidate:
+        versions_module().resolve_version(version)  # reject before assets/bootstrap IO
     helper = managed_helper()
     helper.bootstrap(directory)
     from nonebot_plugin_onebot_luckperms.config import OBLPConfig
     from nonebot_plugin_onebot_luckperms.standalone.runtime import ManagedStandalone, _PENDING_CLEANUP
-    from nonebot_plugin_onebot_luckperms.standalone.loader import load_bridge_resource, BridgeResource, _validate_jar
+    from nonebot_plugin_onebot_luckperms.standalone.loader import LocalBridge
     import nonebot_plugin_onebot_luckperms.standalone.runtime as runtime_module
     from nonebot_plugin_onebot_luckperms.backend import LuckPermsClient, PermissionNode, ContextSet, QueryOptions
     from nonebot_plugin_onebot_luckperms.editor.bridge import EditorBridgeClient
     original_runtime_resolver = runtime_module.resolve_version
-    original_runtime_loader = runtime_module.load_bridge_resource
-    # Production calls stay unchanged; candidate seams exist only in this worker.
+    original_runtime_loader = runtime_module.ensure_bridge_resource
+    # Missing local bytes keep the real parent expectation, never fabricate proof.
+    local = None
     if candidate:
         candidate_module = candidate_helper()
         candidate_module.validate_worker_candidate(candidate)
         candidate_spec = candidate_module.read_candidate(candidate, cache, live=True)
-        manifest_data = json.loads(Path(candidate).read_text("utf-8"))
-        if not fresh_bridge or manifest_data.get("bridge_sha256") != digest(fresh_bridge):
-            raise ValueError("Candidate fresh Jar does not match parent build attestation")
-        if candidate_spec.version != version or not fresh_bridge:
-            raise ValueError("Candidate worker requires exact verified spec and fresh bridge")
-        shipped = BridgeResource("editor-bridge-lp-" + version + ".jar", digest(fresh_bridge), fresh_bridge.read_bytes())
-        original_resolver = runtime_module.resolve_version
-        runtime_module.resolve_version = lambda selected: candidate_spec if selected == version else original_resolver(selected)
-        report["candidate_seam"] = "worker-only verified spec + fresh Jar; production resolver/health contracts unchanged"
+        attestation = json.loads(Path(candidate).read_text("utf-8"))
+        if candidate_spec.version != version:
+            raise ValueError("Candidate version does not match parent attestation")
     else:
-        shipped = load_bridge_resource(version)
-        report["bundled_bridge"] = bridge_summary(shipped.content)
+        attestation = {"bridge_sha256": os.environ.get("OBLP_CI_FRESH_BRIDGE_SHA256"),
+                       "bridge_size": int(os.environ.get("OBLP_CI_FRESH_BRIDGE_SIZE", "0")),
+                       "source_sha256": os.environ.get("OBLP_CI_SOURCE_SHA256")}
     if fresh_bridge:
-        raw = fresh_bridge.read_bytes()
-        _validate_jar(raw)
-        report["tested_bridge"] = bridge_summary(raw)
-        fresh = BridgeResource(shipped.filename, hashlib.sha256(raw).hexdigest(), raw)
-        # Controlled test resource seam ONLY: official core, REST, permission
-        # client, owned Java process and authenticated readiness remain real.
-        runtime_module.load_bridge_resource = lambda selected: fresh if selected == version else load_bridge_resource(selected)
-        report["runtime_profile"] = "fresh source bridge via worker-only validated resource seam; no production resource changes"
-    else:
-        report["tested_bridge"] = bridge_summary(shipped.content)
-        report["runtime_profile"] = "bundled bridge smoke; no public editor"
+        sha, size = attestation.get("bridge_sha256"), attestation.get("bridge_size")
+        if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or type(size) is not int or not 0 < size <= 8 * 1024 * 1024
+                or attestation.get("source_sha256") != test_bridge_helper().source_sha256()):
+            raise ValueError("Fresh Jar/source is missing valid parent build attestation")
+        fresh_bridge = test_bridge_helper().reject_links(fresh_bridge)
+        local = LocalBridge(fresh_bridge, sha, size)
+        report["expected_bridge_sha256"] = sha  # expectation, not observed bytes
+        if fresh_bridge.exists():
+            raw = test_bridge_helper().bounded_bytes(fresh_bridge, 8 * 1024 * 1024)
+            if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
+                raise ValueError("Fresh Jar does not match parent build attestation")
+            test_bridge_helper().validate_jar(raw)
+            report["tested_bridge"] = bridge_summary(raw)
+    elif candidate:
+        raise ValueError("Candidate requires an explicit parent-attested bridge path")
+    async def ensure_bridge_resource(selected, cache_dir, timeout=240):
+        if selected != version:
+            raise ValueError("CI bridge requires exact attested version")
+        resource = await original_runtime_loader(selected, cache_dir, timeout=timeout, local=local)
+        report["tested_bridge"] = bridge_summary(resource.content)
+        return resource
+    report["runtime_profile"] = ("source-attested local bridge or identical Release download via production loader"
+                                 if local else "production Release download; no source-build attestation")
     data = directory / "managed"
     (data / "data").mkdir(parents=True)
     shutil.copytree(cache / "libs", data / "data/libs")
@@ -306,6 +331,13 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
         oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=8))
     client = bridge = None
     urls = ()
+    from nonebot_plugin_onebot_luckperms.standalone import versions as live_versions
+    original_live_resolver = live_versions.resolve_version
+    if candidate:
+        live_versions.resolve_version = lambda selected: candidate_spec if selected == version else original_live_resolver(selected)
+        runtime_module.resolve_version = lambda selected: candidate_spec if selected == version else original_runtime_resolver(selected)
+        report["candidate_seam"] = "worker-only exact verified spec + fresh Jar; no production support expansion"
+    runtime_module.ensure_bridge_resource = ensure_bridge_resource
     try:
         report["stage"] = "STARTUP"
         report.setdefault("stages", {})["STARTUP"] = "RUNNING"
@@ -359,12 +391,14 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
             if not primary_failure:
                 raise
         finally:
+            live_versions.resolve_version = original_live_resolver
             runtime_module.resolve_version = original_runtime_resolver
-            runtime_module.load_bridge_resource = original_runtime_loader
+            runtime_module.ensure_bridge_resource = original_runtime_loader
             try:
                 report["startup_diagnostics"] = diagnostics.snapshot(process_evidence)
                 report["startup_diagnostics"]["stage"] = report.get("stage")
-                report["startup_diagnostics"]["tested_bridge_sha256"] = report["tested_bridge"]["sha256"]
+                if "tested_bridge" in report:
+                    report["startup_diagnostics"]["tested_bridge_sha256"] = report["tested_bridge"]["sha256"]
             except Exception as error:
                 report["startup_diagnostics"] = {"source": "JVM stream observation",
                                                  "observer_failure_class": type(error).__name__}
@@ -422,13 +456,31 @@ def worker(version, cache, result_path, fresh_bridge=None, candidate=None):
 def run_runtime(version, prepared, output, fresh_bridge=None, candidate=None):
     home = managed_helper().cache_home()
     home.mkdir(parents=True, exist_ok=True)
-    mode = "fresh-runtime" if fresh_bridge else "bundled-runtime"
+    attestation = None
+    if fresh_bridge:
+        fresh_bridge = test_bridge_helper().reject_links(fresh_bridge)
+        receipt_path = Path(candidate) if candidate else fresh_bridge.with_suffix(".source.json")
+        attestation = json.loads(test_bridge_helper().bounded_bytes(receipt_path, 65536))
+        sha, size = attestation.get("bridge_sha256"), attestation.get("bridge_size")
+        if (not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha)
+                or type(size) is not int or not 0 < size <= 8 * 1024 * 1024
+                or attestation.get("source_sha256") != test_bridge_helper().source_sha256()):
+            raise ValueError("Fresh build source receipt missing or changed")
+        if fresh_bridge.exists() and (fresh_bridge.stat().st_size != size or digest(fresh_bridge) != sha):
+            raise ValueError("Fresh build bytes do not match source receipt")
+    elif candidate:
+        raise ValueError("Candidate requires explicit fresh bridge path")
+    mode = "fresh-runtime"
     with tempfile.TemporaryDirectory(prefix="ci-runtime-", dir=home) as directory:
         token = uuid4().hex
         (Path(directory) / ".ci-runtime-owner").write_text(token, encoding="ascii")
         env = managed_helper().child_environment(Path(directory))
         env["OBLP_CI_WORKER_TOKEN"] = token
         env["OBLP_CI_WORKER_ROOT"] = str(Path(directory).resolve())
+        if attestation is not None:
+            env["OBLP_CI_FRESH_BRIDGE_SHA256"] = attestation["bridge_sha256"]
+            env["OBLP_CI_FRESH_BRIDGE_SIZE"] = str(attestation["bridge_size"])
+            env["OBLP_CI_SOURCE_SHA256"] = attestation["source_sha256"]
         env["JAVA_TOOL_OPTIONS"] = "-Xmx256m -XX:ActiveProcessorCount=2"
         env['PYTHONIOENCODING'] = 'utf-8'
         result_path = output / (mode + ".json")
@@ -449,7 +501,7 @@ def run_runtime(version, prepared, output, fresh_bridge=None, candidate=None):
 
 
 SUITES = ('BridgeTests', 'RealtimeSafetyTests', 'ProfileTests', 'AbiLinkageTests', 'LifecycleTests', 'StorageOutcomeTests')
-PHASES = ('prepare', 'build', 'runtimefresh', 'runtimebundled', 'finalize')
+PHASES = ('prepare', 'build', 'runtimefresh', 'finalize')
 
 
 def suite_summary(output):
@@ -488,7 +540,7 @@ def tree_hashes(root):
 def source_hashes():
     return {'src': tree_hashes(ROOT / 'java-editor-bridge/src'),
             'build': digest(ROOT / 'java-editor-bridge/build.ps1'),
-            'orchestrators': {name: digest(ROOT / 'scripts' / name) for name in ('ci-compatibility.py', 'ci-candidate.py', 'startup-diagnostics.py')}}
+            'orchestrators': {name: digest(ROOT / 'scripts' / name) for name in ('ci-compatibility.py', 'ci-candidate.py', 'startup-diagnostics.py', 'test-only-bridge.py')}}
 
 
 def save_state(output, state):
@@ -582,7 +634,7 @@ def phase_main(args):
             version = report['version']
             if report['status'] == 'FAIL' or args.phase in state['completed']:
                 raise ValueError('Failed or already executed phase cannot replay')
-            prerequisites = {'build': 'prepare', 'runtimefresh': 'build', 'runtimebundled': 'runtimefresh', 'finalize': 'runtimefresh'}
+            prerequisites = {'build': 'prepare', 'runtimefresh': 'build', 'finalize': 'runtimefresh'}
             if prerequisites[args.phase] not in state['completed']:
                 raise ValueError('Missing required prior phase')
             if args.phase == 'build':
@@ -610,35 +662,25 @@ def phase_main(args):
                 state['inputs'] = tree_hashes(prepared)  # candidate gains fresh bridge attestation
                 names = [f'editor-bridge-1.0.0-lp-{version}.jar', 'java-suites.json', 'test-results.txt', 'official-abi-refs.txt', 'production-javap.txt']
                 state['outputs'] = {name: digest(attempt / name) for name in names}
-            elif args.phase in ('runtimefresh', 'runtimebundled'):
+            elif args.phase == 'runtimefresh':
                 report['stage'] = 'STARTUP'
-                if args.phase == 'runtimebundled' and channel == 'latest':
-                    report['bundled_smoke'] = {'status': 'NOT_APPLICABLE', 'reason': 'CI-only candidate is not an approved packaged profile'}
-                else:
-                    fresh = attempt / f'editor-bridge-1.0.0-lp-{version}.jar' if args.phase == 'runtimefresh' else None
-                    manifest = prepared / 'candidate.json' if channel == 'latest' else None
-                    result = run_runtime(version, prepared, attempt, fresh, candidate=manifest)
-                    require_runtime(result, report['build']['sha256'] if fresh else None)
-                    report['runtime' if fresh else 'bundled_smoke'] = result
-                    name = 'fresh-runtime.json' if fresh else 'bundled-runtime.json'
-                    raw_result = json.loads((attempt / name).read_text('utf-8'))
-                    if raw_result != result:
-                        raise ValueError('Runtime raw result differs from returned evidence')
-                    state['outputs'][name] = digest(attempt / name)
-                    if fresh:
-                        report['stages'].update(result['stages'])
+                fresh = attempt / f'editor-bridge-1.0.0-lp-{version}.jar'
+                manifest = prepared / 'candidate.json' if channel == 'latest' else None
+                result = run_runtime(version, prepared, attempt, fresh, candidate=manifest)
+                require_runtime(result, report['build']['sha256'])
+                report['runtime'] = result
+                name = 'fresh-runtime.json'
+                if json.loads((attempt / name).read_text('utf-8')) != result:
+                    raise ValueError('Runtime raw result differs from returned evidence')
+                state['outputs'][name] = digest(attempt / name)
+                report['stages'].update(result['stages'])
             elif args.phase == 'finalize':
                 required = {'prepare', 'build', 'runtimefresh'}
-                if channel != 'latest':
-                    required.add('runtimebundled')
                 if not required.issubset(state['completed']) or any(report['stages'][s] != 'PASS' for s in candidate_helper().STAGES):
                     raise ValueError('Required phases did not all pass')
                 suite_summary(attempt)
                 require_runtime(report['runtime'], report['build']['sha256'])
-                if channel != 'latest':
-                    require_runtime(report['bundled_smoke'])
-                else:
-                    report.setdefault('bundled_smoke', {'status': 'NOT_APPLICABLE', 'reason': 'CI-only candidate is not an approved packaged profile'})
+                report['release_resources'] = 'not embedded; published production downloads are independently unit-tested, not claimed by this run'
                 report['status'] = 'PASS'
             state['completed'].append(args.phase)
         save_state(output, state)
@@ -727,10 +769,8 @@ def main(argv=None):
             report["runtime"] = run_runtime(version, prepared, output, output / f"editor-bridge-1.0.0-lp-{version}.jar")
             require_runtime(report['runtime'], report['build']['sha256'])
             report["stages"].update(report["runtime"].get("stages", {}))
-            report["bundled_smoke"] = run_runtime(version, prepared, output)
-            require_runtime(report['bundled_smoke'])
             assert report["runtime"]["tested_bridge"]["sha256"] == report["build"]["sha256"]
-            report["resource_comparison"] = "fresh source Jar actually run + independent bundled smoke; no semantic equivalence inferred from entries/hashes"
+            report["resource_comparison"] = "fresh source Jar actually run; no embedded assets; production published download tests independent"
         report['status'] = 'INCOMPLETE' if args.prepare_only else 'PASS'
         if not args.prepare_only and any(report['stages'][s] != 'PASS' for s in candidate_helper().STAGES):
             raise ValueError('Required stages did not all pass')

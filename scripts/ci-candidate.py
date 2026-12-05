@@ -201,6 +201,8 @@ def read_candidate(path, cache, *, live=False):
     if (spec.version != snap.version or spec.standalone.repository != "luckperms/luckperms"
             or spec.standalone.index_digest != snap.index_digest or spec.standalone.manifest_digest != snap.manifest_digest
             or spec.standalone.layer_digest != snap.layer_digest
+            or spec.standalone.compressed_size != snap.compressed_size
+            or spec.standalone.member != "opt/luckperms/luckperms-standalone.jar"
             or spec.rest != v.resolve_version("5.5.93").rest):
         raise ValueError("Candidate snapshot/pin mismatch")
     for pin in (spec.standalone, spec.rest):
@@ -248,6 +250,7 @@ def build_candidate(cache, output, version=None, executor=None):
     cache, output = Path(cache), Path(output)
     version = version or read_candidate(cache / "candidate.json", cache).version
     executor = executor or c.cli
+    source_sha = c.test_bridge_helper().source_sha256()
     env = c.build_environment()
     toolchain = {name: executor([name, "-version"], env=env, timeout=10).strip() for name in ("java", "javac")}
     with tempfile.TemporaryDirectory(prefix="ci-source-", dir=output) as directory:
@@ -273,6 +276,8 @@ def build_candidate(cache, output, version=None, executor=None):
         shutil.copyfile(jar, fresh)
         for name in ("test-results.txt", "official-abi-refs.txt", "production-javap.txt", "java-suites.json"):
             shutil.copyfile(artifacts / name, output / name)
+    if c.test_bridge_helper().source_sha256() != source_sha:
+        raise ValueError("Candidate source changed during compilation")
     evidence = c.bridge_summary(fresh.read_bytes())
     evidence.update(toolchain=toolchain, profile="lp-" + version,
         source_policy="isolated allowlisted Java sources; latest 3-param constructor template; exact actual version guard; no fallback")
@@ -280,6 +285,8 @@ def build_candidate(cache, output, version=None, executor=None):
     if manifest_path.exists():
         manifest = json.loads(manifest_path.read_text("utf-8"))
         manifest["bridge_sha256"] = evidence["sha256"]
+        manifest["bridge_size"] = fresh.stat().st_size
+        manifest["source_sha256"] = source_sha
         manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return fresh, evidence
 
@@ -324,22 +331,37 @@ def activate_candidate(manifest, prepared, fresh_bridge):
     validate_worker_candidate(manifest)
     spec = read_candidate(manifest, prepared, live=True)
     from nonebot_plugin_onebot_luckperms.standalone import runtime
-    from nonebot_plugin_onebot_luckperms.standalone.loader import BridgeResource, _validate_jar
-    raw = Path(fresh_bridge).read_bytes()
-    if len(raw) > 8 * 1024 * 1024:
-        raise ValueError("Candidate bridge exceeds bound")
-    _validate_jar(raw)
+    from nonebot_plugin_onebot_luckperms.standalone.loader import LocalBridge
+    from nonebot_plugin_onebot_luckperms.standalone import versions
+    helper = compatibility().test_bridge_helper()
+    path = helper.reject_links(fresh_bridge)
     manifest_data = upstream().object_json(Path(manifest).read_bytes())
-    if manifest_data.get("bridge_sha256") != hashlib.sha256(raw).hexdigest():
+    sha, size = manifest_data.get("bridge_sha256"), manifest_data.get("bridge_size")
+    if (not isinstance(sha, str) or len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha)
+            or type(size) is not int or not 0 < size <= 8 * 1024 * 1024
+            or manifest_data.get("source_sha256") != helper.source_sha256()):
         raise ValueError("Fresh candidate Jar is not parent-attested build")
-    resource = BridgeResource("editor-bridge-lp-" + spec.version + ".jar", compatibility().digest(Path(fresh_bridge)), raw)
-    resolver, loader = runtime.resolve_version, runtime.load_bridge_resource
+    if path.exists():
+        raw = helper.bounded_bytes(path, 8 * 1024 * 1024)
+        if len(raw) != size or hashlib.sha256(raw).hexdigest() != sha:
+            raise ValueError("Fresh candidate Jar does not match parent-attested build")
+        helper.validate_jar(raw)
+    local = LocalBridge(path, sha, size)
+    resolver, loader = runtime.resolve_version, runtime.ensure_bridge_resource
+    version_resolver = versions.resolve_version
+    # Only this marked CI exact candidate is approved here, never production pins.
+    versions.resolve_version = lambda selected: spec if selected == spec.version else version_resolver(selected)
     runtime.resolve_version = lambda selected: spec if selected == spec.version else resolver(selected)
-    runtime.load_bridge_resource = lambda selected: resource if selected == spec.version else loader(selected)
+    async def ensure_bridge_resource(selected, cache_dir, timeout=240):
+        if selected != spec.version:
+            raise ValueError("Candidate bridge requires exact attested version")
+        return await loader(selected, cache_dir, timeout=timeout, local=local)
+    runtime.ensure_bridge_resource = ensure_bridge_resource
     try:
         yield spec
     finally:
-        runtime.resolve_version, runtime.load_bridge_resource = resolver, loader
+        versions.resolve_version = version_resolver
+        runtime.resolve_version, runtime.ensure_bridge_resource = resolver, loader
 
 
 async def candidate_health(client, version):

@@ -36,7 +36,7 @@ def rig(monkeypatch, tmp_path):
     calls = []
     owners = []
     monkeypatch.setattr(runtime, "resolve_version", lambda version: spec if version == "5.5.93" else (_ for _ in ()).throw(ValueError("unsupported")))
-    monkeypatch.setattr(runtime, "load_bridge_resource", lambda version: bridge)
+    monkeypatch.setattr(runtime, "ensure_bridge_resource", AsyncMock(return_value=bridge))
     java = AsyncMock(return_value=21)
     monkeypatch.setattr(runtime, "check_java_version", java)
 
@@ -79,9 +79,9 @@ async def ready(self, version):
 def health_http(rig, monkeypatch):
     """Fake HTTP only, not an official permission engine or JVM integration.
 
-    Regression source: parent-reported real fresh OwnedJVM matrix diagnosis,
-    authenticated REST GET /health returned 404 during route initialization.
-    The response sequence below makes that startup window deterministic.
+    Models the known official REST registration window, not proof that this
+    window caused a particular CI failure. Bridge health gates all REST probes;
+    response sequences keep startup retries and fatal statuses deterministic.
     """
     replies = {"rest": [], "bridge": []}
     requests = []
@@ -137,6 +137,74 @@ def health_http(rig, monkeypatch):
                            rest=rest, bridge=bridge, session=Session)
 
 
+@pytest.fixture
+async def health_registration(rig, monkeypatch):
+    """Controlled local HTTP model; not an official JVM/CI-root-cause proof."""
+    official_ready, bridge_unready_polled = asyncio.Event(), asyncio.Event()
+    requests, runners = [], []
+    original = runtime.ManagedStandalone._wait_ready
+
+    async def local_health(self, version):
+        async def bridge(request):
+            assert request.headers["Authorization"] == "Bearer " + self._bridge_key
+            healthy = official_ready.is_set()
+            requests.append(("bridge", healthy))
+            if requests.count(("bridge", False)) >= 2:
+                bridge_unready_polled.set()
+            return web.json_response({"healthy": healthy, "version": "2", "mode": "trust_realtime",
+                                      "luckPermsVersion": version, "profile": "lp-" + version})
+
+        async def rest(request):
+            assert request.headers["Authorization"] == "Bearer " + self._rest_key
+            # A probe before official initialization would hit the unsafe logger/
+            # route registration window and return 500, not a retryable response.
+            status = 200 if official_ready.is_set() else 500
+            requests.append(("rest", status))
+            return (web.json_response({"healthy": True, "details": {}}) if status == 200
+                    else web.Response(status=500))
+
+        for name, handler in (("_rest_url", rest), ("_bridge_url", bridge)):
+            app = web.Application()
+            app.router.add_get("/health", handler)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            runners.append(runner)
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            setattr(self, name, "http://127.0.0.1:" + str(site._server.sockets[0].getsockname()[1]))
+        await original(self, version)
+
+    monkeypatch.setattr(runtime.ManagedStandalone, "_wait_ready", local_health)
+    try:
+        yield SimpleNamespace(official_ready=official_ready, bridge_unready_polled=bridge_unready_polled,
+                              requests=requests)
+    finally:
+        for runner in runners:
+            await runner.cleanup()
+
+
+async def test_bridge_running_barrier_prevents_unsafe_rest_registration_probe(rig, health_registration):
+    task = asyncio.create_task(rig.owner.start())
+    try:
+        await asyncio.wait_for(health_registration.bridge_unready_polled.wait(), 0.8)
+        assert not task.done()
+        assert all(endpoint == "bridge" and healthy is False
+                   for endpoint, healthy in health_registration.requests)
+        assert not health_registration.official_ready.is_set()
+        health_registration.official_ready.set()
+        await task
+        assert rig.owner.state == "ready"
+        assert health_registration.requests[-2:] == [("bridge", True), ("rest", 200)]
+        assert sum(endpoint == "rest" for endpoint, _ in health_registration.requests) == 1
+    finally:
+        if not task.done():
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        await rig.owner.close()
+    assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
+
+
 def test_ctor_has_no_io_or_secrets(rig):
     assert not rig.owner.data_dir.exists()
     assert not rig.owner.cache_dir.exists()
@@ -165,6 +233,8 @@ async def test_valid_unhealthy_body_still_polls(rig, health_http, endpoint):
     health_http.replies[endpoint] = [(200, {**body, "healthy": False}), (200, body)]
     await rig.owner.start()
     assert rig.owner.state == "ready" and health_http.requests.count(endpoint) == 2
+    if endpoint == "bridge":
+        assert health_http.requests == ["bridge", "bridge", "rest"]
     await rig.owner.close()
 
 
@@ -174,30 +244,95 @@ async def test_non_transient_status_fails_without_retry(rig, health_http, endpoi
     health_http.replies[endpoint] = [(status, b"untrusted response")]
     with pytest.raises(runtime.ManagedStandaloneError, match="authentication/status"):
         await rig.owner.start()
+    assert health_http.requests == (["bridge", "rest"] if endpoint == "rest" else ["bridge"])
     assert health_http.requests.count(endpoint) == 1
     assert rig.owner.state == "failed"
-    assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
+    assert rig.owners[0].state == "closed" and rig.owners[0].closed == 1
+    assert rig.owner._lease.file is None
 
 
 @pytest.mark.parametrize("body", [b"not json", [], {"healthy": "yes", "details": {}},
                                   {"healthy": True, "details": []}])
-async def test_malformed_rest_is_not_masked_by_bridge_not_ready(rig, health_http, body):
+async def test_malformed_rest_after_bridge_ready_fails_without_retry(rig, health_http, body):
     health_http.replies["rest"] = [(200, body)]
-    health_http.replies["bridge"] = [(503, b"initializing")]
     with pytest.raises(runtime.ManagedStandaloneError, match="Malformed"):
         await rig.owner.start()
-    assert health_http.requests == ["rest"]
+    assert health_http.requests == ["bridge", "rest"]
     assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
 
 
+@pytest.mark.parametrize("healthy", [True, False])
 @pytest.mark.parametrize("changes", [{"healthy": "yes"}, {"version": "3"},
                                     {"mode": "other"}, {"luckPermsVersion": "5.5.15"},
                                     {"profile": "lp-5.5.15"}, {"profile": None}])
-async def test_bridge_profile_malformed_fails_without_retry(rig, health_http, changes):
-    health_http.replies["bridge"] = [(200, {**health_http.bridge, **changes})]
+async def test_bridge_profile_malformed_fails_without_retry(rig, health_http, changes, healthy):
+    health_http.replies["bridge"] = [(200, {**health_http.bridge, "healthy": healthy, **changes})]
     with pytest.raises(runtime.ManagedStandaloneError, match="version/profile mismatch"):
         await rig.owner.start()
-    assert health_http.requests == ["rest", "bridge"]
+    assert health_http.requests == ["bridge"]
+    assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
+
+
+@pytest.mark.parametrize("body", [b"not json", [], {}, {"healthy": None}, {"healthy": 0},
+                                   {"healthy": 1}, {"healthy": "false"},
+                                   {"healthy": False, "version": 2},
+                                   {"healthy": False, "mode": None},
+                                   {"healthy": False, "luckPermsVersion": None},
+                                   {"healthy": False, "profile": []}])
+async def test_bridge_schema_invalid_is_fatal_before_rest(rig, health_http, body):
+    # Missing healthy must not default to not-ready; false never masks a bad
+    # version/mode/profile or a non-boolean schema field.
+    value = {**health_http.bridge, **body} if isinstance(body, dict) and body else body
+    health_http.replies["bridge"] = [(200, value)]
+    with pytest.raises(runtime.ManagedStandaloneError):
+        await rig.owner.start()
+    assert health_http.requests == ["bridge"]
+    assert rig.owners[0].state == "closed" and rig.owners[0].closed == 1
+    assert rig.owner._lease.file is None
+
+
+async def test_bridge_unhealthy_uses_existing_budget_without_rest(rig, health_http, monkeypatch):
+    rig.owner.config.oblp_standalone_startup_timeout = 0.12
+    health_http.replies["bridge"] = [(200, {**health_http.bridge, "healthy": False})]
+    health_http.replies["rest"] = [(500, b"unsafe registration window")]
+    budgets = []
+    original_wait_for = runtime.asyncio.wait_for
+    async def observed_wait_for(awaitable, timeout):
+        budgets.append(timeout)
+        return await original_wait_for(awaitable, timeout)
+    monkeypatch.setattr(runtime.asyncio, "wait_for", observed_wait_for)
+    with pytest.raises(asyncio.TimeoutError):
+        await rig.owner.start()
+    assert budgets == [0.12, 0.12]
+    assert len(health_http.requests) >= 2 and set(health_http.requests) == {"bridge"}
+    assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
+    assert rig.owner._rest_key is None and rig.owner._bridge_key is None
+
+
+@pytest.mark.parametrize("phase", ["before_bridge", "bridge", "rest", "bridge_not_ready", "rest_not_ready"])
+async def test_owned_exit_at_readiness_boundaries_is_fatal(rig, health_http, monkeypatch, phase):
+    original_start = runtime.ManagedJavaProcess.start
+    original_health = runtime.ManagedStandalone._health
+    async def start(self, *args, **kwargs):
+        await original_start(self, *args, **kwargs)
+        if phase == "before_bridge":
+            self.alive = False
+        return self
+    async def health(self, session, url, key):
+        endpoint = "bridge" if url == self._bridge_url else "rest"
+        if phase == endpoint + "_not_ready":
+            self._process.alive = False
+            health_http.replies[endpoint] = [(404, b"initializing")]
+        result = await original_health(self, session, url, key)
+        if phase == endpoint:
+            self._process.alive = False
+        return result
+    monkeypatch.setattr(runtime.ManagedJavaProcess, "start", start)
+    monkeypatch.setattr(runtime.ManagedStandalone, "_health", health)
+    with pytest.raises(runtime.ManagedStandaloneError, match="Owned Standalone exited"):
+        await rig.owner.start()
+    expected = [] if phase == "before_bridge" else (["bridge", "rest"] if phase.startswith("rest") else ["bridge"])
+    assert health_http.requests == expected
     assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
 
 
@@ -280,7 +415,7 @@ async def test_spawn_and_not_ready_share_deadline(rig, health_http, monkeypatch)
     with pytest.raises(asyncio.TimeoutError):
         await rig.owner.start()
     # A separate readiness budget would allow the second (ready) response.
-    assert health_http.requests == ["rest"]
+    assert health_http.requests == ["bridge", "rest"]
     assert rig.owners[0].state == "closed" and rig.owner._lease.file is None
 
 
@@ -348,7 +483,7 @@ async def test_unsupported_before_io(rig):
 
 
 async def test_missing_bridge_before_java_download(rig, monkeypatch):
-    monkeypatch.setattr(runtime, "load_bridge_resource", lambda v: (_ for _ in ()).throw(loader.BridgeResourceError("missing")))
+    monkeypatch.setattr(runtime, "ensure_bridge_resource", AsyncMock(side_effect=loader.BridgeResourceError("missing")))
     with pytest.raises(loader.BridgeResourceError):
         await rig.owner.start()
     assert not rig.java.called and not rig.calls
@@ -658,31 +793,39 @@ async def test_failure_cleanup_does_not_replace_original(rig, monkeypatch):
     assert rig.owner._lease.file is None
 
 
-def test_resource_manifest_and_zip_integrity(tmp_path, monkeypatch):
-    resources = tmp_path / "resources"
-    resources.mkdir()
+def test_release_asset_metadata_binds_exact_file_digest_and_size():
     raw = jar_bytes()
     filename = "editor-bridge-lp-5.5.93.jar"
-    target = resources / filename
-    target.write_bytes(raw)
-    manifest = resources / "bridges.json"
-    manifest.write_text(json.dumps({"schema": 1, "profiles": {"5.5.93": {"file": filename, "sha256": hashlib.sha256(raw).hexdigest()}}}))
-    monkeypatch.setattr(loader.resources, "files", lambda package: tmp_path)
-    assert loader.load_bridge_resource("5.5.93").content == raw
-    target.write_bytes(raw + b"corruption")
+    digest = hashlib.sha256(raw).hexdigest()
+    asset = {"name": filename, "state": "uploaded", "id": 1, "size": len(raw),
+             "digest": "sha256:" + digest,
+             "url": loader._API + "/releases/assets/1",
+             "browser_download_url": "https://github.com/" + loader._REPO + "/releases/download/v0.2.0/" + filename}
+    release = {"tag_name": "v0.2.0", "draft": False, "prerelease": False, "assets": [asset]}
+    assert loader._asset(json.dumps(release).encode(), "v0.2.0", filename)[:2] == (digest, len(raw))
     with pytest.raises(loader.BridgeResourceError):
-        loader.load_bridge_resource("5.5.93")
+        loader._asset(json.dumps(release).encode(), "v0.2.0", "editor-bridge-lp-5.5.15.jar")
+    asset["digest"] = None
     with pytest.raises(loader.BridgeResourceError):
-        loader.load_bridge_resource("5.5.15")
+        loader._asset(json.dumps(release).encode(), "v0.2.0", filename)
 
 
-def test_actual_packaged_bridges_pass_integrity():
-    for version in ("5.5.15", "5.5.93"):
-        bridge = loader.load_bridge_resource(version)
-        assert hashlib.sha256(bridge.content).hexdigest() == bridge.sha256
+def test_embedded_bridge_reader_is_not_a_runtime_fallback():
+    assert not hasattr(loader, "load_bridge_resource")
+    assert callable(loader.ensure_bridge_resource)
 
 
 @pytest.mark.parametrize("extra", ["net/luckperms/api/LuckPerms.class", "me/lucko/luckperms/Main.class", "luckperms-standalone.jarinjar", "../escape", "nested.jar"])
 def test_bridge_cannot_bundle_engine_or_unsafe_entries(extra):
     with pytest.raises(loader.BridgeResourceError):
         loader._validate_jar(jar_bytes(extra))
+
+
+async def test_download_credentials_are_not_inherited_by_java(rig, health_http, monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "fixture-download-token")
+    monkeypatch.setenv("GITHUB_TOKEN", "fixture-other-token")
+    await rig.owner.start()
+    version_env = rig.java.call_args.kwargs["env"]
+    assert "GH_TOKEN" not in version_env and "GITHUB_TOKEN" not in version_env
+    assert "GH_TOKEN" not in rig.owners[0].env and "GITHUB_TOKEN" not in rig.owners[0].env
+    await rig.owner.close()

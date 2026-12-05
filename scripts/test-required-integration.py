@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import ExitStack
 import importlib.util
 import json
 import os
@@ -115,8 +116,8 @@ def cooldown_helper():
     return module
 
 
-def child_environment(directory, public_scope=None):
-    env = helper().child_environment(directory)
+def child_environment(directory, public_scope=None, *, bridge_env=None):
+    env = helper().child_environment(directory, bridge_env=bridge_env)
     env.update({flag: "1" for flag in FLAGS})
     env.update(OBLP_REQUIRE_REAL_TESTS="1", JAVA_TOOL_OPTIONS="-Xmx256m -XX:ActiveProcessorCount=2")
     # Only a validated parent-owned scope is inherited; warm cache/lib env remains
@@ -301,11 +302,13 @@ async def phase(directory, kind, nodes, collect=False):
     evidence = {}
     current_stage = "provision"
     original_ports = None
+    bridge_context = ExitStack()
     try:
         if kind != "managed" and not collect:
             from nonebot_plugin_onebot_luckperms.config import OBLPConfig
             from nonebot_plugin_onebot_luckperms.standalone import runtime
             from nonebot_plugin_onebot_luckperms.backend import LuckPermsClient
+            bridge_context.enter_context(h.bridge_helper().activate(VERSION))
             original_ports = runtime._ports
             runtime._ports = fixed_ports  # test owner only; restored after all cleanup
             # Exact official ConfigKeys environment names. Other calculation
@@ -431,11 +434,14 @@ async def phase(directory, kind, nodes, collect=False):
             elif cleanup_errors and primary is None:
                 raise RuntimeError("Owned cleanup unconfirmed")
         finally:
-            if original_ports is not None:
-                runtime._ports = original_ports
+            try:
+                if original_ports is not None:
+                    runtime._ports = original_ports
+            finally:
+                bridge_context.close()
 
 
-async def execute(scope, budget, collect=False):
+async def execute(scope, budget, collect=False, bridge_env=None):
     phases, reservation = plan(scope, budget)
     report = {"status": "NOT_RUN", "scope": "LOCAL_E2E" if scope == "local" else
               "FULL_EDITOR_E2E" if scope == "full" else scope.upper(),
@@ -461,7 +467,7 @@ async def execute(scope, budget, collect=False):
                 return False
     with PrivateDirectory(prefix="required-integration-", dir=home) as name:
         directory = Path(name).resolve()
-        env = child_environment(directory, public_scope)
+        env = child_environment(directory, public_scope, bridge_env=bridge_env or {})
         # Parent bootstrap is isolated too; never adopt application env/driver.
         os.environ.clear()
         os.environ.update(env)
@@ -501,10 +507,13 @@ def main():
     parser.add_argument("--public-budget", type=int, default=MAX_PUBLIC_BUDGET)
     parser.add_argument("--report", type=Path, default=Path("required-integration-report.json"))
     parser.add_argument("--collect-only", action="store_true")
+    parser.add_argument("--bridge-build", type=Path, help="Explicit checked source bridge-build.json; never package or production loader config")
     parser.add_argument("--pytest-worker", help=argparse.SUPPRESS)
     parser.add_argument("--worker", choices=("unknown", "lifecycle", "editor"), help=argparse.SUPPRESS)
     args = parser.parse_args()
     sys.path.insert(0, str(ROOT))
+    if (args.pytest_worker or args.worker) and args.bridge_build:
+        raise ValueError("Workers only accept marked parent bridge transfer")
     if args.pytest_worker:
         return pytest_worker(json.loads(args.pytest_worker), args.collect_only)
     if args.worker:
@@ -522,7 +531,8 @@ def main():
         plan(args.scope, args.public_budget)  # budget check before any runtime IO
         if not args.collect_only:
             authorize(args.scope)
-        result = asyncio.run(execute(args.scope, args.public_budget, args.collect_only))
+        bridge_env = helper().bridge_helper().environment(args.bridge_build) if args.bridge_build and not args.collect_only else {}
+        result = asyncio.run(execute(args.scope, args.public_budget, args.collect_only, bridge_env))
     except asyncio.CancelledError:
         raise
     except BaseException as error:

@@ -27,9 +27,11 @@ def test_defaults_and_child_env(monkeypatch, tmp_path):
     monkeypatch.setenv("JAVA_TOOL_OPTIONS", "unsafe")
     monkeypatch.setenv("LUCKPERMS_REST_AUTH_KEYS", "secret")
     monkeypatch.setenv("OBLP_STRESS_ALLOW_WRITES", "1")
+    monkeypatch.setenv("GH_TOKEN", "fake-download-only")
     env = stress.child_environment(tmp_path)
     assert env["JAVA_TOOL_OPTIONS"] == "-Xmx256m -XX:ActiveProcessorCount=2"
     assert "LUCKPERMS_REST_AUTH_KEYS" not in env
+    assert env["GH_TOKEN"] == "fake-download-only"
     assert env["HOME"] == str(tmp_path) and env["OBLP_STRESS_ALLOW_WRITES"] == "1"
 
 

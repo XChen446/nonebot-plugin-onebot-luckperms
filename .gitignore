@@ -6,6 +6,7 @@ dist/
 build/
 # Java bridge build outputs and compile-only official libraries
 java-editor-bridge/target/
+nonebot_plugin_onebot_luckperms/standalone/resources/
 *.egg
 
 # Virtual environment

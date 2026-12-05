@@ -160,7 +160,7 @@ def test_latest_phase_handoff_one_discovery_one_build_and_raw_runtime(tmp_path, 
     report = json.loads((tmp_path / 'out/results.json').read_text())
     assert calls == ['discovery', 'prepare', 'build', 'runtime']
     assert report['status'] == 'PASS' and report['version'] == '5.5.94'
-    assert report['bundled_smoke']['status'] == 'NOT_APPLICABLE'
+    assert 'bundled_smoke' not in report and 'not embedded' in report['release_resources']
     assert all(report['stages'][s] == 'PASS' for s in ci.STAGES)
 
 
@@ -169,3 +169,42 @@ def test_manifest_pin_mismatch(tmp_path):
     path=tmp_path/'candidate.json'
     path.write_text(json.dumps(doc))
     with pytest.raises(ValueError,match='snapshot/pin mismatch'): ci.read_candidate(path,tmp_path)
+
+
+@pytest.mark.parametrize("fault", [None, "source", "size", "digest"])
+async def test_candidate_missing_bridge_uses_shared_loader_exact_scope_and_restores(tmp_path, monkeypatch, fault):
+    from types import SimpleNamespace
+    from nonebot_plugin_onebot_luckperms.standalone import runtime, versions, loader
+    manifest, fresh = tmp_path / "candidate.json", tmp_path / "missing.jar"
+    data = {"bridge_sha256": "a" * 64, "bridge_size": 123,
+            "source_sha256": ci.compatibility().test_bridge_helper().source_sha256()}
+    if fault == "source": data["source_sha256"] = "b" * 64
+    elif fault == "size": data["bridge_size"] = 0
+    elif fault == "digest": del data["bridge_sha256"]
+    manifest.write_text(json.dumps(data))
+    spec = SimpleNamespace(version="5.5.999")
+    monkeypatch.setattr(ci, "validate_worker_candidate", lambda _: manifest)
+    monkeypatch.setattr(ci, "read_candidate", lambda *a, **k: spec)
+    resolver, version_resolver = runtime.resolve_version, versions.resolve_version
+    calls = []
+    async def download(selected, cache_dir, *, timeout, local):
+        calls.append(local)
+        assert selected == "5.5.999" and versions.resolve_version(selected) is spec
+        with pytest.raises(ValueError):
+            versions.resolve_version("5.5.998")
+        raise loader.BridgeResourceError("fake future Release asset absent")
+    monkeypatch.setattr(runtime, "ensure_bridge_resource", download)
+    if fault is not None:
+        with pytest.raises(ValueError, match="parent-attested"):
+            with ci.activate_candidate(manifest, tmp_path, fresh):
+                pytest.fail("invalid candidate activated")
+        assert not calls
+    else:
+        with ci.activate_candidate(manifest, tmp_path, fresh):
+            with pytest.raises(loader.BridgeResourceError, match="Release asset absent"):
+                await runtime.ensure_bridge_resource("5.5.999", tmp_path, timeout=51)
+            with pytest.raises(ValueError, match="exact attested"):
+                await runtime.ensure_bridge_resource("5.5.93", tmp_path)
+        assert len(calls) == 1 and calls[0].path == fresh and calls[0].size == 123
+    assert runtime.ensure_bridge_resource is download
+    assert runtime.resolve_version is resolver and versions.resolve_version is version_resolver

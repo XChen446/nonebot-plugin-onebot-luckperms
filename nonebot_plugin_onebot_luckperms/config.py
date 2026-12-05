@@ -22,7 +22,7 @@ class OBLPConfig(BaseModel):
     oblp_standalone_cache_dir: str = ""
     oblp_standalone_data_dir: str = ""
     oblp_java_command: str = "java"
-    oblp_standalone_download_timeout: float = Field(default=120.0, gt=0, le=600)
+    oblp_standalone_download_timeout: float = Field(default=240.0, gt=0, le=600)
     oblp_standalone_startup_timeout: float = Field(default=60.0, gt=0, le=300)
     oblp_standalone_shutdown_timeout: float = Field(default=10.0, gt=0, le=60)
 

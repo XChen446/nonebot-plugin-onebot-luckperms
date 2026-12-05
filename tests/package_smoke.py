@@ -5,11 +5,6 @@ No startup hook is executed: loading a managed service must remain lazy.
 """
 from importlib import metadata, resources
 from pathlib import Path
-import hashlib
-import io
-import json
-import re
-import zipfile
 import socket
 import subprocess
 import sys
@@ -98,35 +93,14 @@ def main():
     distribution = metadata.distribution("nonebot-plugin-onebot-luckperms")
     assert any(str(file) == f"{PACKAGE}/py.typed" for file in distribution.files)
     assert distribution.version == module.__version__
-    # The wheel carries only our extension, never official Standalone/REST or
-    # bundled LP/test dependencies. Missing resources are a hard packaging error.
-    resource_root = resources.files(PACKAGE).joinpath("standalone", "resources")
-    manifest_file = resource_root.joinpath("bridges.json")
-    assert manifest_file.is_file(), "missing packaged bridge manifest"
-    manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
-    assert manifest["schema"] == 1
-    assert set(manifest["profiles"]) == {"5.5.15", "5.5.93"}
-    allowed_jars = set()
-    for version, entry in manifest["profiles"].items():
-        filename = f"editor-bridge-lp-{version}.jar"
-        assert entry["file"] == filename
-        assert re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
-        jar = resource_root.joinpath(filename)
-        assert jar.is_file(), f"missing packaged bridge: {filename}"
-        content = jar.read_bytes()
-        assert hashlib.sha256(content).hexdigest() == entry["sha256"]
-        allowed_jars.add(f"{PACKAGE}/standalone/resources/{filename}")
-        with zipfile.ZipFile(io.BytesIO(content)) as archive:
-            names = archive.namelist()
-            profile = archive.read("org/oblp/editorbridge/LpProfile.class")
-            assert version.encode() in profile and ("lp-" + version).encode() in profile
-            assert "org/oblp/editorbridge/EditorBridgeExtension.class" in names
-            for name in names:
-                if name.endswith(".class"):
-                    assert name.startswith("org/oblp/editorbridge/"), f"bundled dependency: {name}"
-                    assert not any(part in name for part in ("Tests", "Test$", "org/junit/")), name
-    shipped_jars = {str(file).replace("\\", "/") for file in distribution.files if str(file).endswith(".jar")}
-    assert shipped_jars == allowed_jars, "wheel contains unexpected/official JARs"
+    # All executable Java assets are obtained from the fixed official release at
+    # runtime. Even plugin-owned bridge outputs must not be embedded in the wheel.
+    shipped = {str(file).replace("\\", "/") for file in distribution.files}
+    assert not any(name.endswith((".jar", ".class")) for name in shipped), "wheel must not carry Java binaries"
+    assert not any("/standalone/resources/" in name for name in shipped), "wheel must not carry generated bridge resources"
+    from nonebot_plugin_onebot_luckperms.standalone.loader import ensure_bridge_resource, release_tag
+    assert callable(ensure_bridge_resource)
+    assert release_tag() == "v" + distribution.version
     print(f"installed wheel smoke OK: Python {sys.version.split()[0]}, {module.__file__}")
 
 

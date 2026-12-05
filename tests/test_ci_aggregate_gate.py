@@ -40,10 +40,10 @@ def test_supported_matrix_is_part_of_same_test_workflow():
     assert not compat.get('continue-on-error', False)
     assert compat['strategy']['fail-fast'] is False
     executions = [step for step in compat['steps'] if 'scripts/ci-compatibility.py --phase' in step.get('run', '')]
-    assert [step['run'].split('--phase ', 1)[1].split()[0] for step in executions] == ['prepare', 'build', 'runtimefresh', 'runtimebundled', 'finalize']
+    assert [step['run'].split('--phase ', 1)[1].split()[0] for step in executions] == ['prepare', 'build', 'runtimefresh', 'finalize']
     assert all("--version '${{ matrix.lp }}'" in step['run'] for step in executions)
     assert all('latest-compatible' not in step['run'] for step in executions)
-    assert executions[3]['if'] == "matrix.lp != 'latest'"
+    assert all('runtimebundled' not in step['run'] for step in executions)
     aggregate = workflow('compatibility.yml')['jobs']['results']
     assert aggregate['if'] == '${{ always() }}'
     assert aggregate['needs'] == ['compatibility']
@@ -64,4 +64,4 @@ def test_informational_candidate_and_pressure_do_not_authorize_release():
     assert set(triggers) == {'workflow_dispatch'}
     assert publish['jobs']['validate']['uses'] == './.github/workflows/test.yml'
     assert publish['jobs']['public-integration']['with']['scope'] == 'full'
-    assert publish['jobs']['build']['needs'] == ['verify', 'validate', 'public-integration']
+    assert publish['jobs']['build']['needs'] == ['verify']

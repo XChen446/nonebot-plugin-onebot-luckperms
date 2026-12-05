@@ -25,6 +25,7 @@ def validate_packages(files):
         assert len(infos) <= 10000 and sum(i.file_size for i in infos) <= MAX_EXPANDED
         assert len({i.filename for i in infos}) == len(infos)
         assert all(not i.flag_bits & 1 and not i.filename.startswith('/') and '..' not in i.filename.split('/') and '\\' not in i.filename for i in infos)
+        assert all(not i.filename.lower().endswith(('.jar', '.class')) and '/standalone/resources/' not in ('/' + i.filename.lower() + '/') and not stat.S_ISLNK(i.external_attr >> 16) for i in infos), 'wheel must not embed JARs, class files, bridge resources or symlinks'
         matches = [i for i in infos if re.fullmatch(r'nonebot_plugin_onebot_luckperms-[^/]+\.dist-info/METADATA', i.filename)]
         assert len(matches) == 1 and 0 < matches[0].file_size <= MAX_INFO
         with archive.open(matches[0]) as stream:
@@ -41,6 +42,7 @@ def validate_packages(files):
             infos.append(member)
             assert not member.name.startswith('/') and '..' not in member.name.split('/') and '\\' not in member.name
             assert member.isfile() or member.isdir()
+            assert not member.name.lower().endswith(('.jar', '.class')) and '/standalone/resources/' not in ('/' + member.name.lower() + '/'), 'sdist must not embed JARs, class files or bridge resources'
             if re.fullmatch(r'nonebot_plugin_onebot_luckperms-[^/]+/PKG-INFO', member.name):
                 matches.append(member)
         assert len(matches) == 1 and 0 < matches[0].size <= MAX_INFO
