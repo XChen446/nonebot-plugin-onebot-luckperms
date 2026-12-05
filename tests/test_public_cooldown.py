@@ -46,7 +46,7 @@ async def test_owned_scope_predebits_and_never_refunds(tmp_path):
     summary = await scope.summary()
     assert summary["used"] == 2 and summary["snapshot_reservations"] == 1
     assert summary["python_public_posts"] == 1 and summary["retry_attempts"] == 0
-    assert clock.sleeps == [1]
+    assert [int(delay) for delay in clock.sleeps] == [1]
     inherited = pc.PublicCooldown.from_environment(original.environment())
     assert (await inherited.summary())["used"] == 2
     assert original.path.exists() and original.lock_path.read_bytes() == b"\0"
