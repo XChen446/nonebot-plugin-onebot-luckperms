@@ -4,7 +4,8 @@ Every reservation is charged BEFORE dispatch and never refunded (including
 cancellation/unknown outcome). Snapshot reservations bound possible JVM uploads,
 not measured JVM HTTP calls. Four attempts means initial + at most three retries
 for a separately proven read-only caller; this module never replays a request.
-POST/create/apply/trust have one attempt, with no rejection proof available here.
+Create/apply/trust are never replayed. Exact bytebin uploads rejected with 429
+may retry with explicit rejected-upload accounting.
 State/lock/marker survive worker cleanup; only the explicit owner may remove them
 once no child is alive. Same-user concurrent path replacement is out of scope.
 """
@@ -293,7 +294,7 @@ class PublicCooldown:
         state.update(last_wall=now, last_mono=mono)
         return now, mono
 
-    async def reserve(self, kind, *, attempt=1):
+    async def reserve(self, kind, *, attempt=1, rejected_upload=False):
         """Charge one impending dispatch; return remaining request deadline.
 
         No arbitrary request labels/keys are persisted. Explicit attempt >1 is
@@ -303,7 +304,9 @@ class PublicCooldown:
             raise ValueError("Invalid public attempt kind")
         if type(attempt) is not int or not 1 <= attempt <= MAX_ATTEMPTS:
             raise CooldownStop("PUBLIC_ATTEMPTS_EXCEEDED")
-        if kind != "read_attempts" and attempt != 1:
+        if type(rejected_upload) is not bool or rejected_upload and kind != "python_public_posts":
+            raise ValueError("Invalid rejected-upload accounting")
+        if kind != "read_attempts" and attempt != 1 and not rejected_upload:
             raise CooldownStop("PUBLIC_WRITE_REPLAY_FORBIDDEN")
         waiting_started = self.mono()
         while True:
@@ -336,18 +339,20 @@ class PublicCooldown:
                 self._write(state)
             await self.sleep(delay)  # cancelled wait leaves all prior charges intact
 
-    async def observe_429(self, header=None):
+    async def observe_429(self, header=None, *, minimum=0.0):
         """Every observed 429 updates shared cooldown, regardless of method.
 
         Unknown write outcomes are never retried. A long valid header is stored
         in full before stopping, so later authorized work cannot erase cooldown.
         """
+        if type(minimum) not in (int, float) or not math.isfinite(minimum) or minimum < 0:
+            raise ValueError("Invalid backoff delay")
         async with self._locked():
             state = self._read()
             now, mono = self._clock(state)
             state["rate_limits"] += 1
             try:
-                delay = retry_after(header, now)
+                delay = max(minimum, retry_after(header, now))
             except CooldownStop:
                 state["stop_reason"] = "PUBLIC_RETRY_AFTER_INVALID"
                 state["last_stop_reason"] = "PUBLIC_RETRY_AFTER_INVALID"
@@ -378,7 +383,9 @@ class PublicCooldown:
             fields = ("budget", "used", "snapshot_reservations", "python_public_posts",
                       "rate_limits", "retry_attempts", "wait_events", "wait_seconds", "stop_reason")
             return {**{key: state[key] for key in fields}, "readonly_accounting_max_attempts_including_initial": MAX_ATTEMPTS,
-                    "http_retry_implemented": False,
+                    "http_retry_implemented": True,
+                     "retry_scope": "exact_bytebin_upload_429_only",
                     "last_stop_reason": state.get("last_stop_reason"),
-                    "write_attempts_per_request": 1, "max_wait_seconds": MAX_WAIT,
+                    "write_attempts_per_request": 1, "rejected_upload_max_attempts": MAX_ATTEMPTS,
+                     "max_wait_seconds": MAX_WAIT,
                     "total_deadline_seconds": TOTAL_DEADLINE, "state_retained": True}

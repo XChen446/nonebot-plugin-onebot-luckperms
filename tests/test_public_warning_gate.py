@@ -226,7 +226,7 @@ def test_unknown_write_and_cooldown_error_remain_hard(monkeypatch, failure):
         return response
     async def reserve(kind):
         return 20
-    async def observe(header):
+    async def observe(header, **kwargs):
         raise failure
     async def run_until(pending, remaining):
         return await pending
@@ -236,7 +236,8 @@ def test_unknown_write_and_cooldown_error_remain_hard(monkeypatch, failure):
         from_environment=lambda: SimpleNamespace(reserve=reserve, observe_429=observe)), run_until=run_until))
     gate.install_public_pacing()
     with pytest.raises(type(failure)) as caught:
-        asyncio.run(aiohttp.ClientSession._request(SimpleNamespace(), "POST", "https://usercontent.luckperms.net/post"))
+        asyncio.run(aiohttp.ClientSession._request(SimpleNamespace(), "POST", "https://usercontent.luckperms.net/post",
+            data=b"fixed proposal", allow_redirects=False))
     assert caught.value is failure and calls == [1]
     assert response.released is isinstance(failure, RuntimeError)
 

@@ -155,10 +155,10 @@ def child_environment(directory, public_scope=None, *, bridge_env=None):
 
 
 def install_public_pacing():
-    """Integration only: actual attempt reservations, no write/test replay.
+    """Retry only exact bytebin uploads explicitly rejected with 429.
 
-    Shared 429 cooldown applies to later DIFFERENT requests. Snapshot charges are
-    reservations for possible JVM uploads, never asserted as JVM telemetry.
+    Immutable upload bytes are reused; apply/trust and unknown outcomes never replay.
+    Every retry is charged before dispatch and follows shared exponential cooldown.
     """
     import aiohttp
     from urllib.parse import urlsplit
@@ -175,35 +175,40 @@ def install_public_pacing():
         direct_post = (public and method.upper() == "POST" and parts.path == "/post"
                        and parts.port in (None, 443) and parts.username is None
                        and parts.password is None and not parts.query and not parts.fragment)
-        remaining = None
-        if public and method.upper() == "POST":
-            remaining = await cooldown.reserve("python_public_posts")
-            observed["python_public_posts"] += 1
-        self._retry_connection = False  # no transport-level automatic replay
-        pending = request(self, method, url, *args, **kwargs)
-        response = await pending if remaining is None else await pacing.run_until(pending, remaining)
-        if response.status == 429:
-            # All observed 429, including bridge/local responses. Never inspect or
-            # publish raw bodies; a bridge-hidden upstream 429 needs typed proof.
-            try:
+        replayable = direct_post and isinstance(kwargs.get("data"), bytes) and not kwargs.get("allow_redirects", True)
+        for attempt in range(1, 5):
+            remaining = None
+            if public and method.upper() == "POST":
+                remaining = (await cooldown.reserve("python_public_posts") if attempt == 1 else
+                             await cooldown.reserve("python_public_posts", attempt=attempt, rejected_upload=True))
+                observed["python_public_posts"] += 1
+                observed["retry_attempts"] += int(attempt > 1)
+            self._retry_connection = False
+            pending = request(self, method, url, *args, **kwargs)
+            response = await pending if remaining is None else await pacing.run_until(pending, remaining)
+            if response.status == 429:
+                if direct_post:
+                    response.release()
                 header = response.headers.get("Retry-After")
-                delay = await cooldown.observe_429(header)
+                minimum = min(40, 10 * 2 ** (attempt - 1)) if replayable else 0
+                try:
+                    delay = (await cooldown.observe_429(header, minimum=minimum) if replayable else
+                             await cooldown.observe_429(header))
+                except BaseException:
+                    response.release()
+                    raise
                 observations = observed["rate_limit_observations"]
                 if len(observations) < 32:
-                    observations.append({"source": "public_upload" if direct_post else "bridge" if parts.hostname in {"127.0.0.1", "localhost"} else "other",
+                    observations.append({"source": "public_upload" if direct_post else "other",
                         "header_present": header is not None, "retry_after_seconds": delay,
                         "elapsed_seconds": round(time.monotonic() - pacing_started, 3)})
-            except BaseException:
+                if replayable and attempt < 4:
+                    continue
+            if direct_post and response.status in PUBLIC_REASONS:
                 response.release()
-                raise
-        # Only an observed response to the exact direct official POST is typed
-        # availability evidence, NOT no-write proof. Stop; never replay the POST.
-        # Timeout/reset is an unknown write; bridge 503 is not upstream proof.
-        if direct_post and type(response.status) is int and response.status in PUBLIC_REASONS:
-            response.release()
-            from tests.official.harness import PublicServiceBlocked
-            raise PublicServiceBlocked(response.status) from None
-        return response
+                from tests.official.harness import PublicServiceBlocked
+                raise PublicServiceBlocked(response.status) from None
+            return response
     create = EditorBridgeClient.create_session
     async def paced_create(self, *args, **kwargs):
         remaining = await cooldown.reserve("snapshot_reservations")

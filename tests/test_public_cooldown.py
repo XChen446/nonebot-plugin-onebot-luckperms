@@ -311,6 +311,54 @@ async def test_integration_wrapper_counts_post_and_snapshot_no_retry(monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("header,expected,exhausted", [
+    (None, [10, 20, 40], False), ("30", [30, 30, 40], False),
+    (None, [10, 20, 40], True)])
+async def test_actual_upload_wrapper_retries_429_with_exponential_backoff(monkeypatch, tmp_path, header, expected, exhausted):
+    import aiohttp
+    from nonebot_plugin_onebot_luckperms.editor.bridge import EditorBridgeClient
+    spec = importlib.util.spec_from_file_location("required_upload_retry", ROOT / "scripts/test-required-integration.py")
+    gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(gate)
+    original = await pc.PublicCooldown.create(tmp_path)
+    scope, clock = clock_scope(original)
+    monkeypatch.setattr(gate, "cooldown_helper", lambda: type("Pacing", (), {
+        "PublicCooldown": type("Scope", (), {"from_environment": staticmethod(lambda: scope)}),
+        "run_until": staticmethod(pc.run_until)}))
+    calls, replies = [], []
+    class Response:
+        def __init__(self, status):
+            self.status = status
+            self.headers = {} if header is None else {"Retry-After": header}
+            self.released = False
+        def release(self): self.released = True
+    payload = b"fixed compressed proposal"
+    async def request(self, method, url, *args, **kwargs):
+        calls.append(kwargs["data"])
+        response = Response(429 if exhausted or len(calls) < 4 else 201)
+        replies.append(response)
+        return response
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", request)
+    monkeypatch.setattr(EditorBridgeClient, "create_session", EditorBridgeClient.create_session)
+    observed = gate.install_public_pacing()
+    pending = aiohttp.ClientSession._request(type("Client", (), {})(), "POST",
+        "https://usercontent.luckperms.net/post", data=payload, allow_redirects=False)
+    if exhausted:
+        from tests.official.harness import PublicServiceBlocked
+        with pytest.raises(PublicServiceBlocked) as caught:
+            await pending
+        assert caught.value.http_status == 429 and all(response.released for response in replies)
+    else:
+        result = await pending
+        assert result.status == 201 and not result.released
+    assert calls == [payload] * 4 and all(response.released for response in replies[:3])
+    assert [int(delay) for delay in clock.sleeps] == expected
+    summary = await scope.summary()
+    assert summary["used"] == 4 and summary["retry_attempts"] == 3
+    assert observed["retry_attempts"] == 3 and observed["python_public_posts"] == 4
+
+
+@pytest.mark.asyncio
 async def test_parent_scope_not_adopted_from_untrusted_env_and_report_shared(monkeypatch, tmp_path):
     spec = importlib.util.spec_from_file_location("required_parent_pc_test", ROOT / "scripts/test-required-integration.py")
     gate = importlib.util.module_from_spec(spec)
