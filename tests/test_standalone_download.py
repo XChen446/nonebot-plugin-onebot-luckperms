@@ -14,6 +14,7 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms.standalone import download as dl
 from nonebot_plugin_onebot_luckperms.standalone.versions import ArtifactPin
+from tests.cancellation import assert_original_cancellation, observe_cancellation
 
 MEMBER = "opt/luckperms/luckperms-standalone.jar"
 JAR = b"fake-pinned-jar"
@@ -399,10 +400,13 @@ async def test_cancel_at_final_fsync_does_not_publish(monkeypatch, tmp_path):
     target, unrelated = tmp_path / "old.jar", tmp_path / ".jar-unrelated"
     target.write_bytes(b"OLD")
     unrelated.write_bytes(b"OTHER")
-    task = asyncio.create_task(dl.download_artifact(pin, target))
+    observed = []
+    task = asyncio.create_task(observe_cancellation(dl.download_artifact(pin, target), observed))
     with pytest.raises(asyncio.CancelledError) as error:
         await task
-    assert error.value.args == ("keep",) and len(synced) == 1
+    assert task.cancelled()
+    assert_original_cancellation(observed, error.value, "keep")
+    assert len(synced) == 1
     assert target.read_bytes() == b"OLD" and unrelated.read_bytes() == b"OTHER"
     assert sorted(path.name for path in tmp_path.iterdir()) == [".jar-unrelated", "old.jar"]
     assert len(session.calls) == 4

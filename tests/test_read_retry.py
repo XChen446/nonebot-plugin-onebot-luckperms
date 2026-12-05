@@ -16,6 +16,7 @@ from nonebot_plugin_onebot_luckperms.standalone.retry import (
 )
 from nonebot_plugin_onebot_luckperms.standalone import download as dl
 from tests.test_standalone_download import artifact, JAR
+from tests.cancellation import observe_cancellation, assert_original_cancellation
 
 
 class Clock:
@@ -709,13 +710,15 @@ async def test_default_active_read_after_days_cancel_message_and_drain():
             finally:
                 cleaned.set()
     response = Stalled()
-    caller = asyncio.create_task(dl._bytes(Session([response]), "https://ghcr.io/token", budget=budget))
+    observed = []
+    caller = asyncio.create_task(observe_cancellation(dl._bytes(Session([response]), "https://ghcr.io/token", budget=budget), observed))
     await entered.wait()
     assert budget.remaining == math.inf and not caller.done()
     caller.cancel("user stopped long download")
     with pytest.raises(asyncio.CancelledError) as error:
         await caller
-    assert error.value.args == ("user stopped long download",)
+    assert caller.cancelled()
+    assert_original_cancellation(observed, error.value, "user stopped long download")
     assert response.closed and cleaned.is_set() and budget.retries == 0
 
 
@@ -733,7 +736,8 @@ async def test_repeated_cancel_during_drain_preserves_first_cancel(timeout):
             cleanup.set()
             await release.wait()
             raise ValueError("secondary cleanup error")
-    caller = asyncio.create_task(budget.run(action))
+    observed = []
+    caller = asyncio.create_task(observe_cancellation(budget.run(action), observed))
     await entered.wait()
     caller.cancel("first user cancellation")
     await cleanup.wait()
@@ -741,7 +745,8 @@ async def test_repeated_cancel_during_drain_preserves_first_cancel(timeout):
     release.set()
     with pytest.raises(asyncio.CancelledError) as error:
         await caller
-    assert error.value.args == ("first user cancellation",)
+    assert caller.cancelled()
+    assert_original_cancellation(observed, error.value, "first user cancellation")
     assert children[0].done() and children[0]._log_traceback is False
     assert budget.retries == 0
 

@@ -17,6 +17,7 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms.standalone import loader, cache
 from nonebot_plugin_onebot_luckperms.standalone.retry import ReadRetryBudgetAsync
+from tests.cancellation import observe_cancellation, assert_original_cancellation
 
 
 TAG = "v0.2.0"
@@ -321,11 +322,14 @@ async def test_cancellation_cleans_temp_and_response(monkeypatch, tmp_path, phas
     target, other = tmp_path / (SHA + ".jar"), tmp_path / ".bridge-other"
     target.write_bytes(b"old")
     other.write_bytes(b"other")
-    task = asyncio.create_task(loader.ensure_bridge_resource("5.5.93", tmp_path))
+    observed = []
+    task = asyncio.create_task(observe_cancellation(loader.ensure_bridge_resource("5.5.93", tmp_path), observed))
     await asyncio.wait_for(entered.wait(), 3)
     task.cancel("explicit bridge cancellation")
-    with pytest.raises(asyncio.CancelledError, match="explicit bridge cancellation"):
+    with pytest.raises(asyncio.CancelledError) as caught:
         await task
+    assert task.cancelled()
+    assert_original_cancellation(observed, caught.value, "explicit bridge cancellation")
     assert response.closed and session.closed and len(session.calls) == 2
     assert target.read_bytes() == b"old" and other.read_bytes() == b"other"
     assert list(tmp_path.glob(".bridge-*")) == [other]
@@ -427,13 +431,17 @@ async def test_cancel_lock_wait_preserves_old_and_releases_handles(monkeypatch, 
     target = tmp_path / (SHA + ".jar")
     target.write_bytes(b"OLD")
     lock = cache._ProcessLock(tmp_path / (SHA + ".lock")) if process else cache._async_lock(target)
+    observed = []
     async with lock:
-        task = asyncio.create_task(loader.ensure_bridge_resource("5.5.93", tmp_path))
+        task = asyncio.create_task(observe_cancellation(loader.ensure_bridge_resource("5.5.93", tmp_path), observed))
         for _ in range(10): await asyncio.sleep(0)
         clock.now = 86400 * 30
         assert not task.done() and len(session.calls) == 1
         task.cancel("lock wait cancelled")
-        with pytest.raises(asyncio.CancelledError, match="lock wait cancelled"): await task
+        with pytest.raises(asyncio.CancelledError) as caught:
+            await task
+        assert task.cancelled()
+        assert_original_cancellation(observed, caught.value, "lock wait cancelled")
     assert session.closed and target.read_bytes() == b"OLD" and not list(tmp_path.glob(".bridge-*"))
     async with cache._ProcessLock(tmp_path / (SHA + ".lock")): pass
 
@@ -954,18 +962,25 @@ async def test_cancellation_at_validation_before_publish_never_falls_back(monkey
         validator(raw)
         asyncio.current_task().cancel("validated but not published")
     monkeypatch.setattr(loader, "_validate_jar", cancel_at_validation)
-    with pytest.raises(asyncio.CancelledError, match="validated but not published"):
+    observed = []
+    original_ensure = loader._ensure
+    async def observed_ensure(*args):
+        return await observe_cancellation(original_ensure(*args), observed)
+    monkeypatch.setattr(loader, "_ensure", observed_ensure)
+    with pytest.raises(asyncio.CancelledError) as caught:
         await loader.ensure_bridge_resource("5.5.93", tmp_path)
+    assert_original_cancellation(observed, caught.value, "validated but not published")
     assert [c[0] for c in session.calls] == [API_URL, MIRROR_URL]
     assert target.read_bytes() == b"OLD" and not list(tmp_path.glob(".bridge-*")) and session.closed
 
 
 @pytest.mark.parametrize("cancel", [False, True], ids=["clean-close-fails", "body-cancel-close-fails"])
 async def test_output_close_failure_never_masks_cancellation_or_falls_back(monkeypatch, tmp_path, cancel):
+    body_cancel = asyncio.CancelledError("bodycancel")
     class CancelledBody(Response):
         async def iter_chunked(self, size):
             yield JAR[:20]
-            raise asyncio.CancelledError("bodycancel")
+            raise body_cancel
     response = CancelledBody() if cancel else Response(JAR)
     session, _, budget, _ = transport(monkeypatch, [Response(manifest()), response])
     target = tmp_path / (SHA + ".jar")
@@ -981,9 +996,14 @@ async def test_output_close_failure_never_masks_cancellation_or_falls_back(monke
     monkeypatch.setattr(loader.os, "fdopen", lambda fd, mode, **kwargs:
         CloseFails(opener(fd, mode, **kwargs)) if mode == "w+b" else opener(fd, mode, **kwargs))
     if cancel:
-        with pytest.raises(asyncio.CancelledError, match="bodycancel") as caught:
+        observed = []
+        original_ensure = loader._ensure
+        async def observed_ensure(*args):
+            return await observe_cancellation(original_ensure(*args), observed)
+        monkeypatch.setattr(loader, "_ensure", observed_ensure)
+        with pytest.raises(asyncio.CancelledError) as caught:
             await loader.ensure_bridge_resource("5.5.93", tmp_path)
-        assert caught.value.args == ("bodycancel",)
+        assert assert_original_cancellation(observed, caught.value, "bodycancel") is body_cancel
     else:
         with pytest.raises(loader.BridgeResourceError, match="filesystem failure"):
             await loader.ensure_bridge_resource("5.5.93", tmp_path)

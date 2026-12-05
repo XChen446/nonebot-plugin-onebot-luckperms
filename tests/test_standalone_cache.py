@@ -11,6 +11,7 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms.standalone import cache
 from nonebot_plugin_onebot_luckperms.standalone.download import ArtifactError
+from tests.cancellation import assert_original_cancellation, observe_cancellation
 from tests.test_standalone_download import artifact, JAR
 
 
@@ -80,12 +81,14 @@ async def test_cancel_attempt_only_and_release_locks(monkeypatch, tmp_path):
         entered.set()
         await asyncio.Event().wait()
     monkeypatch.setattr(cache, "download_artifact", stuck)
-    task = asyncio.create_task(cache.ensure_cached_artifact(pin, tmp_path))
+    observed = []
+    task = asyncio.create_task(observe_cancellation(cache.ensure_cached_artifact(pin, tmp_path), observed))
     await entered.wait()
     task.cancel("user cancelled held cache lock")
     with pytest.raises(asyncio.CancelledError) as error:
         await task
-    assert error.value.args == ("user cancelled held cache lock",)
+    assert task.cancelled()
+    assert_original_cancellation(observed, error.value, "user cancelled held cache lock")
     assert unrelated.read_bytes() == b"other"
     assert list(tmp_path.glob(".attempt-*")) == [unrelated]
     async def valid(pin, path, **kwargs):
@@ -123,13 +126,15 @@ async def test_process_lock_wait_cancel_and_release(tmp_path):
     lockpath = tmp_path / "artifact.lock"
     async with cache._ProcessLock(lockpath):
         contender = cache._ProcessLock(lockpath)
-        waiter = asyncio.create_task(contender.__aenter__())
+        observed = []
+        waiter = asyncio.create_task(observe_cancellation(contender.__aenter__(), observed))
         await asyncio.sleep(0.08)
         assert not waiter.done()
         waiter.cancel("user cancelled process lock wait")
         with pytest.raises(asyncio.CancelledError) as error:
             await waiter
-        assert error.value.args == ("user cancelled process lock wait",)
+        assert waiter.cancelled()
+        assert_original_cancellation(observed, error.value, "user cancelled process lock wait")
         assert contender.file is None and not contender.locked
     async with cache._ProcessLock(lockpath):
         pass
@@ -149,13 +154,15 @@ async def test_empty_lock_initialization_race(monkeypatch, tmp_path):
                                    st_ino=info.st_ino, st_size=0)
         monkeypatch.setattr(cache.os, "fstat", stale_size)
         contender = cache._ProcessLock(lockpath)
-        waiter = asyncio.create_task(contender.__aenter__())
+        observed = []
+        waiter = asyncio.create_task(observe_cancellation(contender.__aenter__(), observed))
         await asyncio.sleep(0.08)
         assert not waiter.done()
         waiter.cancel("user cancelled empty lock contender")
         with pytest.raises(asyncio.CancelledError) as error:
             await waiter
-        assert error.value.args == ("user cancelled empty lock contender",)
+        assert waiter.cancelled()
+        assert_original_cancellation(observed, error.value, "user cancelled empty lock contender")
         assert contender.file is None and not contender.locked
 
 
@@ -335,10 +342,13 @@ async def test_cache_cancel_at_final_fsync_no_publish_releases_locks(monkeypatch
         synced.append(fd)
         asyncio.current_task().cancel("keep")
     monkeypatch.setattr(cache.os, "fsync", cancel_at_fsync)
-    task = asyncio.create_task(cache.ensure_cached_artifact(pin, tmp_path))
+    observed = []
+    task = asyncio.create_task(observe_cancellation(cache.ensure_cached_artifact(pin, tmp_path), observed))
     with pytest.raises(asyncio.CancelledError) as error:
         await task
-    assert error.value.args == ("keep",) and len(synced) == 1
+    assert task.cancelled()
+    assert_original_cancellation(observed, error.value, "keep")
+    assert len(synced) == 1
     assert target.read_bytes() == b"OLD" and unrelated.read_bytes() == b"OTHER"
     assert list(tmp_path.glob(".attempt-*")) == [unrelated]
     assert not cache._async_lock(target).locked()
