@@ -365,16 +365,79 @@ async def test_cookie_and_environment_ignored(monkeypatch):
         assert all(call["auth"] == "Bearer test-secret" for call in calls)
 
 
-async def test_timeout_write_not_retried():
+@pytest.mark.parametrize("phase", ["request", "response-body"])
+async def test_timeout_write_not_retried(monkeypatch, phase):
+    calls, entered, released = [], [], []
+    timeout = asyncio.TimeoutError("private timeout detail")
+    class Body:
+        async def iter_chunked(self, size):
+            raise timeout
+            yield b"not reached"
+    class Response:
+        status = 200
+        content_type = "application/json"
+        content_length = None
+        content = Body()
+    class Request:
+        async def __aenter__(self):
+            entered.append(phase)
+            if phase == "request":
+                raise timeout
+            return Response()
+        async def __aexit__(self, *exc):
+            released.append(phase)
+    def request(method, url, **kwargs):
+        # Count dispatch attempts, not a server's ability to accept in 20ms.
+        calls.append((method, url, kwargs))
+        return Request()
+    client = EditorBridgeClient("http://127.0.0.1:1/api/", "test-secret", 0.02)
+    await client.start()
+    session = client._session
+    monkeypatch.setattr(session, "request", request)
+    try:
+        with pytest.raises(BridgeError, match="outcome may be unknown") as caught:
+            await apply(client)
+        assert caught.value.__context__ is timeout and caught.value.__suppress_context__
+        assert "private timeout detail" not in str(caught.value)
+        assert calls == [("POST", "http://127.0.0.1:1/api/v1/editor/apply", {
+            "data": json.dumps({"owner": OWNER, "botId": "bot-123",
+                "contexts": CONTEXTS.to_pairs(), "sessionId": "FixtureKey123", "code": "Code123"},
+                allow_nan=False, ensure_ascii=False).encode("utf-8"),
+            "headers": {"Accept": "application/json", "Authorization": "Bearer test-secret",
+                "Content-Type": "application/json"}, "allow_redirects": False})]
+        assert entered == [phase]
+        assert released == ([] if phase == "request" else [phase])
+    finally:
+        await client.close()
+    assert session.closed
+
+
+async def test_real_http_response_timeout_after_request_received():
+    received, release = asyncio.Event(), asyncio.Event()
     calls = []
     async def handler(request):
         calls.append(await request.json())
-        await asyncio.sleep(0.1)
+        received.set()
+        await release.wait()
         return web.json_response({"status": "applied"})
-    async with endpoint(handler, timeout=0.02) as client:
-        with pytest.raises(BridgeError, match="outcome may be unknown"):
-            await apply(client)
-        assert len(calls) == 1
+    async with endpoint(handler, timeout=5) as client:
+        task = asyncio.create_task(apply(client))
+        arrival = asyncio.create_task(received.wait())
+        try:
+            done, _ = await asyncio.wait({task, arrival}, return_when=asyncio.FIRST_COMPLETED)
+            assert done == {arrival} and received.is_set() and not task.done(), "Request must arrive before response timeout"
+            with pytest.raises(BridgeError, match="outcome may be unknown") as caught:
+                await task
+            assert isinstance(caught.value.__context__, asyncio.TimeoutError)
+            assert caught.value.__suppress_context__ and "test-secret" not in str(caught.value)
+            assert len(calls) == 1
+            assert calls[0]["sessionId"] == "FixtureKey123" and calls[0]["code"] == "Code123"
+        finally:
+            release.set()
+            for pending in (task, arrival):
+                if not pending.done():
+                    pending.cancel()
+            await asyncio.gather(task, arrival, return_exceptions=True)
 
 
 async def test_connection_lost_write_not_retried():
