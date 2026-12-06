@@ -262,7 +262,7 @@ class PublicCooldown:
                     or not math.isfinite(state["pacing_seconds"]) or state["pacing_seconds"] < 0):
                 raise ValueError
             if (type(state["wait_seconds"]) not in (int, float)
-                    or not math.isfinite(state["wait_seconds"]) or not 0 <= state["wait_seconds"] <= MAX_WAIT
+                    or not math.isfinite(state["wait_seconds"]) or state["wait_seconds"] < 0 or int(state["wait_seconds"]) > int(MAX_WAIT)
                     or state["snapshot_reservations"] + state["python_public_posts"] + state.get("read_attempts", 0) != state["used"]
                     or state["stop_reason"] not in (None, "PUBLIC_CLOCK_JUMP", "PUBLIC_RETRY_AFTER_INVALID", "PUBLIC_RUN_CANCELLED")):
                 raise ValueError
@@ -333,7 +333,7 @@ class PublicCooldown:
                     reason = "PUBLIC_TOTAL_DEADLINE"
                 elif state["used"] >= state["budget"]:
                     reason = "PUBLIC_BUDGET_EXHAUSTED"
-                elif uncharged_cooldown > MAX_WAIT - state["wait_seconds"] or delay >= remaining:
+                elif int(uncharged_cooldown + state["wait_seconds"]) > int(MAX_WAIT) or delay >= remaining:
                     reason = "PUBLIC_WAIT_EXCEEDS_BOUND"
                 if reason:
                     state["last_stop_reason"] = reason
@@ -379,7 +379,7 @@ class PublicCooldown:
             state["cooldown_until_mono"] = max(state.get("cooldown_until_mono", mono), mono + delay)
             cooldown_delay = max(0.0, state["cooldown_until_wall"] - now, state["cooldown_until_mono"] - mono)
             increment = max(0.0, mono + cooldown_delay - max(mono, state["cooldown_charged_until_mono"]))
-            exceeded = increment > MAX_WAIT - state["wait_seconds"] or cooldown_delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
+            exceeded = int(increment + state["wait_seconds"]) > int(MAX_WAIT) or cooldown_delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
             if exceeded and not final:
                 state["last_stop_reason"] = "PUBLIC_WAIT_EXCEEDS_BOUND"
             self._write(state)
