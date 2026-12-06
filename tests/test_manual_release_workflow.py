@@ -1210,27 +1210,34 @@ def test_actual_release_api_requires_complete_uploaded_independent_digest_assets
     assert transport.responses[0].read_sizes in ([CAP + 1], [])
 
 
-@pytest.mark.parametrize('attack', [None, 'missing', 'duplicate', 'published', 'invalid-id'])
-def test_draft_identity_uses_release_list_not_public_tag_lookup(tmp_path, monkeypatch, transport, attack):
+@pytest.mark.parametrize('attack', [None, 'missing', 'duplicate', 'published', 'invalid-id', 'wrong-tag', 'foreign-url'])
+def test_draft_identity_binds_this_creation_even_with_same_tag_drafts(tmp_path, monkeypatch, transport, attack):
     build_fixture(tmp_path, monkeypatch)
     path = '/releases?per_page=5'
-    data = [{'id': 10, 'tag_name': TAG, 'draft': True, 'prerelease': False}]
-    if attack == 'missing': data.clear()
-    elif attack == 'duplicate': data.append(dict(data[0], id=11))
+    created = 'https://github.com/' + REPO + '/releases/tag/untagged-ab1234'
+    data = [{'id': 10, 'tag_name': TAG, 'draft': True, 'prerelease': False, 'html_url': created},
+            {'id': 11, 'tag_name': TAG, 'draft': True, 'prerelease': False,
+             'html_url': 'https://github.com/' + REPO + '/releases/tag/untagged-cd5678'}]
+    if attack == 'missing': data.pop(0)
+    elif attack == 'duplicate': data.append(dict(data[0], id=12))
     elif attack == 'published': data[0]['draft'] = False
     elif attack == 'invalid-id': data[0]['id'] = True
+    elif attack == 'wrong-tag': data[0]['tag_name'] = 'v9.0.0'
+    elif attack == 'foreign-url': created = 'https://evil.invalid/releases/tag/untagged-ab1234'
     transport.routes[path] = data
     output = tmp_path / 'draft-output'
     monkeypatch.setenv('GITHUB_OUTPUT', str(output))
+    url_file = tmp_path / 'creation-url'
+    url_file.write_text(created + '\n', encoding='ascii')
     module = load_tool('verify-bridge-assets.py')
-    args = ['--mode', 'draft-identity', '--directory', str(tmp_path)]
+    args = ['--mode', 'draft-identity', '--directory', str(tmp_path), '--created-url-file', str(url_file)]
     if attack is None:
         assert module.main(args) == 0
         assert output.read_text() == 'release_id=10\n'
     else:
         with pytest.raises(RuntimeError): module.main(args)
         assert not output.exists()
-    assert transport.calls == [path]
+    assert transport.calls == ([] if attack == 'foreign-url' else [path])
 
 
 def test_release_order_and_separate_bridge_transport_are_explicit():
@@ -1256,7 +1263,8 @@ def test_release_order_and_separate_bridge_transport_are_explicit():
     assert len(identities) == 1
     identity, step = identities[0]
     assert create < identity < draft < edit < public
-    assert step['run'] == 'python -I trusted-tools/scripts/verify-bridge-assets.py --mode draft-identity --directory bridge-assets'
+    assert step['run'] == 'python -I trusted-tools/scripts/verify-bridge-assets.py --mode draft-identity --directory bridge-assets --created-url-file created-release-url.txt'
+    assert commands[create].endswith('> created-release-url.txt')
     assert 'VERIFIED_RELEASE_ID' not in step['env']
     for index in (draft, edit, public):
         assert release['steps'][index]['env']['VERIFIED_RELEASE_ID'] == '${{ steps.draft_identity.outputs.release_id }}'

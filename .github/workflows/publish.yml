@@ -240,14 +240,14 @@ jobs:
       run: 'gh release create "$VERIFIED_TAG" dist/*.whl dist/*.tar.gz dist/manifest.json bridge-assets/*.jar bridge-assets/bridge-build.json
         --draft --verify-tag --title "$VERIFIED_TAG" --notes "Validated package and bridge bytes. Publishing target:
         $RELEASE_TARGET. If subsequent PyPI upload fails, preserve this usable Release and recover manually; do
-        not clobber assets."'
+        not clobber assets." > created-release-url.txt'
     - name: Resolve created draft identity without tag lookup
       id: draft_identity
       env:
         GH_TOKEN: ${{ github.token }}
         REPOSITORY: ${{ github.repository }}
         VERIFIED_TAG: ${{ needs.verify.outputs.tag }}
-      run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode draft-identity --directory bridge-assets
+      run: python -I trusted-tools/scripts/verify-bridge-assets.py --mode draft-identity --directory bridge-assets --created-url-file created-release-url.txt
     - name: Verify all draft uploads against independent producer hashes and sizes
       env:
         VERIFIED_RELEASE_ID: ${{ steps.draft_identity.outputs.release_id }}

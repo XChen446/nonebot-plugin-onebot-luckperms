@@ -99,13 +99,21 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise RuntimeError('GitHub redirects forbidden')
 
 
-def draft_identity(env):
-    """Locate the newly created draft in a bounded newest-first release page."""
+def draft_identity(env, created_url_file):
+    """Bind the ID to the URL returned by this invocation of gh release create."""
     repo, tag, token = env['REPOSITORY'], env['VERIFIED_TAG'], env['GH_TOKEN']
     require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9_.-]{1,100}', repo), 'invalid repository')
     require(token and '\r' not in token and '\n' not in token, 'invalid API token')
-    require(re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(?:[A-Za-z0-9.+-]*)?', tag), 'invalid release tag')
     require(env.get('GITHUB_API_URL', 'https://api.github.com') == 'https://api.github.com', 'fixed API origin required')
+    require(created_url_file.is_file() and not created_url_file.is_symlink(), 'creation URL file required')
+    with created_url_file.open('rb') as stream:
+        raw = stream.read(2049)
+    require(len(raw) <= 2048, 'creation URL size exceeded')
+    created = raw.decode('ascii').strip()
+    prefix = 'https://github.com/' + repo + '/releases/'
+    require(created.startswith(prefix), 'creation URL origin mismatch')
+    suffix = created[len(prefix):]
+    require(re.fullmatch(r'tag/(?:untagged-[0-9a-f]+|' + re.escape(urllib.parse.quote(tag, safe='')) + r')', suffix), 'invalid creation URL')
     url = 'https://api.github.com/repos/' + repo + '/releases?per_page=5'
     request = urllib.request.Request(url, headers={'Authorization': 'Bearer ' + token,
         'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28'})
@@ -118,9 +126,9 @@ def draft_identity(env):
     require(len(raw) <= MAX_METADATA, 'release API size exceeded')
     data = json.loads(raw, object_pairs_hook=unique_object)
     require(isinstance(data, list) and len(data) <= 5, 'invalid release list')
-    matches = [item for item in data if isinstance(item, dict) and item.get('tag_name') == tag]
-    require(len(matches) == 1 and matches[0].get('draft') is True
-            and matches[0].get('prerelease') is False, 'unique stable draft required')
+    matches = [item for item in data if isinstance(item, dict) and item.get('html_url') == created]
+    require(len(matches) == 1 and matches[0].get('tag_name') == tag
+            and matches[0].get('draft') is True and matches[0].get('prerelease') is False, 'created draft identity mismatch')
     identity = matches[0].get('id')
     require(type(identity) is int and identity > 0, 'invalid release identity')
     with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
@@ -199,9 +207,11 @@ def main(argv=None):
     parser.add_argument('--mode', choices=('create', 'recheck', 'draft-identity', 'release-draft', 'release-public'), required=True)
     parser.add_argument('--directory', type=Path, required=True)
     parser.add_argument('--package-directory', type=Path)
+    parser.add_argument('--created-url-file', type=Path)
     args = parser.parse_args(argv)
     if args.mode == 'draft-identity':
-        draft_identity(os.environ)
+        require(args.created_url_file is not None, 'creation URL file required')
+        draft_identity(os.environ, args.created_url_file)
         print('Verified draft release identity')
         return 0
     outputs = bridge_assets(args.directory, os.environ, consumer=args.mode != 'create')

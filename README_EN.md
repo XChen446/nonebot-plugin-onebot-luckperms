@@ -120,9 +120,10 @@ Runtime download policy is documented in the [configuration example](<.env.examp
 
 ## Release recovery
 
-The publishing workflow does not overwrite, delete or recreate an existing Release.
-If a run fails after creating a draft, rerunning stops at creation.
-Preserve the draft and verify the original run's tag, asset hashes and acceptance results before a separate recovery.
+The publishing workflow does not overwrite or delete an existing Release.
+GitHub allows multiple drafts with the same tag; rerunning may create another draft.
+The workflow verifies and publishes only the release ID bound to this invocation's creation output.
+Preserve failed drafts and verify their original tag, asset hashes and acceptance results before a separate recovery.
 If PyPI upload fails after publication, preserve the usable Release. Do not overwrite a version or move its tag blindly.
 
 ## License
