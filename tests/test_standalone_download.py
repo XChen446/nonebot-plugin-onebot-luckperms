@@ -303,7 +303,8 @@ async def test_unsupported_version_has_zero_network(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("unsupported version must not create a session")
     monkeypatch.setattr(dl.aiohttp, "ClientSession", forbidden)
-    for value in ("latest", "5.5.999", "https://ghcr.io/x", ">=5", " 5.5.93"):
+    # `latest` is a supported selector now; the retired alias is not.
+    for value in ("latest-compatible", "5.5.999", "https://ghcr.io/x", ">=5", " 5.5.93"):
         with pytest.raises(ValueError):
             resolve_version(value)
 

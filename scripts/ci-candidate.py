@@ -111,7 +111,7 @@ async def _discover(transport):
 
 
 def discover_latest():
-    """Resolve official metadata anew on every run; no latest-compatible alias."""
+    """Resolve official metadata anew on every run; never trust the latest alias."""
     async def run():
         import aiohttp
         # Candidate discovery/preparation is download IO, not the independent

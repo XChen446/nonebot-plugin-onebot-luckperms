@@ -1,8 +1,9 @@
 """Offline, immutable pins for the reviewed official LuckPerms artifacts.
 
-Only ``latest-compatible`` is an alias. Registry URLs, ranges, snapshots and
-unreviewed releases are deliberately not version selectors. OCI layers are data
-sources for individual Jars, not images to run or unpack as a filesystem.
+Only ``latest`` is an alias, and it selects the reviewed default pinned below,
+not the upstream newest release. Registry URLs, ranges, snapshots and unreviewed
+releases are deliberately not version selectors. OCI layers are data sources for
+individual Jars, not images to run or unpack as a filesystem.
 """
 from __future__ import annotations
 
@@ -118,14 +119,34 @@ VERSIONS: Mapping[str, VersionSpec] = MappingProxyType({
 })
 
 
+def bridge_source(version: str) -> tuple[str | None, bool]:
+    """Pick the bridge build to provision for ``version``.
+
+    Returns ``(bridge_version, degraded)``.
+
+    A reviewed version gets its own exact bridge and must never borrow another:
+    that path stays deterministic. A version discovered through ``latest`` has no
+    bridge build of its own, so it borrows the newest reviewed one and runs
+    degraded — the caller keeps the mismatch visible instead of hiding it.
+    """
+    if version in VERSIONS:
+        return version, False
+    if LATEST_COMPATIBLE in VERSIONS:
+        return LATEST_COMPATIBLE, True
+    return None, False
+
+
 def resolve_version(value: str | None = None) -> VersionSpec:
     """Resolve an exact reviewed release without performing any I/O.
 
-    None, the empty string and ``latest-compatible`` select the reviewed default.
-    Whitespace is not normalized, and ``latest`` has no special meaning.
-    Unsupported values fail before a downloader or process is consulted.
+    None and the empty string select the reviewed default. ``latest`` is not a
+    selector here: it means the newest upstream release and is resolved live by
+    ``discover.resolve_latest_async``, so this offline map must reject it rather
+    than quietly serving the reviewed default in its place.
+    Whitespace is not normalized. Unsupported values fail before a downloader or
+    process is consulted.
     """
-    if value is None or value == "" or value == "latest-compatible":
+    if value is None or value == "":
         value = LATEST_COMPATIBLE
     if not isinstance(value, str) or value not in VERSIONS:
         raise ValueError("Unsupported LuckPerms version")

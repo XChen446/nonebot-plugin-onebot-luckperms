@@ -136,7 +136,7 @@ async def test_fixed_release_anonymous_and_fresh_cache(monkeypatch, tmp_path):
     assert session.closed
 
 
-@pytest.mark.parametrize("version", [None, "", "latest", "latest-compatible", "5.5.94", "https://invalid/secret", 12])
+@pytest.mark.parametrize("version", [None, "", "latest-compatible", "5.5.94", "https://invalid/secret", 12])
 async def test_unsupported_before_any_io(monkeypatch, tmp_path, version):
     def forbidden(*args, **kwargs):
         pytest.fail("must reject version before I/O")

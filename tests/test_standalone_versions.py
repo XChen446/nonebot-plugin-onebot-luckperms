@@ -7,6 +7,7 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms.standalone.versions import (
     ALLOWED_BLOB_HOSTS,
+    bridge_source,
     ArtifactPin,
     LATEST_COMPATIBLE,
     MAX_ARTIFACT_BYTES,
@@ -18,10 +19,19 @@ from nonebot_plugin_onebot_luckperms.standalone.versions import (
 )
 
 
-@pytest.mark.parametrize("value", [None, "", "latest-compatible", "5.5.93"])
-def test_default_and_explicit_latest_compatible(value):
+@pytest.mark.parametrize("value", [None, "", "5.5.93"])
+def test_default_and_explicit_reviewed(value):
     assert LATEST_COMPATIBLE == "5.5.93"
     assert resolve_version(value) is VERSIONS["5.5.93"]
+
+
+def test_latest_is_not_resolved_offline():
+    """`latest` means the newest upstream release, so this offline map must not
+    answer for it; discover.resolve_latest_async resolves it live instead."""
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="^Unsupported LuckPerms version$"):
+        resolve_version("latest")
 
 
 def test_legacy_version_is_explicit_and_pairs_same_rest_extension():
@@ -35,7 +45,7 @@ def test_legacy_version_is_explicit_and_pairs_same_rest_extension():
 
 
 @pytest.mark.parametrize("value", [
-    "latest", "LATEST-COMPATIBLE", " 5.5.93", "5.5.93 ", "\n5.5.93",
+    "latest-compatible", "LATEST", " 5.5.93", "5.5.93 ", "\n5.5.93",
     "v5.5.93", "5.5.093", "5.5.94", "5.5", "5.5.*", ">=5.5.15",
     "5.5.15,5.5.93", "5.5.93-SNAPSHOT", "https://ghcr.io/luckperms/luckperms",
     "file:///tmp/luckperms.jar", "../5.5.93", 55593, True, [], {}, "secret-version-value", object(),
@@ -127,3 +137,21 @@ def test_invalid_pin_metadata_is_rejected():
     ):
         with pytest.raises(ValueError):
             replace(pin, **changes)
+
+
+def test_bridge_source_keeps_reviewed_versions_exact():
+    """A pinned version must never borrow another bridge build."""
+    for version in VERSIONS:
+        assert bridge_source(version) == (version, False)
+
+
+def test_bridge_source_falls_back_only_for_unreviewed_versions():
+    """A `latest`-discovered version has no bridge of its own; borrow and degrade."""
+    assert "5.5.94" not in VERSIONS
+    assert bridge_source("5.5.94") == (LATEST_COMPATIBLE, True)
+
+
+def test_bridge_source_fallback_is_the_newest_reviewed_build():
+    source, degraded = bridge_source("6.0.0")
+    assert degraded is True and source in VERSIONS
+    assert source == LATEST_COMPATIBLE

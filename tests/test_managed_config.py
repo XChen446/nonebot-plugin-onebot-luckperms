@@ -131,7 +131,7 @@ def test_directory_and_command_fields_reject_none(config_api, field):
 
 
 @pytest.mark.parametrize("mode", ["external", "managed"])
-@pytest.mark.parametrize("value", [None, "", "latest-compatible", "5.5.15", "5.5.93"])
+@pytest.mark.parametrize("value", [None, "", "latest", "5.5.15", "5.5.93"])
 def test_version_selectors_are_deferred_without_io(config_api, no_side_effects, mode, value):
     model, _ = config_api
     assert model(oblp_backend_mode=mode, oblp_standalone_version=value).oblp_standalone_version == value

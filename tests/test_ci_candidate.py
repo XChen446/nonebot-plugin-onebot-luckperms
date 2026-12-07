@@ -26,6 +26,8 @@ def test_latest_independent_route(tmp_path, monkeypatch):
     monkeypatch.setattr(ci, 'main', lambda argv: called.append(argv) or 7)
     assert compat.main(['--version','latest','--cache',str(tmp_path),'--output',str(tmp_path)]) == 7
     assert called
+    # CI keeps its own candidate route for latest. The runtime no longer answers
+    # for latest offline at all, so the two cannot be confused.
     with pytest.raises(ValueError):
         compat.versions_module().resolve_version('latest')
 
