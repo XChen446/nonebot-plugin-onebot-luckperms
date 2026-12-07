@@ -54,7 +54,10 @@ async def test_root_cancellation_has_no_failure_snapshot(lifecycle):
 
 
 async def test_root_late_cleanup_error_visible_and_original_list_stable(lifecycle, monkeypatch, caplog):
-    monkeypatch.setattr(root, "_CLEANUP_TIMEOUT", 0.01)
+    # The closer never completes, so the exact window does not change what is
+    # asserted. Keep it wide enough that runner scheduling cannot exhaust it
+    # before the cleanup loop reaches its deadline branch.
+    monkeypatch.setattr(root, "_CLEANUP_TIMEOUT", 0.25)
     entered, release = asyncio.Event(), asyncio.Event()
     class Resource:
         async def close(self):

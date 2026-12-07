@@ -335,7 +335,10 @@ async def test_cancel_during_failed_init_cleanup_chains_primary(lifecycle, cance
 
 async def test_cleanup_deadline_does_not_deadlock_on_cancel_resistant_closer(lifecycle, monkeypatch):
     await plugin._init()
-    monkeypatch.setattr(plugin, "_CLEANUP_TIMEOUT", 0.02)
+    # The closer below never finishes, so any deadline value produces the same
+    # assertion. Keep the window wide enough that scheduling on a loaded runner
+    # cannot consume it before the cleanup loop reaches the deadline check.
+    monkeypatch.setattr(plugin, "_CLEANUP_TIMEOUT", 0.25)
     entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     async def resistant_close():
         entered.set()
@@ -405,7 +408,9 @@ async def test_external_mode_without_editor_owns_only_rest_client(lifecycle, mon
 
 async def test_repeated_shutdown_cancel_keeps_original_deadline(lifecycle, monkeypatch):
     await plugin._init()
-    monkeypatch.setattr(plugin, "_CLEANUP_TIMEOUT", 0.02)
+    # As above: the closer never completes, so the window only needs to be large
+    # enough that scheduling cannot consume it first.
+    monkeypatch.setattr(plugin, "_CLEANUP_TIMEOUT", 0.25)
     entered, release = asyncio.Event(), asyncio.Event()
     async def close():
         entered.set()
