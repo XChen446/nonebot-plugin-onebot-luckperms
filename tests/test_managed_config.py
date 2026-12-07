@@ -19,8 +19,7 @@ TIMEOUTS = (
     ("oblp_standalone_shutdown_timeout", 10.0, 60),
 )
 STRING_FIELDS = (
-    "oblp_standalone_version", "oblp_standalone_cache_dir",
-    "oblp_standalone_data_dir", "oblp_java_command",
+    "oblp_standalone_version", "oblp_java_command",
 )
 
 
@@ -47,18 +46,20 @@ def no_side_effects(monkeypatch):
     monkeypatch.setattr(subprocess, "Popen", forbidden)
 
 
-def test_external_defaults_preserve_existing_connection(config_api, no_side_effects):
+def test_defaults_select_managed_backend(config_api, no_side_effects):
     model, _ = config_api
     config = model()
-    assert config.oblp_backend_mode == "external"
+    assert config.oblp_backend_mode == "managed"
     assert config.oblp_rest_url == "http://127.0.0.1:8080"
     assert config.oblp_rest_api_key == ""
     assert config.oblp_request_timeout == 10.0
     assert config.oblp_context_timeout == 5.0
     assert config.oblp_editor_timeout == 30.0
     assert config.oblp_standalone_version == "5.5.93"
-    assert config.oblp_standalone_cache_dir == config.oblp_standalone_data_dir == ""
     assert config.oblp_java_command == "java"
+    # Storage paths belong to localstore; this plugin exposes no path settings.
+    assert not hasattr(config, "oblp_standalone_cache_dir")
+    assert not hasattr(config, "oblp_standalone_data_dir")
     assert not hasattr(config, "oblp_standalone_download_timeout")
     for field, default, _ in TIMEOUTS:
         assert getattr(config, field) == default
@@ -69,13 +70,10 @@ def test_explicit_managed_fields_are_preserved(config_api, no_side_effects):
     model, _ = config_api
     config = model(
         oblp_backend_mode="managed", oblp_standalone_version="5.5.15",
-        oblp_standalone_cache_dir="cache dir", oblp_standalone_data_dir="data dir",
         oblp_java_command="custom-java",
     )
     assert config.oblp_backend_mode == "managed"
     assert config.oblp_standalone_version == "5.5.15"
-    assert config.oblp_standalone_cache_dir == "cache dir"
-    assert config.oblp_standalone_data_dir == "data dir"
     assert config.oblp_java_command == "custom-java"
 
 

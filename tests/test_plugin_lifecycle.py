@@ -475,8 +475,7 @@ async def test_service_binding_failure_releases_started_owner_before_client_cons
 
 def test_actual_external_factory_performs_no_localstore_or_service_construction(monkeypatch):
     import nonebot_plugin_onebot_luckperms.standalone.runtime as runtime
-    from nonebot_plugin_onebot_luckperms.config import OBLPConfig
-    assert OBLPConfig().oblp_backend_mode == "external"
+    # Selected explicitly: the default is managed, so this must not rely on it.
     monkeypatch.setattr(plugin.plugin_config, "oblp_backend_mode", "external")
     def unexpected(*args, **kwargs):
         pytest.fail("external factory must not consult paths or construct managed service")
@@ -486,19 +485,11 @@ def test_actual_external_factory_performs_no_localstore_or_service_construction(
     assert plugin._create_startup_service() is None
 
 
-@pytest.mark.parametrize("explicit_cache", [False, True])
-@pytest.mark.parametrize("explicit_data", [False, True])
-def test_actual_managed_factory_passes_config_and_independent_localstore_defaults(
-    monkeypatch, tmp_path, explicit_cache, explicit_data,
-):
+def test_actual_managed_factory_takes_paths_from_localstore(monkeypatch, tmp_path):
     import nonebot_plugin_onebot_luckperms.standalone.runtime as runtime
     monkeypatch.setattr(plugin.plugin_config, "oblp_backend_mode", "managed")
     cache = tmp_path / "cache"
     data = tmp_path / "data"
-    configured_cache = str(tmp_path / "configured-cache") if explicit_cache else ""
-    configured_data = str(tmp_path / "configured-data") if explicit_data else ""
-    monkeypatch.setattr(plugin.plugin_config, "oblp_standalone_cache_dir", configured_cache)
-    monkeypatch.setattr(plugin.plugin_config, "oblp_standalone_data_dir", configured_data)
     cache_default, data_default = Mock(return_value=cache), Mock(return_value=data)
     monkeypatch.setattr(plugin.localstore, "get_plugin_cache_dir", cache_default)
     monkeypatch.setattr(plugin.localstore, "get_plugin_data_dir", data_default)
@@ -506,13 +497,13 @@ def test_actual_managed_factory_passes_config_and_independent_localstore_default
     constructor = Mock(return_value=owner)
     monkeypatch.setattr(runtime, "ManagedStandalone", constructor)
     assert plugin._create_startup_service() is owner
+    # Storage paths are localstore's job; the plugin adds no override of its own.
     constructor.assert_called_once_with(
         plugin.plugin_config,
-        cache_dir=configured_cache or str(cache),
-        data_dir=configured_data or str(data / "standalone"),
+        cache_dir=str(cache),
+        data_dir=str(data / "standalone"),
     )
-    assert cache_default.call_count == int(not explicit_cache)
-    assert data_default.call_count == int(not explicit_data)
+    assert cache_default.call_count == data_default.call_count == 1
     assert not cache.exists() and not data.exists()  # no actual process/file setup
 
 

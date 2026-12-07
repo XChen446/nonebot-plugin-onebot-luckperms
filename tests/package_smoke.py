@@ -119,10 +119,10 @@ def _guarded_smoke(loop):
     if fields is None:
         fields = module.OBLPConfig.__fields__
     if "oblp_backend_mode" in fields:
-        assert config.oblp_backend_mode == "external"
-        managed = module.OBLPConfig(oblp_backend_mode="managed")
+        assert config.oblp_backend_mode == "managed"
+        external = module.OBLPConfig(oblp_backend_mode="external")
         from nonebot_plugin_onebot_luckperms.standalone.versions import resolve_version
-        assert resolve_version(managed.oblp_standalone_version) is not None
+        assert resolve_version(external.oblp_standalone_version) is not None
         assert resolve_version(None) == resolve_version("")
         try:
             module.OBLPConfig(oblp_backend_mode="invalid")
