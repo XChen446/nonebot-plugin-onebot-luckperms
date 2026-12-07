@@ -399,13 +399,12 @@ class ManagedStandalone:
             return value
 
     async def _wait_ready(self, version):
-        # Bridge readiness gets a bounded number of attempts. A Jar whose
-        # extension refuses to load never listens on that port, so waiting on it
-        # indefinitely would stall startup on a capability the backend does not
-        # need. Once the bound is spent the bridge is marked degraded and REST
-        # readiness decides.
-        bridge_attempts = 0
-        max_bridge_attempts = 3
+        # A Jar whose extension refuses to load never listens on its port, so the
+        # bridge probe cannot be trusted to succeed eventually. But a healthy
+        # bridge can take a while to come up on a loaded runner, so the give-up
+        # decision is time-based, not attempt-based.
+        bridge_probe_window = 15.0
+        bridge_probe_started = None
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=min(2.0, self.config.oblp_request_timeout)), trust_env=False) as session:
             while True:
                 if not self._process.alive:
@@ -417,8 +416,9 @@ class ManagedStandalone:
                     # Without an extension nothing listens on the editor port, so
                     # readiness cannot probe it. The endpoint stays wired for callers;
                     # their requests simply meet the degraded result.
-                    if self.bridge_installed and bridge_attempts < max_bridge_attempts:
-                        bridge_attempts += 1
+                    if self.bridge_installed:
+                        if bridge_probe_started is None:
+                            bridge_probe_started = asyncio.get_running_loop().time()
                         bridge = await self._health(session, self._bridge_url, self._bridge_key)
                         if not self._process.alive:
                             raise ManagedStandaloneError("Owned Standalone exited during readiness")
@@ -432,6 +432,7 @@ class ManagedStandalone:
                         if bridge["healthy"] is False:
                             await asyncio.sleep(0.05)
                             continue
+                        bridge_probe_started = None
                     rest = await self._health(session, self._rest_url, self._rest_key)
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")
@@ -441,9 +442,10 @@ class ManagedStandalone:
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")
                     await asyncio.sleep(0.05)
-                    if bridge_attempts >= max_bridge_attempts and self.bridge_installed:
-                        # The extension is not serving this port. Degrade the editor
-                        # instead of stalling the backend on it, and let REST decide.
+                    if (self.bridge_installed and bridge_probe_started is not None
+                            and asyncio.get_running_loop().time() - bridge_probe_started >= bridge_probe_window):
+                        # The extension never served this port within the window.
+                        # Degrade the editor instead of stalling the backend on it.
                         self.bridge_installed = False
                         self.bridge_degraded = True
                         if self.bridge_fault is None:

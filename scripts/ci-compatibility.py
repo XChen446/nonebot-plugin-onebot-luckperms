@@ -465,6 +465,11 @@ def worker(version, cache, result_path, fresh_bridge=None, candidate=None):
                 report["stage"] = stage
         if type(error).__name__ in {"ManagedStandaloneError", "ManagedProcessError"}:
             report["lifecycle_error"] = str(error)  # these production errors are payload-free
+        if os.environ.get("OBLP_CI_DEBUG_TRACEBACK") == "1":
+            # Opt-in, stderr only: never written to the result artifact, so no
+            # payload can reach a stored report. Used to diagnose a failing stage.
+            import traceback
+            traceback.print_exc()
     try:
         result_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     except Exception as error:
