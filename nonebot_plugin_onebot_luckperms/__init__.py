@@ -20,7 +20,7 @@ from .core.context_provider import register_context_provider, ContextProvider
 from .adapter import set_resolver, require, require_any, require_all, get_context, check_permission_result, get_check_result
 from .adapter.context import LPContext
 
-__version__ = "0.2.3"
+__version__ = "0.2.4"
 plugin_config = get_plugin_config(OBLPConfig)
 PLUGIN_MESSAGE_FILE = str(localstore.get_plugin_data_file("messages.yml"))
 
