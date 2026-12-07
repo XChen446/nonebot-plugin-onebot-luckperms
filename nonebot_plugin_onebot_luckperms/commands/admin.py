@@ -114,7 +114,7 @@ def _error_text(result, *, entity=False):
     key = "target_not_found" if entity and not result.write_attempted and fault.category == "http" and fault.status == 404 else format_fault(fault, result)
     text = msg(key, usage="/lp help")
     if fault.phase == "preread" and not result.write_attempted:
-        text += " 预读失败，未发送写请求。"
+        text += "（预读失败，未发送写请求。）"
     return text
 
 
@@ -124,43 +124,69 @@ def _reserved_group(name):
 
 def _guard_group(kind, subject):
     if kind == 'group' and _reserved_group(subject):
-        raise CommandUsageError('内建环境名单组由启动配置管理，禁止手动修改')
+        raise CommandUsageError('内建环境名单组由启动配置管理，不能手动修改。')
 
 
 def _guard_nodes(kind, subject, nodes):
     _guard_group(kind, subject)
     if any(n.key.lower() == 'group.' + ENV_SUPERUSERS_GROUP for n in nodes):
-        raise CommandUsageError('禁止修改内建环境名单组继承；请修改 SUPERUSERS 后重启')
+        raise CommandUsageError('不能修改内建环境名单组的继承。请改 SUPERUSERS 后重启。')
 
 CLP = None
-HELP = """官方 LuckPerms REST 管理命令：
-/lp help（公开用法） | whoami（自己的账号与UUID）
-/lp info | sync [user] | check <user> <node> [key=value ...]
-/lp createuser <user> | deleteuser <user> | listusers
-/lp creategroup <name> | deletegroup <name> | listgroups
-/lp createtrack <name> | deletetrack <name> | listtracks
-/lp user <user> create|delete|info|check <node> [context ...]
-/lp user <user> promote|demote <track> [context ...]
-/lp user <user> permission info|check|set|unset|settemp|unsettemp ...
-/lp group <name> create|delete|info|listmembers
-/lp group <name> permission info|check|set|unset|settemp|unsettemp ...
-/lp user|group <id> parent info|add|remove|set|clear [context ...]
-/lp group <name> setweight <integer> [context ...]
-/lp group <name> setdisplayname <quoted name> [context ...]
-/lp track <name> create|delete|info|set <groups...>|append <group>|remove <group>|clear
-/lp tree <user|group> <id>：仅展示官方直接节点，不计算继承
-permission set <node> [true|false] [context ...]
-permission unset|unsettemp <node> [context ...]
-permission settemp <node> <true|false> <positive duration: s/m/h/d> [context ...]
-parent add|remove|set <group> [context ...]；clear [context ...]
-user 为平台ID（默认 onebot_v11）、platform:<platform>:<id> 或 uuid:<uuid>。
-相同key可多值context；删除仅匹配完全相同context；unset仅永久、unsettemp仅临时。
-permission写仅权限/regex权限；不允许group/weight/displayname/meta/prefix/suffix保留前缀。
-parent操作仅永久继承节点；set不影响临时节点。写操作非原子，失败不自动重试/回滚。
-sync仅推送官方messaging更新，不代表本地重载；可能不支持。
-编辑器（需官方Java桥）：/lp editor | user <id> editor | group <name> editor | applyedits <code>。
-编辑器只编辑既有用户/组节点；实时连接需 /lp trusteditor <确认码>，手动应用码仍可使用。
-不支持：rename/clone/primarygroup/meta/跨实体事务。"""
+HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里只做转发。
+
+查自己
+  /lp whoami          你的账号、权限主体和当前角色
+  /lp info            后端健康状况
+
+查权限
+  /lp check <用户> <节点> [上下文 ...]
+  /lp user <用户> permission info|check <节点> [上下文 ...]
+  /lp group <组名> permission info|check <节点> [上下文 ...]
+
+授权
+  用户和组各有一套，写法相同。
+  把 user <用户> 换成 group <组名> 即可。
+  permission set <节点> [true|false] [上下文 ...]
+  permission unset <节点> [上下文 ...]
+  permission settemp <节点> <true|false> <时长> [上下文 ...]
+  permission unsettemp <节点> [上下文 ...]
+
+继承：子级写组名，等价于原版的 group.<组名> 节点
+  /lp user <用户> parent add|remove <组名> [上下文 ...]
+  /lp user <用户> parent info|clear [上下文 ...]
+
+其它
+  /lp createuser|deleteuser|creategroup|deletegroup|createtrack|deletetrack <名字>
+  /lp listusers|listgroups|listtracks
+  /lp user <用户> promote|demote <轨道> [上下文 ...]
+  /lp group <组名> setweight <整数> | setdisplayname <加引号的名称> | listmembers
+  /lp track <轨道> set|append|remove|clear ...
+  /lp tree <user|group> <名字>    只看官方直接节点，不展开继承
+  /lp sync [user]                 通知官方推送变更，不代表本地重载
+
+编辑器（需要官方 Java 编辑扩展）
+  /lp editor | /lp user <用户> editor | /lp group <组名> editor
+  /lp applyedits <应用码> | /lp trusteditor <确认码>
+
+用户标识
+  可以是裸平台 ID（默认 onebot_v11）、platform:<平台>:<id> 或 uuid:<UUID>。
+  同一个 key 可以带多个上下文值。
+  删除时只匹配完全相同的上下文。
+
+节点类别
+  unset 只删永久节点。unsettemp 只删临时节点。两者不能互相替代。
+  permission 只写权限和 regex 权限节点。
+  permission 不能改 group/weight/displayname/meta/prefix/suffix。
+
+继承节点
+  parent 只写永久继承节点。set 不改动临时节点。
+
+写入行为
+  写操作非原子。先删后加不是事务。
+  失败后不自动重试或回滚。
+  不支持：rename、clone、primarygroup、meta/prefix/suffix 编辑、跨实体事务。
+  授权节点只在业务插件用 require() 检查时，才限制对应功能。"""
 
 
 class CommandUsageError(ValueError):
@@ -200,7 +226,7 @@ def _parse_context(args):
     pairs = []
     for item in args:
         if "=" not in item:
-            raise CommandUsageError("上下文必须为 key=value，不接受未识别参数")
+            raise CommandUsageError("上下文必须写成 key=value，每一个键都要能识别。")
         key, value = item.split("=", 1)
         if not key or not value:
             raise CommandUsageError("上下文key/value不能为空")
@@ -335,10 +361,10 @@ async def _dispatch(bot, event, matcher, parts):
         from .editor import handle_editor, handle_apply, handle_trust
         manager = get_editor_manager()
         if manager is None:
-            await matcher.send('编辑器桥未配置或不可用；请管理员安装官方Java编辑扩展并配置 OBLP_EDITOR_BRIDGE_URL/KEY')
+            await matcher.send('编辑桥不可用。请管理员安装官方 Java 编辑扩展，并配置 OBLP_EDITOR_BRIDGE_URL 和 OBLP_EDITOR_BRIDGE_KEY。')
             return
         if cmd == 'editor':
-            _need(args, 0, 'editor 不接受额外参数', 0)
+            _need(args, 0, 'editor', 0)
             await handle_editor(bot, event, matcher, manager, {'type': 'global'})
         elif cmd == 'trusteditor':
             _need(args, 1, 'trusteditor <信任确认码>', 1)
@@ -348,7 +374,7 @@ async def _dispatch(bot, event, matcher, parts):
             await handle_apply(bot, event, matcher, manager, args[0])
         return
     if cmd in {"rename", "clone", "bootstrap"}:
-        await matcher.send("不支持此操作：固定官方REST无安全契约；bootstrap须独立部署处理")
+        await matcher.send("这个操作需要单独部署处理：官方 REST 没有对应的安全契约。用 /lp help 查看可用命令。")
         return
     if cmd in {'whoami', 'identity'}:
         from ..adapter.identity import get_resolver, subject_uuid
@@ -357,7 +383,7 @@ async def _dispatch(bot, event, matcher, parts):
             tracker = _tracker(matcher)
             if tracker is not None:
                 tracker.uninitialized()
-            await matcher.send('身份解析器未初始化，请联系管理员')
+            await matcher.send('身份解析器还没有初始化，请联系管理员。')
             return
         async def resolve_identity():
             identity = await resolver.resolve(bot, event)
@@ -382,20 +408,20 @@ async def _dispatch(bot, event, matcher, parts):
         kind, action = aliases[cmd]
         return await _dispatch(bot, event, matcher, [kind, args[0], action])
     if cmd in {"user", "group", "track"}:
-        _need(args, 2, "使用 /lp user|group|track <id> <action>")
+        _need(args, 2, "user|group|track <标识> <操作>")
         action = args[1].lower()
         tail = args[2:]
         if action == 'editor' and cmd in {'user', 'group'}:
-            _need(tail, 0, 'editor 不接受额外参数', 0)
+            _need(tail, 0, 'editor', 0)
             from ..editor.sessions import get_editor_manager
             from .editor import handle_editor
             manager = get_editor_manager()
             if manager is None:
-                await matcher.send('编辑器桥未配置或不可用；请管理员配置 OBLP_EDITOR_BRIDGE_URL/KEY')
+                await matcher.send('编辑桥不可用。请管理员配置 OBLP_EDITOR_BRIDGE_URL 和 OBLP_EDITOR_BRIDGE_KEY。')
                 return
             target = _subject(args[0]) if cmd == 'user' else _name(args[0])
             if cmd == 'group' and _reserved_group(target):
-                raise CommandUsageError('内建环境名单组不允许编辑')
+                raise CommandUsageError('内建环境名单组不允许编辑。')
             await handle_editor(bot, event, matcher, manager, {'type': cmd, 'id': target})
             return
         supported = {"create", "delete", "info"}
@@ -408,15 +434,15 @@ async def _dispatch(bot, event, matcher, parts):
             else:
                 supported |= {"setweight", "setdisplayname", "listmembers"}
         if action not in supported:
-            await matcher.send("不支持此操作：固定官方REST无安全契约；使用 /lp help")
+            await matcher.send("这个操作需要单独部署处理：官方 REST 没有对应的安全契约。用 /lp help 查看可用命令。")
             return
         suffix = action
         if action in {"permission", "parent"}:
-            _need(tail, 1, "需要节点子操作；使用 /lp help")
+            _need(tail, 1, "这里还需要一个子操作（如 info、set）。用 /lp help 查看用法")
             sub = tail[0].lower()
             valid = {"info", "set", "unset", "settemp", "unsettemp", "check"} if action == "permission" else {"info", "add", "remove", "set", "clear"}
             if sub not in valid:
-                await matcher.send("不支持此节点子操作；使用 /lp help")
+                await matcher.send("不支持这个子操作。用 /lp help 查看用法。")
                 return
             suffix += "." + sub
         if not await _check_lp(bot, event, matcher, f"luckperms.{cmd}.{suffix}"):
@@ -426,7 +452,7 @@ async def _dispatch(bot, event, matcher, parts):
             tracker = _tracker(matcher)
             if tracker is not None:
                 tracker.uninitialized()
-            await matcher.send("官方后端未初始化")
+            await matcher.send("官方服务还没有初始化完成，请稍后再试。")
             return
         entity_id = _subject(args[0]) if cmd == "user" else _name(args[0])
         if cmd == 'group' and action not in {'info', 'check', 'listmembers'} and not (action in {'permission', 'parent'} and tail[0].lower() in {'info', 'check'}):
@@ -443,7 +469,7 @@ async def _dispatch(bot, event, matcher, parts):
         node = f"luckperms.{cmd}"
     else:
         if await _check_lp(bot, event, matcher, "luckperms.help"):
-            await matcher.send("未知命令；使用 /lp help")
+            await matcher.send("没有这条命令。用 /lp help 查看用法。")
         return
     if not await _check_lp(bot, event, matcher, node):
         return
@@ -452,19 +478,19 @@ async def _dispatch(bot, event, matcher, parts):
         tracker = _tracker(matcher)
         if tracker is not None:
             tracker.uninitialized()
-        await matcher.send("官方后端未初始化")
+        await matcher.send("官方服务还没有初始化完成，请稍后再试。")
         return
     if cmd in list_kinds:
-        _need(args, 0, "list不接受参数", 0)
+        _need(args, 0, "list", 0)
         method = {"user": client.list_users, "group": client.list_groups, "track": client.list_tracks}[list_kinds[cmd]]
         await matcher.send(_dump(await _run(matcher, "read", method)))
     elif cmd == "info":
-        _need(args, 0, "info不接受参数", 0)
-        await matcher.send("官方REST health:\n" + _dump(await _run(matcher, "health", client.health)))
+        _need(args, 0, "info", 0)
+        await matcher.send("官方服务健康检查：\n" + _dump(await _run(matcher, "health", client.health)))
     elif cmd == "sync":
         _need(args, 0, "sync [user]", 1)
         await _run(matcher, "write", client.push_update, _subject(args[0]) if args else None, write=True)
-        await matcher.send("官方messaging更新已接受；不代表同步完成或本地重载")
+        await matcher.send("官方已接受同步请求。这只是推送确认，同步可能尚未完成。")
     elif cmd == "check":
         _need(args, 2, "check <user> <node> [context ...]")
         await _cmd_check(matcher, client, _subject(args[0]), args[1], args[2:])
@@ -474,7 +500,7 @@ async def _dispatch(bot, event, matcher, parts):
             raise CommandUsageError("tree <user|group> <id>")
         target = _subject(args[1]) if args[0] == "user" else _name(args[1])
         nodes = await _run(matcher, "read", client.get_nodes, args[0], target, entity=True)
-        await matcher.send("仅官方直接节点（不解析继承树）:\n" + _dump([n.to_payload() for n in nodes]))
+        await matcher.send("只列出官方直接节点，不展开继承：\n" + _dump([n.to_payload() for n in nodes]))
 
 
 async def _cmd_entity(matcher, client, kind, entity_id, action, args):
@@ -491,16 +517,16 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
         _need(args, 1, "check <node> [context ...]")
         return await _cmd_check(matcher, client, entity_id, args[0], args[1:], kind=kind)
     if action in {"create", "delete", "info"}:
-        _need(args, 0, f"{action}不接受额外参数", 0)
+        _need(args, 0, f"{action}", 0)
         if action == "create":
             if kind == "user":
                 result = await _run(matcher, "write", client.create_user, entity_id, subject_username(entity_id), write=True)
             else:
                 result = await _run(matcher, "write", client.create_group, entity_id, write=True)
-            await matcher.send("官方创建结果:\n" + _dump(result))
+            await matcher.send("官方返回的创建结果：\n" + _dump(result))
         elif action == "delete":
             await _run(matcher, "write", getattr(client, f"delete_{kind}"), entity_id, write=True)
-            await matcher.send("官方删除请求完成；不承诺跨实体级联清理")
+            await matcher.send("官方删除请求已完成。跨实体的级联清理不在保证范围内。")
         else:
             await matcher.send(_dump(await _run(matcher, "read", getattr(client, f"get_{kind}"), entity_id, entity=True)))
     elif action in {"promote", "demote"}:
@@ -527,8 +553,8 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
                 tracker.result = OperationResult("unknown", True, unconfirmed, Fault("internal", "write", "command"))
         await matcher.send("官方track结果:\n" + _dump(result))
     elif action == "listmembers":
-        _need(args, 0, "listmembers不接受额外参数", 0)
-        await matcher.send("官方继承节点搜索（不是有效成员推导）:\n" + _dump(await _run(matcher, "read", client.search_users, group=entity_id)))
+        _need(args, 0, "listmembers", 0)
+        await matcher.send("官方返回的继承节点搜索结果（不是推导出的有效成员）：\n" + _dump(await _run(matcher, "read", client.search_users, group=entity_id)))
     elif action in {"setweight", "setdisplayname"}:
         _need(args, 1, f"{action} <value> [context ...]")
         context = _parse_context(args[1:])
@@ -540,7 +566,7 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
                     raise ValueError
                 value = str(weight)
             except ValueError:
-                raise CommandUsageError("weight必须为32位有符号整数") from None
+                raise CommandUsageError("权重必须是 32 位有符号整数。") from None
         else:
             value = args[0]
         nodes = await _run(matcher, "preread", client.get_nodes, kind, entity_id, entity=True)
@@ -551,10 +577,10 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
 async def _remove_selected(matcher, client, kind, entity_id, selected):
     _guard_nodes(kind, entity_id, selected)
     if not selected:
-        await matcher.send("无匹配节点，未发送写请求")
+        await matcher.send("没有匹配到节点。这次没有发出写请求。")
         return
     await _run(matcher, "remove", client.remove_nodes, kind, entity_id, selected, write=True)
-    await matcher.send(f"官方精确删除请求完成（{len(selected)}节点；非原子bulk，不承诺事务）")
+    await matcher.send(f"官方精确删除已完成（{len(selected)} 个节点）。这批写入逐步执行，请按需核对。")
 
 
 async def _replace_selected(matcher, client, kind, entity_id, selected, new_node):
@@ -566,16 +592,16 @@ async def _replace_selected(matcher, client, kind, entity_id, selected, new_node
         except Exception as exc:
             tracker = _tracker(matcher) or OperationTracker(phase="remove", write_attempted=True)
             result = tracker.result or tracker.fail(exc)
-            await matcher.send("非原子替换：删除失败，未尝试添加；" + _error_text(result))
+            await matcher.send("替换未完成：删除失败，添加未执行。原因：" + _error_text(result))
             return
     try:
         await _run(matcher, "add", client.add_nodes, kind, entity_id, [new_node], merge_strategy="none", write=True)
     except Exception as exc:
         tracker = _tracker(matcher) or OperationTracker(phase="add", write_attempted=True, completed_steps=["remove"] if selected else [])
         result = tracker.result or tracker.fail(exc)
-        await matcher.send("非原子替换：新节点添加未确认完成；未回滚；" + _error_text(result))
+        await matcher.send("替换只完成一半：旧节点已删除，新节点结果未知。请查询官方状态，然后手动补齐。原因：" + _error_text(result))
         return
-    await matcher.send("官方节点写请求完成；读取/删除/添加非原子，未承诺事务")
+    await matcher.send("官方节点写入请求已完成。读取、删除、添加这三步各自独立。失败后需要你手动恢复。")
 
 
 async def _cmd_permission(matcher, client, entity_id, is_user, args):
@@ -587,13 +613,13 @@ async def _cmd_permission(matcher, client, entity_id, is_user, args):
         _need(tail, 1, "permission check <node> [context ...]")
         return await _cmd_check(matcher, client, entity_id, tail[0], tail[1:], kind=kind)
     if action == "info":
-        _need(tail, 0, "permission info不接受参数", 0)
+        _need(tail, 0, "permission info", 0)
         nodes = await _run(matcher, "read", client.get_nodes, kind, entity_id, entity=True)
         await matcher.send(_dump([n.to_payload() for n in nodes]))
         return
     if action not in {"set", "unset", "settemp", "unsettemp"}:
-        raise CommandUsageError("不支持此permission操作")
-    _need(tail, 1, "需要节点key；使用 /lp help")
+        raise CommandUsageError("不支持这个 permission 操作。")
+    _need(tail, 1, "还需要一个节点 key。用 /lp help 查看用法")
     _guard_group(kind, entity_id)
     key = _permission_key(tail[0])
     temporary = action in {"settemp", "unsettemp"}
@@ -622,16 +648,16 @@ async def _cmd_parent(matcher, client, entity_id, is_user, args):
     action = args[0].lower()
     tail = args[1:]
     if action == "info":
-        _need(tail, 0, "parent info不接受参数", 0)
+        _need(tail, 0, "parent info", 0)
         nodes = await _run(matcher, "read", client.get_nodes, kind, entity_id, entity=True)
         await matcher.send(_dump([n.to_payload() for n in nodes if n.key.startswith("group.")]))
         return
     if action not in {"add", "remove", "set", "clear"}:
-        raise CommandUsageError("不支持此parent操作")
+        raise CommandUsageError("不支持这个 parent 操作。")
     if action != "clear":
         _need(tail, 1, "parent add|remove|set <group> [context ...]")
         if _reserved_group(tail[0]):
-            raise CommandUsageError('禁止手动修改内建环境名单组继承或轨道')
+            raise CommandUsageError('不能手动修改内建环境名单组的继承或轨道。')
         group = _name(tail[0])
         context = _parse_context(tail[1:])
     else:
@@ -647,7 +673,7 @@ async def _cmd_parent(matcher, client, entity_id, is_user, args):
     new_node = PermissionNode(key="group." + group, contexts=context)
     if action == "add":
         await _run(matcher, "add", client.add_nodes, kind, entity_id, [new_node], merge_strategy="none", write=True)
-        await matcher.send("官方永久继承节点添加请求完成（非原子）")
+        await matcher.send("官方永久继承节点添加请求已完成（非原子写入）。")
     else:
         await _replace_selected(matcher, client, kind, entity_id, selected, new_node)
 
@@ -661,43 +687,43 @@ async def _cmd_check(matcher, client, entity_id, node_key, ctx_args, *, kind="us
 async def _cmd_track(matcher, client, name, args):
     action, tail = args[0], args[1:]
     if action in {"create", "delete", "info", "clear"}:
-        _need(tail, 0, f"track {action}不接受额外参数", 0)
+        _need(tail, 0, f"track {action}", 0)
     if action == "create":
         await matcher.send("官方创建结果:\n" + _dump(await _run(matcher, "write", client.create_track, name, write=True)))
     elif action == "delete":
         await _run(matcher, "write", client.delete_track, name, write=True)
-        await matcher.send("官方track删除请求完成")
+        await matcher.send("官方轨道的删除请求已完成。")
     elif action == "info":
         await matcher.send(_dump(await _run(matcher, "read", client.get_track, name, entity=True)))
     else:
         if action == "set":
             groups = [_name(g) for g in tail]
             if len(set(groups)) != len(groups):
-                raise CommandUsageError("track groups不能重复")
+                raise CommandUsageError("轨道里的组名不能重复。")
         elif action == "clear":
             groups = []
         elif action in {"append", "remove"}:
             _need(tail, 1, f"track {action} <group>", 1)
             if _reserved_group(tail[0]):
-                raise CommandUsageError('禁止手动修改内建环境名单组继承或轨道')
+                raise CommandUsageError('不能手动修改内建环境名单组的继承或轨道。')
             group = _name(tail[0])
             current = await _run(matcher, "preread", client.get_track, name, entity=True)
             groups = list(current["groups"])
             if action == "append":
                 if group in groups:
-                    await matcher.send("组已在track中，未写入")
+                    await matcher.send("这个组已经在轨道里了，未写入。")
                     return
                 groups.append(group)
             else:
                 if group not in groups:
-                    await matcher.send("track无匹配组，未写入")
+                    await matcher.send("轨道里没有这个组。这次没有写入。")
                     return
                 groups.remove(group)
         else:
-            raise CommandUsageError("不支持此track操作")
+            raise CommandUsageError("不支持这个 track 操作。")
         if any(_reserved_group(group) for group in groups):
-            raise CommandUsageError('轨道不得包含内建环境名单组')
+            raise CommandUsageError('轨道里不能包含内建环境名单组。')
         for group in groups:
             await _run(matcher, "preread", client.get_group, group, entity=True)
         await _run(matcher, "write", client.update_track, name, groups, write=True)
-        await matcher.send("官方track groups更新请求完成；读取/更新非原子，可能存在并发覆盖")
+        await matcher.send("官方轨道的 groups 已更新。读取和更新是非原子的，并发修改可能互相覆盖。")

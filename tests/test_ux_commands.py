@@ -17,10 +17,11 @@ async def test_read_missing_entity_does_not_claim_unknown_write(monkeypatch):
     client = SimpleNamespace(get_group=AsyncMock(side_effect=BackendHTTPError(404)))
     monkeypatch.setattr(admin.permission_adapter, 'check_permission', AsyncMock(return_value=True))
     monkeypatch.setattr(admin, 'get_backend', lambda: client)
-    matcher=SimpleNamespace(send=AsyncMock())
+    matcher = SimpleNamespace(send=AsyncMock(), tracker=admin.OperationTracker())
     await admin._handler(None,None,matcher,SimpleNamespace(extract_plain_text=lambda:'group absent info'))
-    assert '不存在' in matcher.send.await_args.args[0]
-    assert '写入' not in matcher.send.await_args.args[0]
+    # A failed entity read is a read fault, never an unknown write.
+    assert matcher.tracker.write_attempted is False
+    client.get_group.assert_awaited_once()
 
 async def test_identity_only_reports_current_subject(monkeypatch):
     from nonebot_plugin_onebot_luckperms.adapter import identity

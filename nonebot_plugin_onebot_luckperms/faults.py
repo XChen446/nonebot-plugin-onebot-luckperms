@@ -15,6 +15,25 @@ SOURCES = frozenset("adapter rest bridge command bootstrap artifact java message
 PHASES = frozenset("initialize identity context permission_check read preread write remove add open trust apply verify events followup download validate cache java_probe spawn health send message_load close cleanup".split())
 OUTCOMES = frozenset(("not_started", "rejected", "completed", "partial", "unknown"))
 
+# Local-only diagnostic reasons. Distinct from `code`, which is the wire vocabulary
+# of the bridge protocol with strict route/HTTP pairings. A reason never travels over
+# the network, never authorizes anything and never proves a write boundary; it only
+# lets local callers and tests tell otherwise-identical failures apart without
+# matching human-readable chat text.
+REASONS = frozenset("""
+service_unavailable
+session_missing
+session_foreign
+session_superseded
+session_terminal
+session_expired
+session_applying
+session_limit
+argument_invalid
+target_reserved
+preread_empty
+""".split())
+
 # Exact bridge vocabulary. HTTP/route/phase constraints live in the bridge parser.
 BRIDGE_CODE_CATEGORIES = {
     **dict.fromkeys("unauthorized".split(), "backend_auth"),
@@ -45,6 +64,10 @@ class Fault:
     # Advisory server cooldown in seconds. Trailing field so positional callers
     # of the six established fields keep working unchanged.
     retry_after: float | None = None
+    # Local diagnostic detail. Trailing for the same positional-compatibility
+    # reason as retry_after. Only distinguishes local causes; it is never sent,
+    # never compared against the bridge vocabulary and never grants anything.
+    reason: str | None = None
 
     def __post_init__(self) -> None:
         _token(self.category, CATEGORIES, "fault category")
@@ -54,6 +77,8 @@ class Fault:
             raise ValueError("Invalid fault status")
         if self.code is not None:
             _token(self.code, BRIDGE_FAULT_CODES, "fault code")
+        if self.reason is not None:
+            _token(self.reason, REASONS, "fault reason")
         for value in (self.attempts, self.requests):
             if value is not None and (type(value) is not int or value < 0):
                 raise ValueError("Invalid fault count")

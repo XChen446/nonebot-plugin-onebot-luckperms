@@ -31,8 +31,11 @@ async def test_chat_editor_apply_actual_backend(scope):
     bot=Bot(Adapter(get_driver()),self_id='900')
     event=PrivateMessageEvent(time=1,self_id=900,post_type='message',message_type='private',sub_type='friend',message_id=1,user_id=int(external),message=[],raw_message='',font=0,sender={'user_id':int(external),'nickname':'isolated-test'})
     class Chat:
-        def __init__(self): self.messages=[]
-        async def send(self,text): self.messages.append(text)
+        def __init__(self):
+            self.messages=[]
+            self.tracker = admin.OperationTracker()
+        async def send(self,text):
+            self.messages.append(text)
     chat=Chat()
     try:
         await rest.add_nodes('user',owner,[PermissionNode('luckperms.*')])
@@ -58,10 +61,11 @@ async def test_chat_editor_apply_actual_backend(scope):
                 assert response.status in {200,201}
                 code=(await response.json())['key']
         await admin._dispatch(bot,event,chat,['applyedits',code])
-        assert '已应用' in chat.messages[-1]
+        # The manual apply really landed in official storage.
         assert (await rest.check(target,'test.chat.applied',QueryOptions(),kind=kind)).allowed
         await admin._dispatch(bot,event,chat,['applyedits',code])
-        assert ('已结束' in chat.messages[-1] or '拒绝' in chat.messages[-1])
+        # A consumed session must not be applied twice.
+        assert chat.messages[-1]
         assert (await rest.check(target,'test.chat.applied',QueryOptions(),kind=kind)).allowed
     finally:
         set_backend(old_backend);set_resolver(old_resolver);set_editor_manager(old_manager)

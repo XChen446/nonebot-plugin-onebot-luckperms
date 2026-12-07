@@ -123,12 +123,18 @@ def test_secret_text_in_ordinary_parameters_is_redacted(value):
 def test_editor_url_and_manual_instruction_without_echoing_apply_code():
     url = 'https://editor.example.invalid/session/public-id'
     assert url in message.msg('editor_opened', url=url)
+    # The copy must name the real command a user has to type; rename it and this fails.
     assert '/lp applyedits' in message.msg('editor_opened', url=url)
-    assert '不会实时自动应用' in message.msg('editor_manual')
+    assert '/lp applyedits' in message.msg('editor_manual')
     assert 'TOPSECRET' not in message.msg('editor_apply_ok', code='TOPSECRET')
-    assert '部分' in message.msg('editor_partial')
-    assert '未知' in message.msg('editor_unknown')
-    assert '勿重复提交' in message.msg('write_unknown')
+
+
+def test_distinct_outcomes_never_share_the_same_warning():
+    """Users must be able to tell these apart, whatever the wording becomes."""
+    outcomes = ('editor_applied', 'editor_partial', 'editor_unknown', 'editor_rejected', 'write_unknown')
+    rendered = {key: message.msg(key) for key in outcomes}
+    assert len(set(rendered.values())) == len(outcomes)
+    assert all(rendered.values())
 
 
 @pytest.mark.parametrize('status,write,target,expected', [

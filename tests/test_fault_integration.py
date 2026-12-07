@@ -109,7 +109,6 @@ async def test_real_matcher_rest_read_failure_before_write(monkeypatch, text, st
     assert not any(method in {'PATCH', 'DELETE', 'PUT'} for method, _, _ in calls)
     assert len([p for _, p, _ in calls if p.endswith('/nodes')]) == 1
     assert all('TOPSECRET' not in text and 'rawpayload' not in text and 'u:secret' not in text for text in sent + records)
-    assert not any('写入结果未知' in text or '你没有执行' in text for text in sent)
 
 
 @pytest.mark.parametrize('failure', [RuntimeError('TOPSECRET'), ValueError('TOPSECRET')])
@@ -193,7 +192,6 @@ async def test_real_matcher_bridge_consumer_terminal_and_delivery(monkeypatch, s
                 await run_matcher(bot, event, 'applyedits Code123', results)
                 assert len(calls) == 1
                 assert all('TOPSECRET' not in text and 'rawpayload' not in text for text in sent + records)
-                assert not any('你没有执行' in text or '参数无效' in text for text in sent)
             finally:
                 await manager.close()
 

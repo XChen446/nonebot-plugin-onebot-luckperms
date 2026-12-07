@@ -1,41 +1,51 @@
 # 官方 LuckPerms 信任与实时编辑扩展
 
-仅支持官方 Standalone **5.5.15** 与 **5.5.93**，分别构建 `lp-5.5.15` 与 `lp-5.5.93` 精确产物。每个 Jar 只接受自己的实际 LP 版本，其他版本及错配 profile 均拒绝。Java 25 工具链编译为 Java 21 字节码。不含运行时反射回退，不包含 LuckPerms 公共 API、内部实现或依赖库。
+这是一个 Java 扩展，把「官方编辑器链接 → 网页生成应用码 → 聊天里提交」这条链路补回来。扩展不复制任何一套引擎。官方的权限计算、节点解析、编辑器数据生成、bytebin 会话登记和存储，仍然全部由 LuckPerms 自己负责。
 
-此扩展恢复「官方编辑器链接 → 页面生成 apply code → 聊天提交」所需的 HTTP 服务。官方权限计算、节点解析、编辑器生成、bytebin 和存储仍是唯一引擎。不调用默认 WebEditorSession.open 应用路径；实时连接用原版传输装饰器，仅握手/签名复用原版，change-request统一受控终审。手动应用码仍支持。 不提供控制台命令端点。
+它适用的版本很窄，只有官方的 **Standalone 5.5.15** 和 **Standalone 5.5.93**，各自构建出 `lp-5.5.15` 和 `lp-5.5.93` 两个精确产物。每个 Jar 只接受自己对应的那个 LuckPerms 版本，版本或 profile 对不上都会被拒绝，没有「大概能跑」的余地。工具链用 Java 25 编译，产物是 Java 21 字节码。运行时不做反射回退。依赖库也不打包，LuckPerms 的公共 API 和内部实现同样不打包。
+
+扩展走原版的正规路径。它不调用默认的 `WebEditorSession.open` 应用通道。实时连接复用原版传输装饰器，只有握手和签名沿用原版，change-request 统一走受控终审。手动应用码这条老路仍然可用。扩展不提供控制台命令端点。
 
 ## 构建和测试
 
-固定本机输入分别来自 `.cache`（5.5.15）与 `.cache`（5.5.93），均包含 `luckperms-standalone.jar`、`luckperms-internal.jar`；内部 Jar 从前者的 `luckperms-standalone.jarinjar` 提取。build 校验官方版本常量及嵌入 Jar 与 internal 的 SHA256 一致，拒绝标签与实际版本错配。官方运行时已重定位 okhttp/okio 来自相同隔离 LuckPerms 的 `data/libs`，仅作为编译 classpath。
+构建需要本机准备好两份固定输入，分别放在 `.cache`（对应 5.5.15）和 `.cache`（对应 5.5.93）里，每份都包含 `luckperms-standalone.jar` 和 `luckperms-internal.jar`。内部 Jar 从前者里的 `luckperms-standalone.jarinjar` 提取出来。
+
+build 会校验官方版本常量，并确认嵌入的 Jar 与 internal 的 SHA256 一致；标签和实际版本对不上时直接拒绝。官方运行时里重定位过的 okhttp/okio 来自同一个隔离 LuckPerms 的 `data/libs`，在这里只当作编译 classpath 使用。
 
 ```powershell
 # 工作目录为项目根；只构建，不部署。
 ./java-editor-bridge/build.ps1 -LpVersion 5.5.15 -LpCache .cache
 ./java-editor-bridge/build.ps1 -LpVersion 5.5.93 -LpCache .cache
-# 默认分别选上述缓存；可覆盖 -OfficialLibs 指向相同官方隔离运行时 libs。
-# 或 -IsolatedContainer oblp-latest-acceptance，仅 docker cp 编译依赖，不启动/部署生产。
-# 可选 Maven package；六个 test main 先由 build.ps1 执行，不能把 Surefire 0 tests 当通过证据。
+# 默认就选上面这两个缓存；也可以用 -OfficialLibs 指向同一个官方隔离运行时的 libs。
+# 或者 -IsolatedContainer oblp-latest-acceptance，只 docker cp 编译依赖，不启动也不部署生产。
+# 可选 Maven package。六个 test main 由 build.ps1 先行执行；别把 Surefire 的 0 tests 当成通过证据。
 ./java-editor-bridge/build.ps1 -LpVersion 5.5.93 -Maven
 ```
 
-产物：[5.5.15 精确 Jar](<target/lp-5.5.15/editor-bridge-1.0.0-lp-5.5.15.jar>)、[5.5.93 精确 Jar](<target/lp-5.5.93/editor-bridge-1.0.0-lp-5.5.93.jar>)。两个 profile 的 classes、compile-libs、test-classes 分开；禁止混合两版本官方 Jar 到同一 classpath。根清单 [extension.json](<src/main/resources/extension.json>) 声明 `org.oblp.editorbridge.EditorBridgeExtension`。必须交给官方 extension loader，构造参数为 LuckPerms。扩展加载早于初始数据加载，因此内部 plugin handle 延迟到健康检查/业务请求读取已存在的 default 组；未就绪时 `healthy:false` 或 503，不创建组、不轮询补数据。
+产物是 [5.5.15 精确 Jar](<target/lp-5.5.15/editor-bridge-1.0.0-lp-5.5.15.jar>) 和 [5.5.93 精确 Jar](<target/lp-5.5.93/editor-bridge-1.0.0-lp-5.5.93.jar>)。两个 profile 的 classes、compile-libs、test-classes 完全分开，**不允许把两个版本的官方 Jar 混进同一个 classpath**。
+
+根清单 [extension.json](<src/main/resources/extension.json>) 声明入口类 `org.oblp.editorbridge.EditorBridgeExtension`。这个类必须交给官方 extension loader，构造参数是 LuckPerms 实例。
+
+这里有个时序上的坑值得先说清楚：扩展的加载早于初始数据加载。所以内部的 plugin handle 被推迟到健康检查或业务请求时才去读取那个已经存在的 `default` 组。数据还没就绪时，扩展返回 `healthy:false` 或 503。它自己不建组，也不轮询补数据。
 
 ## 配置
 
 | 环境变量 | 默认 | 含义 |
 |---|---|---|
-| OBLP_EDITOR_BRIDGE_KEY | 必填 | 服务间 Bearer 密钥；不写入日志 |
-| OBLP_EDITOR_BRIDGE_LISTEN | 127.0.0.1 | 容器内可显式设 0.0.0.0 |
+| OBLP_EDITOR_BRIDGE_KEY | 必填 | 服务间 Bearer 密钥，不会写进日志 |
+| OBLP_EDITOR_BRIDGE_LISTEN | 127.0.0.1 | 容器里可以显式设成 0.0.0.0 |
 | OBLP_EDITOR_BRIDGE_PORT | 8081 | TCP 端口 |
-| OBLP_EDITOR_BRIDGE_TIMEOUT | 30 | 请求/操作期限秒，1..120 |
+| OBLP_EDITOR_BRIDGE_TIMEOUT | 30 | 请求与操作的期限（秒），取值 1 到 120 |
 
-所有端点包括健康检查要求 `Authorization: Bearer …`，对 SHA-256 固定长度摘要使用恒时比较。POST 要求 application/json，body 最多 1 MiB；拒重复 JSON 字段、NaN、嵌套深度超过 32。固定有界线程池/队列、256 会话上限、900 秒 TTL、500 holder 上限。此服务是明文 JDK HttpServer；只允许 loopback 或受控容器网络，远程接入必须由运维明确配置 TLS 代理和网络限制，不能暴露公网。
+所有端点，包括健康检查，都要求 `Authorization: Bearer ...`，校验时对 SHA-256 固定长度摘要做恒时比较。POST 要求 `application/json`，body 上限 1 MiB，并且会拒绝重复的 JSON 字段、NaN，以及嵌套深度超过 32 的请求。资源是固定有界的：有界线程池和队列、256 个会话上限、900 秒 TTL、500 个 holder 上限。
 
-**信任边界：持密钥的 NoneBot 服务有权委派 owner UUID、botId 和本次上下文。** 因而这不是面向终端用户的 Bearer，也不能向终端用户泄露密钥。Sender 非 console、UUID 非 console，任意 performCommand 总是拒绝。创建和应用独立加载用户、刷新官方 cachedData，并按 QueryOptions.contextual(contexts) 查询当前权限。
+这个服务是明文 JDK HttpServer。它只应该跑在 loopback 上或者受控的容器网络里。要远程接入，必须由运维明确配上 TLS 代理和网络访问限制。禁止直接暴露到公网。
+
+**关于信任边界**：持有密钥的 NoneBot 服务有权委派 owner UUID、botId 和本次上下文。所以这不是一个面向终端用户的 Bearer 令牌，也不能把密钥泄露给终端用户。Sender 不是 console、UUID 不是 console 的情况下，任何 performCommand 一律拒绝。创建和应用会各自独立地加载用户、刷新官方 cachedData，并按 `QueryOptions.contextual(contexts)` 查询当前权限。
 
 ## HTTP 协议
 
-`GET /health` 返回 `{healthy:bool,version:"2",luckPermsVersion:"实际官方 metadata 版本",profile:"lp-5.5.15"或"lp-5.5.93",mode:"trust_realtime"}`。profile 为编译选择，version 为协议版本，不得互相替代。Python 同伴需支持精确 `(luckPermsVersion,profile)` 配对；旧客户端若只接受 5.5.15，不能仅凭协议仍为 2 就宣称已兼容新版。
+`GET /health` 返回 `{healthy:bool, version:"2", luckPermsVersion:"实际官方 metadata 版本", profile:"lp-5.5.15" 或 "lp-5.5.93", mode:"trust_realtime"}`。这里的 `profile` 是编译期选择，`version` 是协议版本，两者不能互相替代。Python 那一侧必须支持精确的 `(luckPermsVersion, profile)` 配对。只认 5.5.15 的旧客户端，不能因为协议版本仍是 2 就宣称已经兼容新版。
 
 `POST /v1/editor/sessions`：
 
@@ -43,38 +53,44 @@
 {"owner":"12345678-1234-1234-1234-123456789012","botId":"10001","contexts":[{"key":"server","value":"qq"}],"scope":{"type":"user","id":"12345678-1234-1234-1234-123456789012"},"knownPermissions":["example.node"]}
 ```
 
-scope 可为 `global`（无 id）、`user`（UUID id）、`group`（现有规范化小写组名 id）。用户/组仅限已存在持有者，global 包括现有 users/groups 与 owner，排除保留组；超过 500 拒绝。响应：
+scope 可以是 `global`（不带 id）、`user`（UUID 作为 id）或 `group`（现有规范化小写组名作为 id）。用户和组都仅限已存在的持有者；`global` 包含现有 users/groups 以及 owner，但排除保留组；超过 500 个就拒绝。响应形如：
 
 ```json
 {"sessionId":"officialBytebinKey","url":"https://luckperms.net/editor/officialBytebinKey","expiresAt":1900000000,"scope":{"type":"global"},"snapshot":{"holders":[{"type":"group","id":"default","nodes":[{"type":"permission","key":"example.node","value":true,"context":{"server":"qq"}}]}],"tracks":[]}}
 ```
 
-expiresAt/节点 expiry 为整数 epoch 秒。snapshot 节点通过官方 NodeJsonSerializer 生成；context 是官方对象（值为字符串或字符串数组）。
+`expiresAt` 和节点 expiry 都是整数 epoch 秒。snapshot 里的节点由官方 `NodeJsonSerializer` 生成；context 是官方对象，值要么是字符串，要么是字符串数组。
 
-`POST /v1/editor/apply`：`{sessionId,code,owner,botId,contexts}`。两种 code 都只允许 ASCII 字母数字 1..128。owner/bot 必须与会话相同，本次 contexts 可变化，**本次官方授权重新判定**。代码不是授权凭据，manual proposal 可以无 signature；必须匹配已登记官方 remote session 且未完成。
+`POST /v1/editor/apply` 的 body 是 `{sessionId, code, owner, botId, contexts}`。两种 code 都只允许 ASCII 字母数字、长度 1 到 128。owner 和 bot 必须与会话一致，本次 contexts 可以变化，**官方授权会按本次情况重新判定**。代码本身不是授权凭据，所以 manual proposal 可以没有 signature；但它必须匹配一个已登记、且尚未完成的官方 remote session。
 
-成功或不确定的 HTTP 200 响应：`{sessionId,status:"applied"|"no_changes"|"partial"|"unknown",changes:整数,retryable:false}`。changes 是预检计划节点增删数，**不是 partial/unknown 的已持久化变更计数**。拒绝返回 `{status:"rejected",error:{code,message}}` 与 400/401/403/404/405/409/410/413/415/503 等状态。应用超时返回 unknown；不得自动重试，可能后台完成。
+成功或结果不确定时返回 HTTP 200，body 是 `{sessionId, status:"applied"|"no_changes"|"partial"|"unknown", changes:整数, retryable:false}`。注意 `changes` 是预检时计划增删的节点数，**不是 partial/unknown 情况下已经持久化的变更数**。拒绝时返回 `{status:"rejected", error:{code,message}}` 加上 400/401/403/404/405/409/410/413/415/503 等状态码。应用超时返回 unknown，不会自动重试，因为后台可能已经完成了。
 
 ## Trust 与实时事件
 
-`POST /v1/editor/trust` 绑定sessionId/owner/botId/当前contexts，并重新检查luckperms.trusteditor；nonce严格原版`xxxx-xxxx`小写十六进制。`POST /v1/editor/events` 返回绑定会话的有界事件、currentSessionId与expiresAt。Python每2秒监听创建聊天，不伪称私聊或动态event上下文。
+`POST /v1/editor/trust` 绑定 sessionId、owner、botId 和当前 contexts，并重新检查 `luckperms.trusteditor`。nonce 严格沿用原版的 `xxxx-xxxx` 小写十六进制格式。`POST /v1/editor/events` 返回该绑定会话的有界事件、currentSessionId 和 expiresAt。Python 侧每 2 秒在创建会话的那个聊天里监听。它按当前聊天回显，不冒充私聊。
 
-原版HELLO前pin nonce+generation+公钥；非HELLO验证原始msg签名。首次trust仅精确处理持久化lp-editor-key，wire/effective双基线不忽略其他meta；followup重新生成/登记scope与完整baseline，只有读回成功才signed applied。错误/部分/未知不假成功，半初始化close也不能遮蔽初始错误。
+在原版 HELLO 之前，先 pin 住 nonce、generation 和公钥。非 HELLO 的消息则验证原始 msg 签名。首次 trust 只精确处理持久化的 `lp-editor-key`，wire/effective 双基线不会忽略其他 meta。followup 会重新生成并登记 scope 与完整 baseline，只有读回成功才算 signed applied。出错、部分完成或结果未知时都不假装成功，半初始化的 close 也掩盖不了最初的错误。
 
-已真实原版页面完成trust、签名连接、连续两轮保存及REST两节点true；实际聊天自动信任提示、本人trusteditor、实时结果回显及官方读回亦通过。额外测试main命令与覆盖边界见[实时验收记录](../REALTIME_EDITOR_VALIDATION.md)。这些既有真实验收属于旧版历史证据，不能迁移声称新版也已完成。当前 build 对每个版本显式运行 BridgeTests、RealtimeSafetyTests、ProfileTests 与 AbiLinkageTests；新版现已独立完成真实页面trust两轮实时及官方读回，另有7项语义、3scope手动与12项安全验证；不是迁移旧版历史证据，见[升级验收](../LATEST_COMPATIBILITY_VALIDATION.md)。
+历史上确实做过真实验收。用原版页面完成 trust、建立签名连接、连续两轮保存，并通过 REST 读到两个节点为 true。聊天侧自动信任提示、本人执行 trusteditor、实时结果回显和官方读回也跑通过。这些属于**旧版本的历史证据**，不能拿来声称新版本也已完成。
+
+当前的 build 会对每个版本显式运行 BridgeTests、RealtimeSafetyTests、ProfileTests 和 AbiLinkageTests。新版独立完成了真实页面 trust 两轮实时与官方读回，另有 7 项语义、3 个 scope 手动和 12 项安全验证。这不是把旧版证据搬过来充数。这些验收的原始记录没有随仓库提供。可复现的证据是 CI 里那六个 Java 测试套件加精确 ABI 校验。
 
 ## 整批预检和实际应用
 
-1. 只接受固定已核实 payload 字段 `sessionId`、`changes` 和空删除数组；只接受 holder 的 `type,id,nodes`，未知 schema、重复 holder、新 holder、删除、track 编辑一律拒绝。
-2. 全部 baseline（包括未修改 holder）与本次官方 storage load 的正常节点集合一致，否则 409。调用原版 apply 前再次比对。session ready→applying 用锁防重放，整个桥接 apply 串行。
-3. 官方 NodeJsonSerializer 按 key 判定实际类别，而不是信任 JSON type。保留组以及指向它的 inheritance 任何增删/上下文/value/expiry 改动拒绝。未改变的受保护节点和 metadata 可原样保留。
-4. 每个实际增删节点独立要求精确权限：user/group permission set/unset/settemp/unsettemp；parent add/remove；group setweight/setdisplayname。首阶段改变其他 meta/prefix/suffix 类别，以及 temporary/false inheritance、weight、display 节点拒绝（未改变可保留）。每个变更按实际 CommandPermission 调用官方 checkModifyPerms；permission/parent 另调用 checkContext、checkGroup(holder)、checkArguments(key 或 parent group)，parent 另校验目标组 membership；最终授权复查执行同一完整检查。创建也按 USER_EDITOR/GROUP_EDITOR/EDITOR 校验 checkViewPerms 与 checkGroup，避免受限制组信息上传。
-5. 最终调用原版 `new WebEditorResponse(code,payload).apply(plugin,sender,null,"lp",false)`。官方 void 路径会吞部分保存异常，不能按返回认定成功。随后读取节点；仅已符合预期的 holder 才显式 official save、await、再 readback。所有 holder 匹配且官方会话 completed 才 applied/no_changes，否则 partial/unknown。失败后不重新执行整个响应。二次 save 不是恢复机制：首次 storage load 可能已舍弃未保存的内存更改；不能声称能补救原版吞掉的保存异常，无法确认时必须报告 unknown。
+1. 只接受固定且已核实的 payload 字段：`sessionId`、`changes`，以及空的删除数组。holder 只接受 `type,id,nodes` 三个字段。未知 schema、重复 holder、新 holder、删除操作、track 编辑一律拒绝。
+2. 全部 baseline 都必须和本次官方 storage load 得到的正常节点集合一致，否则返回 409。未修改的 holder 也算在 baseline 里。调用原版 apply 之前会再比对一次。session 从 ready 到 applying 用锁防止重放，整个桥接 apply 是串行的。
+3. 官方 `NodeJsonSerializer` 按 key 判定实际类别，而不是相信 JSON 里写的 type。保留组，以及任何指向它的 inheritance 增删、上下文、value、expiry 改动，都拒绝。未改动的受保护节点和 metadata 可以原样保留。
+4. 每个实际增删的节点都独立要求精确权限。user/group 用 permission set/unset/settemp/unsettemp，parent 用 add/remove，group 用 setweight/setdisplayname。首阶段只接受这几种改动。一旦涉及其他 meta/prefix/suffix 类别，或者出现临时/false 继承、weight、display 节点，就拒绝。未改动的可以保留。
+
+   每个变更按实际的 CommandPermission 调用官方 `checkModifyPerms`。permission 和 parent 还会调用 `checkContext`、`checkGroup(holder)`、`checkArguments`（key 或 parent group），parent 另外校验目标组的 membership。最终授权复查走同一整套检查。创建操作按 USER_EDITOR/GROUP_EDITOR/EDITOR 校验 `checkViewPerms` 和 `checkGroup`，避免把受限制组的信息上传出去。
+5. 最后才调用原版 `new WebEditorResponse(code, payload).apply(plugin, sender, null, "lp", false)`。官方这条 void 路径会吞掉部分保存异常，所以不能凭返回值认定成功。随后读取节点。只有已经符合预期的 holder 才显式做 official save、await、再 readback。所有 holder 都匹配且官方会话 completed，才算 applied/no_changes，否则是 partial/unknown。
+
+   失败之后不会重新执行整个响应。二次 save 也不是补救手段。首次 storage load 可能已经丢弃了未保存的内存更改，救不回原版吞掉的那次保存异常。确认不了就必须报 unknown。
 
 ## 测试与运行边界
 
-构建脚本执行六组 Java 测试及精确 ABI 校验；测试结果以对应 CI 作业为准。单元故障注入不等于公网编辑器端到端验收。
+构建脚本会执行六组 Java 测试以及精确 ABI 校验，测试结果以对应 CI 作业为准。单元级的故障注入**不等于**公网编辑器端到端验收，这两件事别混。
 
-外部控制台、REST 客户端和其他实例不受桥接锁保护。编辑应用期间应保持单写入者，不承诺跨 holder 事务、全局 CAS 或自动回滚。权限应用的 partial/unknown 结果不得重放。
+外部控制台、REST 客户端和其他实例都不受桥接锁保护。编辑应用期间应保持单写入者。这里不承诺跨 holder 的事务、全局 CAS 和自动回滚。权限应用出现 partial/unknown 时禁止重放。
 
-官方 bytebin 客户端先解析远程 JSON；桥只能检查解析后的数据，不能据此保证原始响应没有重复键。
+官方 bytebin 客户端会先解析远程 JSON。桥只能检查解析后的数据，没法据此保证原始响应里没有重复键。

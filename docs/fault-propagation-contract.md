@@ -1,12 +1,22 @@
 # 故障、操作结果与诊断传递契约
 
-**必须保留 bool/fail-closed、官方权限真源及已确认终态。未知写入不得自动重试、重放或回滚。**
+> **这是内部实现契约，不是用户文档。**
+>
+> 本文写给要修改本插件的人：它规定故障如何分类、操作结果如何表述、诊断信息如何在不泄露凭据和远端正体的前提下跨层传递。里面的「必须」「禁止」是给实现把关的约束，不是给使用者看的操作说明。
+>
+> - 想**使用**插件：看 [README](../README.md) 和 [Wiki](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki)。
+> - 想**部署**后端：看 [配置样例](../.env.example) 和[安装指南](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/安装与配置)。
+> - 想**接入权限**：看 [README 的接入章节](../README.md#给自己的插件加权限检查)。
+>
+> 改动任何涉及 `Fault` / `OperationResult` / `format_fault` / `write_attempted` 的代码之前，先读完本文，并跑通文末的验收用例。
+
+**必须保留 bool/fail-closed、官方权限真源及已确认终态。未知写入禁止自动重试、重放或回滚。**
 
 ## 最小接口与故障字段
 
 | 接口名（共享类型仅放在 `nonebot_plugin_onebot_luckperms/faults.py`，不依赖传输或 NoneBot） | 约定 |
 | --- | --- |
-| `Fault(category, phase, source, status=None, code=None, attempts=None, requests=None)` | 不可变；无原异常、message、response、URL、身份或凭据字段；计数是非负整数。 |
+| `Fault(category, phase, source, status=None, code=None, attempts=None, requests=None, retry_after=None, reason=None)` | 不可变；无原异常、message、response、URL、身份或凭据字段；计数是非负整数。`reason` 仅本地诊断，见下。 |
 | `CheckResult(allowed, decision_results, fault=None)` | allowed 为 bool；decision_results 为本次已验证的 true/false/undefined 不可变映射；fault 不授予权限。 |
 | `OperationResult(outcome, write_attempted, completed_steps=(), fault=None, secondary=(), delivery="pending")` | 不可变安全快照；secondary 为 Fault 元组；delivery 仅 pending/sent/failed；不装原响应或聊天内容。 |
 | `check_permission_result(bot, event, node_key, contexts=None)`；`get_check_result()` | 前者返回 CheckResult；后者只返回当前精确绑定的检查，缺失/歧义返回 None。 |
@@ -18,6 +28,7 @@
 - bool/str facade 只投影同一次核心执行，不重复 check/open/trust/apply，不各写一套捕获逻辑；核心内部可另持已验证展示数据用于旧 str 输出，诊断类型不装展示内容。get_check_result 不是 LP 授权证据；绑定 task/bot/event/permission/matcher，新检查先清旧值，取消/失败不留旧快照，歧义组合清空；本次失败诊断仅绑定当前调用并可安全记录。子任务只向本次检查盒回传，不新增通用 observer/event 框架或重复状态机。
 - 既有错误类、继承、位置参数和 `.status` 不变；只增补可选 `.fault`。`BridgeHTTPError(status, *, code=None, fault=None)` 兼容旧调用；code 只能是已归一化值。
 - category 白名单：`not_initialized, identity, context, transport, backend_auth, authorization, http, protocol, internal, arguments, configuration, filesystem, integrity, compatibility, unavailable`；未知本地异常用 internal，不解析异常字符串。
+- `reason` 是**本地诊断词表**，与线上 `code` 完全分离：它不上线、不参与授权、不证明写边界，也不参与 `BRIDGE_FAULT_CODES` 的 HTTP/route/phase 配对校验。白名单为 `service_unavailable, session_missing, session_foreign, session_superseded, session_terminal, session_expired, session_applying, session_limit, argument_invalid, target_reserved, preread_empty`；默认 None。它的唯一用途是让本地调用方和测试在**不匹配人类可读聊天文案**的前提下，区分 category/phase/code 完全相同但成因不同的失败。新增本地成因时扩充此白名单，禁止复用或篡改桥的 `code` 词表。
 - source 白名单：`adapter, rest, bridge, command, bootstrap, artifact, java, message, lifecycle`；phase 白名单：`initialize, identity, context, permission_check, read, preread, write, remove, add, open, trust, apply, verify, events, followup, download, validate, cache, java_probe, spawn, health, send, message_load, close, cleanup`。
 - status 只接受非 bool 的 100–599 整数；无 HTTP 状态为 None。源头分类和实际 phase 向上传递；调用者补齐缺失字段，不用命令名、HTTP 方法或异常文本重判。POST permission-check/events 按逻辑只读。
 
@@ -43,13 +54,13 @@
 | --- | --- | --- |
 | unauthorized→backend_auth | 401 | H/O/A/T/E，initialize；只用于非2xx写前拒绝 |
 | invalid_request/body_too_large/method_not_allowed/unsupported_media_type/not_found→http | 分别400/413/405/415/404 | H/O/A/T/E，initialize；只用于非2xx写前拒绝 |
-| bridge_busy/bridge_closed/operation_cancelled→unavailable | 503 | O/A/T/E，initialize；只用于非2xx未入写边界；排队取消不得取消已开始工作 |
+| bridge_busy/bridge_closed/operation_cancelled→unavailable | 503 | O/A/T/E，initialize；只用于非2xx未入写边界；排队取消禁止取消已开始工作 |
 | permission_denied/argument_permission_denied→authorization | 403 | O:open；A:apply；T:trust；E:events；非2xx；followup 次级可用 phase=followup |
 | session_identity_mismatch→authorization；unknown_session/session_expired/session_not_ready→http | 分别403；404/410/409 | A:apply；T:trust；E:events；非2xx写前拒绝 |
 | proposal_session_mismatch/scope_expansion/protected_inheritance/structural_edit_forbidden/node_edit_unsupported/trust_meta_tampered→authorization | 403 | A:apply；只用于非2xx写前拒绝 |
 | protected_group→authorization；holder_not_found/holder_limit→http | 分别403；404/413 | O:open；protected_group另允许 A:apply；只用于非2xx写前拒绝 |
 | official_session_unavailable→http；invalid_nonce/invalid_nonce_format→authorization/http；stale_generation→http | 分别409；403/400；409 | 分别A:apply；T:trust；E:events；只用于非2xx写前拒绝 |
-| snapshot_conflict→http；holder_missing→http；socket_unavailable→unavailable | 分别409；409或503；409或503 | A:apply或verify；T:trust或verify；O:open（holder_missing/socket_unavailable）；写后仅允许 verify；不得仅凭code断言未写 |
+| snapshot_conflict→http；holder_missing→http；socket_unavailable→unavailable | 分别409；409或503；409或503 | A:apply或verify；T:trust或verify；O:open（holder_missing/socket_unavailable）；写后仅允许 verify；禁止仅凭code断言未写 |
 | trust_side_effect_conflict→http；trust_readback_failed→unavailable；trust_rejected→authorization | 分别409；503；403 | T:verify；非2xx unknown/true或200 partial/unknown fault，绝不 rejected/false |
 | backend_not_ready/backend_unavailable/bytebin_unavailable/engine_closed/session_limit/unsupported→unavailable；internal_version_incompatible/incompatible_bytebin_key→compatibility；internal_failure→internal | 503 | O:open；A:apply或verify；T:trust或verify；E:events；H:health；200 A/T主fault限 apply/trust/verify；次级限 followup/cleanup/close（H无次级） |
 | operation_timeout→unavailable | 504 | O:open；A:apply；T:trust；E:events；200 A unknown fault允许 apply；仅观察超时，绝不未写证明 |
@@ -96,24 +107,24 @@
 
 消息配置读取/YAML/默认导出失败使用 configuration/filesystem + message_load；安全日志不含原 YAML 问题行、路径或异常文本。旧消息 key 可加载，新 fault key 只兼容增补，非法模板安全回退。
 保持内建 SUPERUSERS 组每次正常启动强制重建/核验、命令存在、保留组不可手改；绝不新增跳过 bootstrap 的开关、兜底授权或本地权限真源。
-保持精确 LP profile/ABI 校验、官方 OCI/JAR digest/大小校验、缓存命中重验及原子发布；桥固定 GitHub 权威/mirror-first/退避与凭据限源规则不变，下载不得增设总截止。
+保持精确 LP profile/ABI 校验、官方 OCI/JAR digest/大小校验、缓存命中重验及原子发布；桥固定 GitHub 权威/mirror-first/退避与凭据限源规则不变，下载禁止增设总截止。
 保持 java_utilities 的 Java 供应/属性查询、显式 Java 命令、仅 owned handle/进程组关闭和确认退出后租约释放；不采集/记录原 JVM stdout/stderr。
 不扩展 TLS、连接性能或编辑支持范围。
 
 ## 可验证验收用例（实现后逐项断言）
 
-以下均需调用真实生产入口配合受控故障注入；只提取函数、静态搜索或单态测试不能替代调用链验证。日志捕获断言受控字段与无秘密；写调用计数断言不重试。
+以下均需调用真实生产入口，并配合受控故障注入。只提取函数、做静态搜索或写单态测试，都不能替代调用链验证。日志捕获断言受控字段，且不含秘密。写调用计数断言不重试。
 - A1：false/undefined→bool False、fault=None；无 backend/resolver、identity/provider/config/timeout、REST HTTP/协议/内部故障→False 且分类/phase 可区分；any/all 某检查 true 后另一个故障仍 False。
 - A2：两个并发 bot/event、NoneBot checker 子任务、后续 matcher、单个/歧义 OR：诊断和 LPContext 分别精确绑定，无授权证据泄漏；取消原样传播。
 - A3：完整 _handler 执行 `identity/whoami`、`user/group … permission info/check`、`parent info`、tree、track info；注入读失败及读成功后 send ValueError，分别是读 fault 与 delivery fault，不是未知写或参数错误；REST permission-check POST 仍只读。
 - A4：permission/parent/track 与用户 delete/promote/demote 的 get_nodes/get_group/get_track 预读失败→not_started，后续写计数为 0；目标缺失与 health/route/session 404 区分。
 - A5：替换 remove 明确 401/403/其它拒绝、传输未知；remove 完成再 add 拒绝/未知；无 selected 直接 add 拒绝；断言类别、completed_steps、rejected/partial/unknown 及禁止添加/回滚/重放。
 - A6：admin create/delete/sync、editor open/trust/apply 已确认 completed/partial/unknown 后 send RuntimeError/ValueError：结果保留、delivery=failed、业务只执行一次、不发送误导的 write_unknown/invalid_arguments。
-- A7：REST 401/403、桥401 unauthorized及403委托/argument/scope/保护/nonce、409 conflict；从真实Java HTTP→Python解析→consumer→chat/log验证上表所有允许组合/旧安全拒绝集合；覆盖无code、未知code、半套新字段、HTTP/route/phase/outcome/writeAttempted矛盾、未知字段/重复键/超限；不据任意拒绝标签推断未写。
-- A8：200 partial/unknown及其事件携带受控主fault，completed+followup故障携带secondary；同批 `unknown+closed`、`partial+closed`、`applied+followup_failed+closed`，再下一批closed/畸形fault/旧generation/foreign owner：Java→validate_events→listener保留来源、终态/禁重放，次级故障不覆盖主结果，越界批次不污染当前结果。
-- A9：同409 snapshot_conflict在trust写前/写后分别注入，新桥trust/rejected/false与verify/unknown/true正确区分；旧桥两者都unknown。另测官方trust写后readback/刷新失败、旧200 rejected、新200 partial/unknown fault、观察超时，Java→Python→聊天不假称未生效且不再次trust。
+- A7：覆盖 REST 401/403、桥 401 unauthorized，以及 403 委托/argument/scope/保护/nonce、409 conflict。从真实 Java HTTP 经 Python 解析、consumer、chat/log，验证上表所有允许组合和旧安全拒绝集合。覆盖无 code、未知 code、半套新字段、HTTP/route/phase/outcome/writeAttempted 矛盾、未知字段/重复键/超限。禁止据任意拒绝标签推断未写。
+- A8：200 partial/unknown 及其事件携带受控主 fault，completed+followup 故障携带 secondary。同批构造 `unknown+closed`、`partial+closed`、`applied+followup_failed+closed`，再发下一批 closed/畸形 fault/旧 generation/foreign owner。沿 Java→validate_events→listener 验证：保留来源、终态禁重放，次级故障不覆盖主结果，越界批次不污染当前结果。
+- A9：把同一个 409 snapshot_conflict 分别注入 trust 写前和写后。新桥应区分 trust/rejected/false 与 verify/unknown/true，旧桥两种情况都是 unknown。另测官方 trust 写后 readback/刷新失败、旧 200 rejected、新 200 partial/unknown fault、观察超时。全程沿 Java→Python→聊天验证：不假称未生效，也不再次 trust。
 - A10：写前取消、写调用中取消、确认结果后 send 取消、Java 队列未开始取消/在途写观察超时；断言原取消控制流、边界、终态及零自动重放。
 - A11：下载/cache/loader 主错后 unlink/output.close/锁 release 再错；managed start 主错后内部 cleanup 再错；首错保留且次错可见；发布完成再 cleanup 失败不抹掉已验证完成。
-- A12：init/shutdown 多 closer、重复取消、deadline 后迟到失败、迟到 spawn/reap/租约释放；安全诊断可见，首错/原 deadline/所有权保留，不因取 exception() 误称清理完成。
-- A13：消息 YAML 问题行、Bearer/URL query/恶意 code/browser、异常 __str__/__repr__ 陷阱：chat/log 不含原 payload/凭据/堆栈；配置安全回退、诊断事件隔离，合法业务展示和旧 key 保持。
-- A14：复跑 adapter/context/commands/messages、editor bridge/sessions/commands/realtime、lifecycle/standalone/process/cache/download/retry/java_probe/envsuperusers 回归；两种受支持 LP profile 的 Java 边界/存储/生命周期测试都通过；不把测试诊断脚本当生产日志。
+- A12：覆盖 init/shutdown 多个 closer、重复取消、deadline 后迟到失败、迟到 spawn/reap/租约释放。断言安全诊断可见，首错/原 deadline/所有权都保留，且不因为取了 `exception()` 就误称清理完成。
+- A13：输入消息 YAML 问题行、Bearer/URL query/恶意 code/browser、异常 `__str__`/`__repr__` 陷阱。断言 chat/log 不含原 payload/凭据/堆栈，配置安全回退，诊断事件隔离，合法业务展示和旧 key 保持有效。
+- A14：复跑下列回归：adapter/context/commands/messages、editor bridge/sessions/commands/realtime、lifecycle/standalone/process/cache/download/retry/java_probe/envsuperusers。两种受支持 LP profile 的 Java 边界/存储/生命周期测试都要通过。测试诊断脚本禁止当作生产日志。

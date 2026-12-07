@@ -36,7 +36,9 @@ async def test_handle_trust_typed_delegate_and_unconfigured():
     manager.trust.assert_awaited_once_with('bot', 'event', 'abcd-0123')
     matcher.send.assert_awaited_once_with('官方已确认')
     await handle_trust('bot', 'event', matcher, None, 'abcd-0123')
-    assert '未启用' in matcher.send.await_args.args[0]
+    # Unconfigured must still produce a message and must not call the manager.
+    assert matcher.send.await_count == 2
+    manager.trust.assert_awaited_once()
 
 
 async def test_trust_send_failure_not_reinvoked():
@@ -64,7 +66,8 @@ async def test_admin_trust_route_rejects_arbitrary_text(monkeypatch, nonce):
     matcher = SimpleNamespace(send=AsyncMock())
     await admin._dispatch('bot', 'event', matcher, ['trusteditor', nonce])
     manager.trust.assert_not_awaited()
-    assert '验证码' in matcher.send.await_args.args[0]
+    # The rejection must tell the user the expected nonce format.
+    assert 'xxxx-xxxx' in matcher.send.await_args.args[0]
 
 
 async def test_admin_trust_route_rejects_extra_arguments(monkeypatch):

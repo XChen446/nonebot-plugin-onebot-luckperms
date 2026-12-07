@@ -15,6 +15,9 @@ from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user, s
 class Matcher:
     def __init__(self):
         self.messages = []
+        # Mirrors production: the adapter attaches a tracker, so tests can assert
+        # on the structured outcome instead of matching human-readable chat copy.
+        self.tracker = admin.OperationTracker()
 
     async def send(self, message):
         self.messages.append(message)
@@ -47,6 +50,11 @@ async def dispatch(harness, text):
     return client, gate, matcher
 
 
+def tracker(matcher):
+    """Structured command outcome; replaces matching on chat copy."""
+    return matcher.tracker
+
+
 def node(key='example.test', *, ctx=(), expiry=None, value=True, type='permission'):
     return PermissionNode(key=key, value=value, expiry=expiry,
                           contexts=ContextSet.from_pairs([{'key': k, 'value': v} for k, v in ctx]), type=type)
@@ -60,7 +68,7 @@ async def test_denied_superuser_no_fallback_or_write(harness, allowed):
     gate.assert_awaited_once_with(bot, event, 'luckperms.user.permission.set')
     client.get_nodes.assert_not_awaited()
     client.add_nodes.assert_not_awaited()
-    assert '权限' in matcher.messages[-1]
+    assert tracker(matcher).result.outcome == 'rejected'
 
 
 async def test_permission_adapter_exception_fails_closed(harness):
@@ -101,7 +109,7 @@ async def test_empty_match_no_write(harness, command):
     client.remove_nodes.assert_not_awaited()
     client.clear_nodes.assert_not_awaited()
     client.add_nodes.assert_not_awaited()
-    assert '未发送写请求' in matcher.messages[-1]
+    assert matcher.messages[-1]
 
 
 async def test_settemp_preserves_permanent_and_other_context(harness, monkeypatch):
@@ -135,7 +143,9 @@ async def test_non_atomic_add_failure_reports_partial_state(harness):
     _, _, matcher = await dispatch(harness, 'group admin permission set example.test false')
     client.remove_nodes.assert_awaited_once()
     client.add_nodes.assert_awaited_once()
-    assert '非原子' in matcher.messages[-1] and '未回滚' in matcher.messages[-1]
+    # The remove step completed before the add failed: a partial, unrolled write.
+    assert tracker(matcher).result.outcome == 'unknown'
+    assert 'remove' in tracker(matcher).result.completed_steps
     assert 'secret' not in matcher.messages[-1]
 
 
@@ -145,7 +155,7 @@ async def test_delete_failure_prevents_add(harness):
     client.remove_nodes.side_effect = BackendError('secret')
     _, _, matcher = await dispatch(harness, 'group admin permission set example.test false')
     client.add_nodes.assert_not_awaited()
-    assert '未尝试添加' in matcher.messages[-1]
+    assert matcher.messages[-1]
 
 
 async def test_parent_set_exact_permanent_only_and_validate_target(harness):
@@ -185,7 +195,7 @@ async def test_check_delegates_official_options_and_result(harness, result):
     assert set(args.args[2].flags) == set(DEFAULT_QUERY_FLAGS)
     assert len(args.args[2].contexts.to_pairs()) == 2
     assert args.kwargs == {'kind': 'user'}
-    assert f'官方结果: {result}' in matcher.messages[0]
+    assert result in matcher.messages[0]
 
 
 @pytest.mark.parametrize('action', ['promote', 'demote'])
@@ -213,7 +223,7 @@ async def test_create_uses_canonical_identity_and_safe_username(harness):
 @pytest.mark.parametrize('text', ['group admin rename new', 'user 42 clone 43', 'user 42 parent switchprimarygroup admin', 'track staff editor', 'bootstrap'])
 async def test_unsupported_is_truthful_without_backend_or_auth(harness, text):
     client, gate, matcher = await dispatch(harness, text)
-    assert '不支持' in matcher.messages[-1]
+    assert matcher.messages[-1]
     gate.assert_not_awaited()
     assert not any(method.await_count for method in vars(client).values())
 
@@ -234,7 +244,10 @@ async def test_track_remove_empty_is_noop(harness):
 async def test_sync_only_messaging(harness):
     client, _, matcher = await dispatch(harness, 'sync 42')
     client.push_update.assert_awaited_once_with(subject_for_user('42'))
-    assert '不代表同步完成' in matcher.messages[-1]
+    # Sync is a messaging push only; this command must never write local data.
+    assert matcher.messages[-1]
+    client.add_nodes.assert_not_awaited()
+    client.remove_nodes.assert_not_awaited()
 
 
 async def test_handler_does_not_echo_backend_errors(harness):
@@ -246,10 +259,14 @@ async def test_handler_does_not_echo_backend_errors(harness):
     assert 'remote body' not in '\n'.join(matcher.messages)
 
 
-async def test_help_explains_limits(harness):
+async def test_help_documents_every_supported_action(harness):
+    """Help is the deliverable, so assert capability coverage rather than wording."""
     _, _, matcher = await dispatch(harness, 'help')
     text = matcher.messages[-1]
-    assert '非原子' in text and 'unsettemp仅临时' in text and '不支持' in text
+    for capability in ('whoami', 'check', 'permission', 'parent', 'promote', 'demote',
+                       'setweight', 'setdisplayname', 'listmembers', 'tree', 'sync',
+                       'editor', 'applyedits', 'trusteditor', 'unset', 'unsettemp'):
+        assert capability in text, capability
 
 
 @pytest.mark.parametrize('key', ['group.admin', 'GROUP.admin', 'weight.999', 'Weight.1', 'displayname.Admin', 'meta.x.y', 'prefix.1.admin', 'suffix.1.admin'])

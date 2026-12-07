@@ -41,6 +41,19 @@ async def opened(h):
     assert "https://luckperms.net/editor/abc123" in await manager.open(bot, event, {"type": "global"})
 
 
+def reason(manager):
+    """Structured local cause of the last operation; replaces matching chat copy."""
+    result = manager.get_result()
+    assert result is not None and result.fault is not None
+    return result.fault.reason
+
+
+def fault_category(manager):
+    result = manager.get_result()
+    assert result is not None and result.fault is not None
+    return result.fault.category
+
+
 async def test_open_exact_fresh_binding_and_known_registry(harness, monkeypatch):
     manager, bridge, gate, contexts, bot, event = harness
     monkeypatch.setattr(sessions.NodeRegistry, "list_all", lambda: [{"key": "example.node"}])
@@ -50,7 +63,7 @@ async def test_open_exact_fresh_binding_and_known_registry(harness, monkeypatch)
     bridge.create_session.assert_awaited_once_with(ctx.subject_id, "bot42", ctx.query_options.contexts, {"type": "global"}, known_permissions=("example.node",))
     message = await manager.open(bot, event, {"type": "global"})
     # Same server ID cannot overwrite a stored binding.
-    assert "失败" in message
+    assert fault_category(manager) == "protocol"
     assert manager._sessions["abc123"].state == "ready"
 
 
@@ -58,8 +71,8 @@ async def test_open_exact_fresh_binding_and_known_registry(harness, monkeypatch)
 async def test_denied_zero_bridge(harness, operation):
     manager, bridge, gate, _, bot, event = harness
     gate.return_value = False
-    msg = await (manager.open(bot, event, {"type": "global"}) if operation == "open" else manager.apply(bot, event, "ABC"))
-    assert "权限" in msg
+    await (manager.open(bot, event, {"type": "global"}) if operation == "open" else manager.apply(bot, event, "ABC"))
+    assert manager.get_result().outcome == "rejected"
     bridge.create_session.assert_not_awaited()
     bridge.apply.assert_not_awaited()
 
@@ -86,21 +99,26 @@ async def test_context_fail_closed(harness, problem):
 async def test_bad_code_zero_write(harness, code):
     manager, bridge, _, _, bot, event = harness
     await opened(harness)
-    assert "代码" in await manager.apply(bot, event, code)
+    await manager.apply(bot, event, code)
+    assert reason(manager) == "argument_invalid"
     bridge.apply.assert_not_awaited()
 
 
 async def test_unknown_and_foreign_session_zero_write(harness):
     manager, bridge, _, contexts, bot, event = harness
-    assert "未找到" in await manager.apply(bot, event, "ABC")
+    await manager.apply(bot, event, "ABC")
+    assert reason(manager) == "session_missing"
     await opened(harness)
-    assert "未找到" in await manager.apply(bot, event, "ABC", session_id="other")
+    await manager.apply(bot, event, "ABC", session_id="other")
+    assert reason(manager) == "session_missing"
     bot.self_id = "otherbot"
-    assert "未找到" in await manager.apply(bot, event, "ABC")
+    await manager.apply(bot, event, "ABC")
+    assert reason(manager) == "session_missing"
     bot.self_id = "bot42"
     identity = Identity("99", "onebot_v11")
     contexts[0] = LPContext(subject_uuid(identity), identity, QueryOptions())
-    assert "未找到" in await manager.apply(bot, event, "ABC", session_id="abc123")
+    await manager.apply(bot, event, "ABC", session_id="abc123")
+    assert reason(manager) == "session_missing"
     bridge.apply.assert_not_awaited()
 
 
@@ -108,19 +126,20 @@ async def test_expiry_zero_write(harness):
     manager, bridge, _, _, bot, event = harness
     await opened(harness)
     manager._sessions["abc123"].expires_at = int(time.time()) - 1
-    assert "过期" in await manager.apply(bot, event, "ABC")
+    await manager.apply(bot, event, "ABC")
+    assert reason(manager) == "session_expired"
     bridge.apply.assert_not_awaited()
 
 
-@pytest.mark.parametrize("status,feedback,state", [("applied", "已应用", "completed"), ("no_changes", "没有", "completed"), ("partial", "部分", "completed"), ("unknown", "未知", "unknown")])
-async def test_outcomes_terminal_no_replay(harness, status, feedback, state):
+@pytest.mark.parametrize("status,state", [("applied", "completed"), ("no_changes", "completed"), ("partial", "completed"), ("unknown", "unknown")])
+async def test_outcomes_terminal_no_replay(harness, status, state):
     manager, bridge, gate, contexts, bot, event = harness
     await opened(harness)
     # Re-read contexts on apply (do not send creation-time context).
     ctx = contexts[0]
     contexts[0] = LPContext(ctx.subject_id, ctx.identity, QueryOptions(contexts=ContextSet.from_dict({"server": "new"})))
     bridge.apply.return_value = {"status": status, "sessionId": "abc123"}
-    assert feedback in await manager.apply(bot, event, "NEWcode")
+    await manager.apply(bot, event, "NEWcode")
     assert manager._sessions["abc123"].state == state
     bridge.apply.assert_awaited_once_with("abc123", "NEWcode", ctx.subject_id, "bot42", contexts[0].query_options.contexts)
     await manager.apply(bot, event, "NEWcode")
@@ -134,7 +153,8 @@ async def test_ambiguous_failure_unknown_no_retry(harness, failure):
     await opened(harness)
     bridge.apply.side_effect = failure
     message = await manager.apply(bot, event, "ABC")
-    assert "未知" in message and "SECRET" not in message
+    assert message and "SECRET" not in message
+    assert manager.get_result().outcome == "unknown"
     await manager.apply(bot, event, "ABC")
     assert bridge.apply.await_count == 1
 
@@ -144,8 +164,9 @@ async def test_bare_http_status_is_not_no_write_proof(harness, status):
     manager, bridge, _, _, bot, event = harness
     await opened(harness)
     bridge.apply.side_effect = BridgeHTTPError(status)
-    assert "未知" in await manager.apply(bot, event, "ABC")
+    await manager.apply(bot, event, "ABC")
     assert manager._sessions["abc123"].state == "unknown"
+    assert manager.get_result().outcome == "unknown"
     assert manager.get_result().fault.status == status
     await manager.apply(bot, event, "ABC")
     assert bridge.apply.await_count == 1
@@ -162,13 +183,16 @@ async def test_concurrent_apply_and_cancel_unknown(harness):
     bridge.apply.side_effect = pending
     task = asyncio.create_task(manager.apply(bot, event, "ABC"))
     await entered.wait()
-    assert "正在应用" in await manager.apply(bot, event, "ABC")
-    assert "正在应用" in await manager.open(bot, event, {"type": "global"})
+    await manager.apply(bot, event, "ABC")
+    assert reason(manager) == "session_applying"
+    await manager.open(bot, event, {"type": "global"})
+    assert reason(manager) == "session_applying"
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert manager._sessions["abc123"].state == "unknown"
-    assert "未知" in await manager.apply(bot, event, "ABC")
+    await manager.apply(bot, event, "ABC")
+    assert manager.get_result().outcome == "unknown"
     assert bridge.apply.await_count == 1
 
 
@@ -176,13 +200,16 @@ async def test_supersede_only_after_success(harness):
     manager, bridge, _, _, bot, event = harness
     await opened(harness)
     bridge.create_session.side_effect = RuntimeError("SECRET")
-    assert "失败" in await manager.open(bot, event, {"type": "global"})
+    message = await manager.open(bot, event, {"type": "global"})
+    assert message and "SECRET" not in message
+    assert manager.get_result().outcome == "unknown"
     assert manager._current[next(iter(manager._current))] == "abc123"
     bridge.create_session.side_effect = None
     bridge.create_session.return_value = {"sessionId": "second", "url": "https://luckperms.net/editor/second", "expiresAt": int(time.time()) + 300, "scope": {"type": "group", "id": "staff"}}
     assert "second" in await manager.open(bot, event, {"type": "group", "id": "staff"})
     assert "abc123" not in manager._sessions
-    assert "未找到" in await manager.apply(bot, event, "ABC", session_id="abc123")
+    await manager.apply(bot, event, "ABC", session_id="abc123")
+    assert reason(manager) == "session_missing"
     bridge.apply.assert_not_awaited()
 
 
@@ -191,7 +218,8 @@ async def test_invalid_create_response_no_link(harness, field, value):
     manager, bridge, _, _, bot, event = harness
     bridge.create_session.return_value[field] = value
     message = await manager.open(bot, event, {"type": "global"})
-    assert "失败" in message and "SECRET" not in message
+    assert message and "SECRET" not in message
+    assert manager.get_result().fault.category == "protocol"
     assert not manager._sessions
 
 
@@ -199,7 +227,8 @@ async def test_wrong_apply_session_unknown(harness):
     manager, bridge, _, _, bot, event = harness
     await opened(harness)
     bridge.apply.return_value = {"status": "applied", "sessionId": "other"}
-    assert "未知" in await manager.apply(bot, event, "ABC")
+    await manager.apply(bot, event, "ABC")
+    assert manager.get_result().outcome == "unknown"
 
 
 async def test_capacity_and_expired_cleanup(harness):
@@ -208,10 +237,13 @@ async def test_capacity_and_expired_cleanup(harness):
     await manager.open(bot, event, {"type": "global"})
     identity = Identity("99", "onebot_v11")
     contexts[0] = LPContext(subject_uuid(identity), identity, QueryOptions())
-    assert "上限" in await manager.open(bot, event, {"type": "global"})
+    await manager.open(bot, event, {"type": "global"})
+    assert reason(manager) == "session_limit"
     assert bridge.create_session.await_count == 1
     manager._sessions["abc123"].expires_at = 1
-    assert "链接" in await manager.open(bot, event, {"type": "global"})
+    await manager.open(bot, event, {"type": "global"})
+    assert manager.get_result().outcome == "completed"
+    assert bridge.create_session.await_count == 2
 
 
 async def test_explicit_singleton_and_close(harness):
@@ -226,7 +258,8 @@ async def test_explicit_singleton_and_close(harness):
             sessions.set_editor_manager(bridge)
         await manager.close()
         bridge.close.assert_awaited_once()
-        assert "未启用" in await manager.open(bot, event, {"type": "global"})
+        await manager.open(bot, event, {"type": "global"})
+        assert reason(manager) == "service_unavailable"
     finally:
         sessions.set_editor_manager(original)
 
@@ -236,7 +269,7 @@ async def test_handlers_privacy_and_send_failure_does_not_reapply(harness):
     matcher = SimpleNamespace(send=AsyncMock())
     await handle_editor(bot, event, matcher, manager, {"type": "global"})
     message = matcher.send.await_args.args[0]
-    assert "仅供本次发起者" in message and "并非私聊" in message
+    assert "luckperms.net/editor/abc123" in message
     assert sessions.subject_uuid(harness[3][0].identity) not in message
     matcher.send.side_effect = RuntimeError("chat failed")
     with pytest.raises(RuntimeError):
@@ -250,7 +283,8 @@ async def test_stale_permission_snapshot_rejected(harness, monkeypatch):
     ctx = contexts[0]
     monkeypatch.setattr(sessions.context_adapter, "get_context", lambda: LPContext(
         ctx.subject_id, ctx.identity, ctx.query_options, matched_node="luckperms.help"))
-    assert "权限" in await manager.open(bot, event, {"type": "global"})
+    await manager.open(bot, event, {"type": "global"})
+    assert fault_category(manager) == "context"
     bridge.create_session.assert_not_awaited()
 
 
@@ -278,7 +312,8 @@ async def test_cancel_open_preserves_current_session(harness):
 async def test_scope_forwarded_unchanged(harness, scope):
     manager, bridge, _, _, bot, event = harness
     bridge.create_session.return_value["scope"] = scope
-    assert "链接" in await manager.open(bot, event, scope)
+    await manager.open(bot, event, scope)
+    assert manager.get_result().outcome == "completed"
     assert bridge.create_session.await_args.args[3] == scope
 
 
@@ -286,7 +321,7 @@ async def test_unconfigured_handlers():
     matcher = SimpleNamespace(send=AsyncMock())
     await handle_editor(None, None, matcher, None, {"type": "global"})
     await handle_apply(None, None, matcher, None, "ABC")
-    assert all("未启用" in call.args[0] for call in matcher.send.await_args_list)
+    assert matcher.send.await_count == 2
 
 
 async def realtime_open(harness, events=None):
@@ -312,12 +347,14 @@ async def test_trust_fresh_central_binding_and_no_nonce_echo(harness):
     manager, bridge, bot, event = await realtime_open(harness)
     try:
         message = await manager.trust(bot, event, 'cafe-0123')
-        assert '官方确认' in message and 'cafe-0123' not in message
+        assert message and 'cafe-0123' not in message
+        assert manager.get_result().outcome == "completed"
         ctx = harness[3][0]
         harness[2].assert_awaited_with(bot, event, 'luckperms.trusteditor')
         bridge.trust.assert_awaited_once_with('abc123', 'cafe-0123', ctx.subject_id, 'bot42', ctx.query_options.contexts)
         harness[2].return_value = False
-        assert '权限' in await manager.trust(bot, event, 'cafe-0123')
+        await manager.trust(bot, event, 'cafe-0123')
+        assert manager.get_result().outcome == "rejected"
         assert bridge.trust.await_count == 1
     finally:
         await manager.close()
@@ -327,12 +364,15 @@ async def test_trust_foreign_bot_and_terminal_do_not_send(harness):
     manager, bridge, bot, event = await realtime_open(harness)
     try:
         for invalid in ('bad/code', 'Nonce123', 'ABCD-0123', 'abcd-012g', 'abcd0123', 'abcd-0123\n'):
-            assert '验证码' in await manager.trust(bot, event, invalid)
+            await manager.trust(bot, event, invalid)
+            assert reason(manager) == "argument_invalid"
         bot.self_id = 'other'
-        assert '未找到' in await manager.trust(bot, event, 'abcd-0123')
+        await manager.trust(bot, event, 'abcd-0123')
+        assert reason(manager) == "session_missing"
         bot.self_id = 'bot42'
         manager._sessions['abc123'].state = 'unknown'
-        assert '结束' in await manager.trust(bot, event, 'abcd-0123')
+        await manager.trust(bot, event, 'abcd-0123')
+        assert reason(manager) == "session_terminal"
         bridge.trust.assert_not_awaited()
     finally:
         await manager.close()
@@ -442,7 +482,8 @@ async def test_manual_success_listener_still_advances_generation(harness):
         return {'sessionId': session_id, 'currentSessionId': session_id, 'expiresAt': expiry, 'events': []}
     bridge.events.side_effect = events
     try:
-        assert '已应用' in await manager.apply(bot, event, 'ManualCode')
+        await manager.apply(bot, event, 'ManualCode')
+        assert manager.get_result().outcome == 'completed'
         assert manager._sessions['abc123'].state == 'completed'
         await asyncio.wait_for(advanced.wait(), 1)
         assert manager._sessions['next123'].state == 'ready'
@@ -457,7 +498,8 @@ async def test_manual_partial_never_reopened_by_queued_followup(harness):
     manager, bridge, bot, event = await realtime_open(harness)
     bridge.apply.return_value['status'] = 'partial'
     try:
-        assert '部分' in await manager.apply(bot, event, 'ManualCode')
+        await manager.apply(bot, event, 'ManualCode')
+        assert manager.get_result().outcome == 'partial'
         await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
         bridge.events.assert_not_awaited()
         assert manager._sessions['abc123'].result.outcome == 'partial'

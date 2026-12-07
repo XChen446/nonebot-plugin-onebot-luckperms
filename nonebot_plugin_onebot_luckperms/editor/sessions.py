@@ -27,8 +27,8 @@ from .bridge import (BridgeProtocolError, _NONCE, validate_events,
                      bridge_operation_result, _wire_fault, _secondary, _scope)
 
 _CODE = re.compile(r"[A-Za-z0-9]{1,128}\Z", re.ASCII)
-_DENIED = "无权执行此命令（官方权限检查拒绝或不可用）"
-_UNKNOWN = "应用结果未知，可能已有变更；此会话禁止重试，请先查询官方状态。"
+_DENIED = "你没有执行这条命令的权限节点"
+_UNKNOWN = "应用结果未知，可能已有变更。请先查询官方状态，再决定下一步。"
 
 
 def _rate_limited_notice(result: OperationResult) -> str | None:
@@ -39,11 +39,11 @@ def _rate_limited_notice(result: OperationResult) -> str | None:
     wait = fault.retry_after
     import math
     seconds = math.ceil(wait) if wait is not None and wait > 0 else 0
-    wait_text = f"等待 {seconds} 秒后再操作。" if seconds else "等待服务解除限流后再操作。"
+    wait_text = f"等待 {seconds} 秒后再操作。" if seconds else "等服务解除限流后再操作。"
     if result.outcome == "rejected" and not result.write_attempted:
-        return "官方编辑桥当前限流，本次桥请求未执行。" + wait_text
+        return "官方编辑桥正在限流，这次请求没有执行。" + wait_text
     state = "仅部分应用" if result.outcome == "partial" else "结果未知，可能已有变更"
-    return "官方编辑桥当前限流，本次" + state + "。" + wait_text + "先查询官方状态，禁止重复应用未知变更。"
+    return "官方编辑桥正在限流，这次" + state + "。" + wait_text + "请先查询官方状态，再决定下一步。"
 
 
 @dataclass
@@ -267,7 +267,7 @@ class EditorSessionManager:
                     _execution.reset(check_token)
                 if binding is None or binding[:2] != key:
                     report_fault(check_box.result.fault or Fault("authorization", "permission_check", "adapter"), session.result)
-                    await self._send(bot, event, "编辑器实时监听已停止：当前官方权限检查拒绝或不可用。")
+                    await self._send(bot, event, "编辑器实时监听已停止。官方权限检查拒绝了这次查询。")
                     return
                 async with session.lock:
                     async with self._lock:
@@ -334,15 +334,15 @@ class EditorSessionManager:
                                 if session.result is not None and session.result.outcome in {"partial", "unknown"}:
                                     messages.append(msg("editor_" + session.result.outcome))
                                 elif session.result is not None and session.result.outcome == "completed":
-                                    messages.append("变更已应用，会话连接已关闭；请查询官方状态，不要重复应用。")
+                                    messages.append("变更已应用，会话连接已关闭。请查询官方状态确认结果。")
                                 else:
-                                    messages.append("编辑器会话已关闭或请求被拒绝；请重新打开编辑器。")
+                                    messages.append("编辑器会话已关闭，或请求被拒。请重新打开编辑器。")
                             elif kind == "followup_failed":
                                 terminal = True
                                 if session.result is None:
                                     session.result = OperationResult("completed", True, ("apply",))
                                     session.state = "completed"
-                                messages.append(msg("editor_" + session.result.outcome) if session.result.outcome in {"partial", "unknown"} else "变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。")
+                                messages.append(msg("editor_" + session.result.outcome) if session.result.outcome in {"partial", "unknown"} else "变更已应用，但后续会话创建失败。请查询官方状态，然后重新打开编辑器。")
                             secondary = _secondary(item.get("secondary", []), "events", followup=kind == "followup_failed")
                             if secondary and session.result is not None:
                                 session.result = replace(session.result, secondary=session.result.secondary + secondary)
@@ -376,7 +376,7 @@ class EditorSessionManager:
                 if self._listeners.get(key) is task and self._current.get(key) == session.session_id:
                     if session.state == "ready":
                         session.state = "failed"
-            await self._send(bot, event, "编辑器实时监听已停止；请查询官方状态后重新打开，勿重复应用未知变更。")
+            await self._send(bot, event, "编辑器实时监听已停止。请查询官方状态，然后重新打开编辑器。")
         finally:
             _execution.reset(token)
             if self._listeners.get(key) is task:
@@ -388,23 +388,23 @@ class EditorSessionManager:
             result = _execution.get().result
             return msg(format_fault(result.fault)) if result.fault else msg('permission_denied')
         if not isinstance(nonce, str) or not _NONCE.fullmatch(nonce):
-            return _finish("信任验证码须为 xxxx-xxxx 格式，每个 x 为小写十六进制字符（0至9、a至f）；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command")))
+            return _finish("信任验证码须为 xxxx-xxxx 格式，每个 x 为小写十六进制字符（0至9、a至f）；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command", reason="argument_invalid")))
         owner, bot_id, contexts = binding
         key = (owner, bot_id)
         async with self._lock:
             session = self._sessions.get(self._current.get(key, ""))
             if self._closed:
-                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command")))
+                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command", reason="service_unavailable")))
             if session is None or not session.realtime:
-                return _finish("未找到你在此机器人上的实时编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                return _finish("未找到你在此机器人上的实时编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_missing")))
         async with session.lock:
             async with self._lock:
                 if (self._closed or self._current.get(key) != session.session_id
                         or session.state != "ready" or session.expires_at <= time.time()):
-                    return _finish("此编辑会话已结束或过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                    return _finish("此编辑会话已结束或过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
             blocked = session.blocked_result
             if blocked is not None:
-                return _finish("信任结果未知，可能已生效；请查询官方状态，不要重复信任或应用。", blocked)
+                return _finish("信任结果未知，可能已生效。请查询官方状态，然后决定下一步。", blocked)
             try:
                 _execution.get().result = OperationResult("unknown", True)
                 data = await self.bridge.trust(session.session_id, nonce, owner, bot_id, contexts)
@@ -423,11 +423,11 @@ class EditorSessionManager:
             session.trust_result = result
             if result.outcome in {"partial", "unknown"}:
                 return _finish(_rate_limited_notice(result)
-                               or "信任结果未知，可能已生效；请查询官方状态，不要重复信任或应用。", result)
+                               or "信任结果未知，可能已生效。请查询官方状态，然后决定下一步。", result)
             if result.outcome == "rejected":
                 return _finish(_rate_limited_notice(result)
-                               or (msg(format_fault(result.fault)) if result.fault else "编辑器信任请求被拒绝；请确认当前页面及验证码。"), result)
-            return _finish("编辑器信任已由官方确认；请等待页面连接后保存。", result)
+                               or (msg(format_fault(result.fault)) if result.fault else "编辑器信任请求被拒。请确认当前页面和验证码。"), result)
+            return _finish("官方已确认编辑器信任。请等待页面连接后保存。", result)
 
     async def _open(self, bot, event, scope: Mapping) -> str:
         binding = await self._authorize(bot, event, "luckperms.editor")
@@ -437,20 +437,20 @@ class EditorSessionManager:
         owner, bot_id, contexts = binding
         # Copy caller data across await. The bridge/Java validate scope semantics.
         if not isinstance(scope, Mapping):
-            return _finish("编辑范围无效；请使用 global、user 或 group 范围。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command")))
+            return _finish("编辑范围无效；请使用 global、user 或 group 范围。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command", reason="argument_invalid")))
         scope = deepcopy(dict(scope))
         try:
             _scope(scope)
         except (ValueError, TypeError):
-            return _finish("编辑范围无效；请使用 global、user 或 group 范围。", OperationResult("not_started", False, fault=Fault("arguments", "open", "command")))
+            return _finish("编辑范围无效；请使用 global、user 或 group 范围。", OperationResult("not_started", False, fault=Fault("arguments", "open", "command", reason="argument_invalid")))
         async with self._lock:
             if self._closed:
-                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command")))
+                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command", reason="service_unavailable")))
             self._prune()
             key = (owner, bot_id)
             previous = self._sessions.get(self._current.get(key, ""))
             if previous is not None and previous.state == "applying":
-                return _finish("当前会话正在应用，请等待结果后再打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                return _finish("当前会话正在应用，请等待结果后再打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_applying")))
             # Replacing a ready session frees its slot only AFTER successful open.
             if len(self._sessions) >= self.max_sessions:
                 removable = next((sid for sid, s in self._sessions.items()
@@ -459,7 +459,7 @@ class EditorSessionManager:
                 if removable is not None:
                     del self._sessions[removable]
                 elif previous is None or previous.state == "applying":
-                    return _finish("编辑会话数量已达上限，请稍后再试。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                    return _finish("编辑会话数量已达上限，请稍后再试。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_limit")))
             try:
                 _execution.get().result = OperationResult("unknown", True)
                 data = await self.bridge.create_session(
@@ -497,9 +497,9 @@ class EditorSessionManager:
                 if old_listener is not None:
                     old_listener.cancel()
             _finish("", result)
-            return ("编辑器链接仅供本次发起者使用，请勿转发；本消息回显于当前聊天，并非私聊发送。\n"
-                    + data["url"] + ("\n实时模式：请等待当前聊天的验证码提示，确认本人页面后使用 /lp trusteditor xxxx-xxxx；连接后在网页保存，结果回显于当前聊天。"
-                                     if session.realtime else "\n完成编辑后使用 /lp applyedits <code>；仅支持现有用户/组，范围由服务端固定。"))
+            return ("编辑器链接仅供本次发起者使用，请勿转发。本消息回显于当前聊天。\n"
+                    + data["url"] + ("\n实时模式：请等待当前聊天的验证码提示。确认这是你打开的页面后，使用 /lp trusteditor xxxx-xxxx。连接后在网页保存，结果回显于当前聊天。"
+                                     if session.realtime else "\n完成编辑后使用 /lp applyedits <code>。仅支持现有用户和权限组，范围不能改。"))
 
     async def _apply(self, bot, event, code: str, *, session_id: str | None = None) -> str:
         binding = await self._authorize(bot, event, "luckperms.applyedits")
@@ -507,19 +507,19 @@ class EditorSessionManager:
             result = _execution.get().result
             return msg(format_fault(result.fault)) if result.fault else msg('permission_denied')
         if not isinstance(code, str) or not _CODE.fullmatch(code):
-            return _finish("编辑代码须为1至128位英文字母或数字；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command")))
+            return _finish("编辑代码须为1至128位英文字母或数字；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command", reason="argument_invalid")))
         owner, bot_id, contexts = binding
         async with self._lock:
             if self._closed:
-                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command")))
+                return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command", reason="service_unavailable")))
             current_id = self._current.get((owner, bot_id))
             # Explicit IDs, if used by a caller, still cannot select another owner,
             # bot or superseded session. Chat normally supplies no session ID.
             if session_id is not None and session_id != current_id:
-                return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_missing")))
             session = self._sessions.get(current_id or "")
             if session is None or session.owner != owner or session.bot_id != bot_id:
-                return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                return _finish("未找到你在此机器人上的当前编辑会话，请先打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_missing")))
             blocked = session.blocked_result
             if blocked is not None:
                 return _finish(_rate_limited_notice(blocked) or msg('editor_' + blocked.outcome), blocked)
@@ -529,21 +529,21 @@ class EditorSessionManager:
                 return _finish(_rate_limited_notice(session.result)
                                or (msg(format_fault(session.result.fault, session.result)) if session.result.fault else msg("editor_rejected")), session.result)
             if session.state == "applying":
-                return _finish("当前会话正在应用，请勿重复提交。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                return _finish("当前会话正在应用。请等这次结果返回后再操作。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_applying")))
             if session.state != "ready":
                 if session.result is not None:
-                    return _finish("此会话已结束，不能重复应用；请查询官方状态，不要重复应用。", session.result)
-                return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                    return _finish("这个会话已经结束。请查询官方状态，然后重新打开编辑器。", session.result)
+                return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
             if session.expires_at <= time.time():
                 session.state = "failed"
-                return _finish("编辑会话已过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                return _finish("编辑会话已过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_expired")))
             session.state = "applying"
         try:
             async with session.lock:
                 async with self._lock:
                     if (self._closed or self._current.get((owner, bot_id)) != session.session_id
                             or session.state != "applying"):
-                        return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command")))
+                        return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
                 try:
                     _execution.get().result = OperationResult("unknown", True)
                     data = await self.bridge.apply(session.session_id, code, owner, bot_id, contexts)
@@ -575,7 +575,7 @@ class EditorSessionManager:
                     return _finish(_rate_limited_notice(result)
                                    or (msg(format_fault(result.fault, result)) if result.fault else msg('editor_rejected')), result)
                 if data.get("followupFailed") or any(f.phase == "followup" for f in result.secondary):
-                    return _finish("变更已应用，但后续编辑会话创建失败；请查询官方状态后重新打开，不要重复应用。", result)
+                    return _finish("变更已应用，但后续会话创建失败。请查询官方状态，然后重新打开编辑器。", result)
                 if status == "no_changes":
                     return _finish("没有需要应用的变更，会话已完成。", result)
                 return _finish(msg('editor_applied'), result)
