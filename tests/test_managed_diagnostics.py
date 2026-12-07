@@ -97,6 +97,8 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
         allocated.append(self)
         self._rest_url, self._bridge_url = "http://127.0.0.1:1", "http://127.0.0.1:2"
         self._rest_key = self._bridge_key = "fake-private-key"
+        # This fixture exercises the bridge health path, so an extension is installed.
+        self.bridge_installed = True
         async def close(timeout=None):
             self._process.alive = False
             self._process.returncode = 1

@@ -18,7 +18,8 @@ import aiohttp
 from .cache import ensure_cached_artifact
 from .loader import ensure_bridge_resource
 from .process import ManagedJavaProcess, check_java_version
-from .versions import resolve_version
+from .versions import bridge_source, resolve_version
+from .discover import DiscoveryError, is_latest, resolve_latest_async
 from ..faults import Fault
 from .retry import cleanup_call, report_failure
 
@@ -196,6 +197,11 @@ class ManagedStandalone:
         self._close_requested = False
         self._close_lock = asyncio.Lock()
         self._rest_url = self._bridge_url = self._rest_key = self._bridge_key = None
+        # The editor bridge is optional. These record why it is absent or
+        # degraded so the reason stays visible instead of vanishing.
+        self.bridge_fault = None
+        self.bridge_degraded = False
+        self.bridge_installed = False
 
     @property
     def state(self):
@@ -229,9 +235,15 @@ class ManagedStandalone:
         if self._state != "new":
             raise ManagedStandaloneError("Managed service is single-use or already starting")
         # Pure offline selector check precedes resource reads, Java and directory I/O.
+        # `latest` is the one selector that needs the network: it means the newest
+        # upstream release, so it resolves live instead of through the reviewed map.
         try:
-            spec = resolve_version(self.config.oblp_standalone_version)
-        except ValueError as error:
+            if is_latest(self.config.oblp_standalone_version):
+                spec = await resolve_latest_async(self.data_dir,
+                                                  mirror=self.config.oblp_artifact_mirror)
+            else:
+                spec = resolve_version(self.config.oblp_standalone_version)
+        except (ValueError, DiscoveryError) as error:
             error.fault = Fault("compatibility", "validate", "lifecycle")
             self.fault = report_failure(error, "validate", "lifecycle", "service")
             raise
@@ -260,7 +272,23 @@ class ManagedStandalone:
 
     async def _start(self, spec):
         self._phase = "download"
-        bridge = await ensure_bridge_resource(spec.version, self.cache_dir)
+        # The editor bridge is one capability area, not the backend: it carries
+        # /health and the four /v1/editor endpoints, and all of them live in one
+        # extension. A version with no published bridge — the normal case right
+        # after `latest` picks a new upstream release — must still provision
+        # Standalone and REST. Record the fault instead of swallowing it.
+        bridge = None
+        # A version discovered through `latest` has no bridge build of its own.
+        # Borrow the newest reviewed bridge and run it degraded; a reviewed
+        # version always keeps its exact bridge, never another one.
+        bridge_version, self.bridge_degraded = bridge_source(spec.version)
+        try:
+            if bridge_version is None:
+                raise ManagedStandaloneError("No bridge build available for this version",
+                                             fault=Fault("compatibility", "download", "artifact"))
+            bridge = await ensure_bridge_resource(bridge_version, self.cache_dir)
+        except Exception as error:
+            self.bridge_fault = report_failure(error, "download", "artifact", "editor-bridge")
         self.completed_steps += ("download",)
         self._phase = "java_probe"
         await check_java_version(self.config.oblp_java_command)
@@ -285,8 +313,14 @@ class ManagedStandalone:
             _atomic_write(marker, spec.version.encode("ascii"))
         extensions = data / "extensions"
         _private_directory(extensions)
-        allowed = {"luckperms-rest-api-v1.jar", bridge.filename}
-        if any(p.name not in allowed or p.is_symlink() or not p.is_file() for p in extensions.iterdir()):
+        # Only the REST extension and bridge jars belong here. A bridge left by an
+        # earlier run stays acceptable even when this run skipped provisioning.
+        allowed = {"luckperms-rest-api-v1.jar"}
+        if bridge is not None:
+            allowed.add(bridge.filename)
+        def _permitted(name):
+            return name in allowed or (name.startswith("editor-bridge-lp-") and name.endswith(".jar"))
+        if any(not _permitted(p.name) or p.is_symlink() or not p.is_file() for p in extensions.iterdir()):
             raise ManagedStandaloneError("Unknown files in managed extensions directory", fault=Fault("integrity", "validate", "artifact"))
         _private_directory(self.cache_dir)
         self._phase = "download"
@@ -300,10 +334,17 @@ class ManagedStandalone:
         if len(raw) != spec.rest.size or hashlib.sha256(raw).hexdigest() != spec.rest.sha256:
             raise ManagedStandaloneError("REST extension changed after cache validation", fault=Fault("integrity", "validate", "artifact"))
         _atomic_write(extensions / "luckperms-rest-api-v1.jar", raw)
-        _atomic_write(extensions / bridge.filename, bridge.content)
         rest_port, bridge_port = _ports()
-        self._rest_url, self._bridge_url = f"http://127.0.0.1:{rest_port}", f"http://127.0.0.1:{bridge_port}"
-        self._rest_key, self._bridge_key = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        self._rest_url = f"http://127.0.0.1:{rest_port}"
+        self._rest_key = secrets.token_urlsafe(32)
+        if bridge is not None:
+            _atomic_write(extensions / bridge.filename, bridge.content)
+        # The editor endpoint is always wired up, even with no extension to serve
+        # it. A caller still issues its request; a missing or degraded bridge
+        # shows up in the result it gets back, not in whether the call happens.
+        self._bridge_url = f"http://127.0.0.1:{bridge_port}"
+        self._bridge_key = secrets.token_urlsafe(32)
+        self.bridge_installed = bridge is not None
         env = os.environ.copy()
         # GitHub credentials are for Python's fixed-origin download requests,
         # never for the Java engine or its external editor transports.
@@ -313,6 +354,11 @@ class ManagedStandalone:
             "LUCKPERMS_STORAGE_METHOD": "h2",
             "LUCKPERMS_REST_AUTH": "true", "LUCKPERMS_REST_AUTH_KEYS": self._rest_key,
             "LUCKPERMS_REST_HTTP_PORT": str(rest_port), "LUCKPERMS_REST_HTTP_ADDRESS": "127.0.0.1",
+        })
+        # Advertised unconditionally, like the endpoint itself: the caller issues
+        # its request either way, and a bridge that is absent or degraded decides
+        # the result, not whether the call goes out.
+        env.update({
             "OBLP_EDITOR_BRIDGE_LISTEN": "127.0.0.1", "OBLP_EDITOR_BRIDGE_PORT": str(bridge_port),
             "OBLP_EDITOR_BRIDGE_KEY": self._bridge_key, "OBLP_EDITOR_BRIDGE_TIMEOUT": "30",
         })
@@ -361,16 +407,23 @@ class ManagedStandalone:
                     # Official REST listens before its routes/logger are registered.
                     # Bridge health's official running barrier must pass before REST
                     # is touched; an early REST 500 is still fatal, never retried.
-                    bridge = await self._health(session, self._bridge_url, self._bridge_key)
-                    if not self._process.alive:
-                        raise ManagedStandaloneError("Owned Standalone exited during readiness")
-                    if (type(bridge.get("healthy")) is not bool or bridge.get("version") != "2"
-                            or bridge.get("mode") != "trust_realtime" or bridge.get("luckPermsVersion") != version
-                            or bridge.get("profile") != "lp-" + version):
-                        raise ManagedStandaloneError("Bridge runtime version/profile mismatch", fault=Fault("compatibility", "health", "bridge"))
-                    if bridge["healthy"] is False:
-                        await asyncio.sleep(0.05)
-                        continue
+                    # Without an extension nothing listens on the editor port, so
+                    # readiness cannot probe it. The endpoint stays wired for callers;
+                    # their requests simply meet the degraded result.
+                    if self.bridge_installed:
+                        bridge = await self._health(session, self._bridge_url, self._bridge_key)
+                        if not self._process.alive:
+                            raise ManagedStandaloneError("Owned Standalone exited during readiness")
+                        # Health verification stays strict. A bridge that reports a
+                        # version/profile this run did not select is malformed data,
+                        # not a degraded bridge, and must stay fatal.
+                        if (type(bridge.get("healthy")) is not bool or bridge.get("version") != "2"
+                                or bridge.get("mode") != "trust_realtime" or bridge.get("luckPermsVersion") != version
+                                or bridge.get("profile") != "lp-" + version):
+                            raise ManagedStandaloneError("Bridge runtime version/profile mismatch", fault=Fault("compatibility", "health", "bridge"))
+                        if bridge["healthy"] is False:
+                            await asyncio.sleep(0.05)
+                            continue
                     rest = await self._health(session, self._rest_url, self._rest_key)
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")

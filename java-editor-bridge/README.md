@@ -2,7 +2,7 @@
 
 这是一个 Java 扩展，把「官方编辑器链接 → 网页生成应用码 → 聊天里提交」这条链路补回来。扩展不复制任何一套引擎。官方的权限计算、节点解析、编辑器数据生成、bytebin 会话登记和存储，仍然全部由 LuckPerms 自己负责。
 
-它适用的版本很窄，只有官方的 **Standalone 5.5.15** 和 **Standalone 5.5.93**，各自构建出 `lp-5.5.15` 和 `lp-5.5.93` 两个精确产物。每个 Jar 只接受自己对应的那个 LuckPerms 版本，版本或 profile 对不上都会被拒绝，没有「大概能跑」的余地。工具链用 Java 25 编译，产物是 Java 21 字节码。运行时不做反射回退。依赖库也不打包，LuckPerms 的公共 API 和内部实现同样不打包。
+它适用的版本很窄，只有官方的 **Standalone 5.5.15** 和 **Standalone 5.5.93**，各自构建出 `lp-5.5.15` 和 `lp-5.5.93` 两个精确产物。每个 Jar 都是对着一个官方版本编译的，**但它不再拒绝其他版本的引擎**：版本对不上时记一条 `profile_mismatch` 诊断并继续加载，进入缺残态。这样做的理由是这个 Jar 只承载编辑器那 5 个端点，拒绝加载会把整个编辑器功能拿走，而不是只拿掉真正不兼容的那几个；真不兼容时调用期会抛 `LinkageError`，由 `BridgeError` 分类成 `internal_version_incompatible` 返回，不会静默成功。工具链用 Java 25 编译，产物是 Java 21 字节码。运行时不做反射回退。依赖库也不打包，LuckPerms 的公共 API 和内部实现同样不打包。
 
 扩展走原版的正规路径。它不调用默认的 `WebEditorSession.open` 应用通道。实时连接复用原版传输装饰器，只有握手和签名沿用原版，change-request 统一走受控终审。手动应用码这条老路仍然可用。扩展不提供控制台命令端点。
 
@@ -45,7 +45,7 @@ build 会校验官方版本常量，并确认嵌入的 Jar 与 internal 的 SHA2
 
 ## HTTP 协议
 
-`GET /health` 返回 `{healthy:bool, version:"2", luckPermsVersion:"实际官方 metadata 版本", profile:"lp-5.5.15" 或 "lp-5.5.93", mode:"trust_realtime"}`。这里的 `profile` 是编译期选择，`version` 是协议版本，两者不能互相替代。Python 那一侧必须支持精确的 `(luckPermsVersion, profile)` 配对。只认 5.5.15 的旧客户端，不能因为协议版本仍是 2 就宣称已经兼容新版。
+`GET /health` 返回 `{healthy:bool, version:"2", luckPermsVersion:"实际官方 metadata 版本", profile:"lp-5.5.15" 或 "lp-5.5.93", mode:"trust_realtime"}`。这里的 `profile` 是编译期选择，`version` 是协议版本，两者不能互相替代。**`profile` 的后缀版本和 `luckPermsVersion` 不一致时，这个桥在缺残态运行**：能用的端点照常服务，不兼容的端点返回 `internal_version_incompatible`。客户端要照这个判断，不能把版本一致当成唯一的可用条件，也不能把缺残态当成完全兼容。只认 5.5.15 的旧客户端，同样不能因为协议版本仍是 2 就宣称已经兼容新版。
 
 `POST /v1/editor/sessions`：
 

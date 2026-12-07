@@ -476,17 +476,44 @@ async def test_start_install_env_and_close(rig, monkeypatch):
 
 
 async def test_unsupported_before_io(rig):
-    rig.owner.config.oblp_standalone_version = "latest"
+    rig.owner.config.oblp_standalone_version = "latest-compatible"
     with pytest.raises(ValueError):
         await rig.owner.start()
     assert not rig.owner.data_dir.exists() and not rig.java.called and not rig.calls
 
 
-async def test_missing_bridge_before_java_download(rig, monkeypatch):
-    monkeypatch.setattr(runtime, "ensure_bridge_resource", AsyncMock(side_effect=loader.BridgeResourceError("missing")))
-    with pytest.raises(loader.BridgeResourceError):
+async def test_latest_resolves_before_any_local_provisioning(rig, monkeypatch):
+    """`latest` resolves live, so nothing local may run until discovery answers."""
+    rig.owner.config.oblp_standalone_version = "latest"
+    entered = asyncio.Event()
+
+    async def discover_and_stop(*args, **kwargs):
+        entered.set()
+        raise _ProvisioningReached
+
+    monkeypatch.setattr(runtime, "resolve_latest_async", discover_and_stop)
+    with pytest.raises(_ProvisioningReached):
         await rig.owner.start()
+    assert entered.is_set()
     assert not rig.java.called and not rig.calls
+
+
+class _ProvisioningReached(Exception):
+    """Sentinel: startup reached artifact provisioning."""
+
+
+async def test_missing_bridge_does_not_stop_provisioning(rig, monkeypatch):
+    """A bridge failure removes the editor only; Java and downloads still run."""
+    monkeypatch.setattr(runtime, "ensure_bridge_resource", AsyncMock(side_effect=loader.BridgeResourceError("missing")))
+    # Stop once provisioning is reached: that alone proves the bridge failure did
+    # not abort startup. The readiness probe needs a health server this rig lacks.
+    async def stop_at_download(*args, **kwargs):
+        raise _ProvisioningReached
+    monkeypatch.setattr(runtime, "ensure_cached_artifact", stop_at_download)
+    with pytest.raises(_ProvisioningReached):
+        await rig.owner.start()
+    assert rig.java.called
+    assert rig.owner.bridge_fault is not None
 
 
 async def test_java_failure_before_download(rig):

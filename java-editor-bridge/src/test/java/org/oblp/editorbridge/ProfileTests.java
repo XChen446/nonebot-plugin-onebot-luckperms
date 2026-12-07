@@ -60,10 +60,17 @@ public final class ProfileTests {
     public static void main(String[] args)throws Exception {
         officialHealth();
         check(LpProfile.ID.equals("lp-"+LpProfile.VERSION));
-        LpProfile.requireVersion(LpProfile.VERSION);check(true);
+        LpProfile.requireVersion(LpProfile.VERSION);
+        check(!LpProfile.degraded());
+        // A different engine version must load degraded instead of being refused:
+        // refusing would remove the entire editor rather than the endpoints that
+        // still work. Malformed versions are recorded the same way.
         for(String v:List.of("5.5.14","5.5.16","5.5.94","5.5.93-bootstrap","unknown",LpProfile.VERSION.equals("5.5.15")?"5.5.93":"5.5.15")) {
-            try{LpProfile.requireVersion(v);throw new AssertionError("wrong version accepted");}catch(IllegalStateException expected){check(expected.getMessage().contains(LpProfile.ID));}
+            LpProfile.requireVersion(v);
+            check(LpProfile.degraded());
         }
+        LpProfile.requireVersion(LpProfile.VERSION);
+        check(!LpProfile.degraded());
         int[] calls={0};var client=LpProfile.transport(listener->{calls[0]++;return null;});
         check(client!=null);check(client.createSocket(null)==null&&calls[0]==1);
         // A distinct fixture version proves the HTTP handler does not substitute compile-time VERSION.

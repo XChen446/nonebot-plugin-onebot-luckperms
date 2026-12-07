@@ -392,8 +392,12 @@ async def test_cache_entry_cancel_close_never_downloads(monkeypatch, tmp_path):
     assert path.read_bytes() == JAR
 
 
+class _BridgePhaseDone(Exception):
+    """Sentinel: stop startup right after the bridge phase."""
+
+
 @pytest.mark.parametrize("kind", ["filesystem", "transport", "source", "configuration"])
-async def test_loader_entry_fault_survives_managed_root(monkeypatch, tmp_path, lifecycle, kind, caplog):
+async def test_loader_entry_fault_degrades_without_blocking_root(monkeypatch, tmp_path, lifecycle, kind, caplog):
     import aiohttp
     faults = {"filesystem": Fault("filesystem", "cache", "artifact"),
               "transport": Fault("transport", "download", "artifact"),
@@ -405,11 +409,16 @@ async def test_loader_entry_fault_survives_managed_root(monkeypatch, tmp_path, l
     action = AsyncMock(side_effect=error)
     monkeypatch.setattr(loader, "_ensure", action)
     owner = runtime.ManagedStandalone(root.plugin_config, cache_dir=tmp_path / "cache", data_dir=tmp_path / "data")
-    lifecycle.service_factory.return_value = owner
-    with pytest.raises(loader.BridgeResourceError) as caught: await root._init()
-    assert caught.value.fault == owner.fault == root.get_startup_result().fault == expected
-    assert str(caught.value) == "Bridge transport, cache or policy failure"
-    assert caught.value.__cause__ is None and caught.value.__suppress_context__
+    # The editor bridge is one capability area, so its failure must not take the
+    # backend down with it: the fault is recorded and provisioning carries on.
+    # Stop at the next phase so this asserts the degradation contract only.
+    async def stop_at_java_probe(*args, **kwargs):
+        raise _BridgePhaseDone
+    monkeypatch.setattr(runtime, "check_java_version", stop_at_java_probe)
+    with pytest.raises(_BridgePhaseDone):
+        await owner._start(runtime.resolve_version("5.5.93"))
+    assert owner.bridge_fault == expected
+    assert owner.bridge_degraded is False
     assert action.await_count == 1
     assert "private" not in caplog.text and "secret" not in caplog.text
 
