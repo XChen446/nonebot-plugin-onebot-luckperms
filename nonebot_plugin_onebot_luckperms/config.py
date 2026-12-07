@@ -24,6 +24,9 @@ class OBLPConfig(BaseModel):
     oblp_java_command: str = "java"
     oblp_standalone_startup_timeout: float = Field(default=60.0, gt=0, le=300)
     oblp_standalone_shutdown_timeout: float = Field(default=10.0, gt=0, le=60)
+    # Byte transport only for official OCI artifacts. Digests stay pinned locally,
+    # so a mirror cannot influence what is accepted.
+    oblp_artifact_mirror: str = ""
 
     @validator(
         "oblp_standalone_startup_timeout",
@@ -59,3 +62,25 @@ class OBLPConfig(BaseModel):
         if not isinstance(value, str):
             raise ValueError("Managed setting must be a string")
         return value
+
+    @validator("oblp_artifact_mirror", pre=True)
+    def _mirror_origin(cls, value):
+        # Accept only a bare https origin. Credentials, paths and query strings
+        # would silently widen the transport beyond a mirror.
+        if not isinstance(value, str):
+            raise ValueError("Artifact mirror must be a string")
+        value = value.strip()
+        if not value:
+            return ""
+        from urllib.parse import urlsplit
+
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            raise ValueError("Artifact mirror must be an https origin") from None
+        if (parsed.scheme != "https" or not parsed.hostname
+                or parsed.username is not None or parsed.password is not None
+                or parsed.port not in (None, 443) or parsed.path not in ("", "/")
+                or parsed.query or parsed.fragment):
+            raise ValueError("Artifact mirror must be an https origin")
+        return "https://" + parsed.hostname

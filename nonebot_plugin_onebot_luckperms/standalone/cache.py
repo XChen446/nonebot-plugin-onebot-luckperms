@@ -192,7 +192,7 @@ def _sync_directory(path):
             os.close(fd)
 
 
-async def _ensure(pin, root):
+async def _ensure(pin, root, *, mirror: str = ""):
     _validate_cache_directory(root)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     _validate_cache_directory(root)
@@ -208,7 +208,7 @@ async def _ensure(pin, root):
             attempt = Path(name)
             published = False
             try:
-                await download_artifact(pin, attempt)
+                await download_artifact(pin, attempt, mirror=mirror)
                 if not await verify_cached_artifact(attempt, pin):
                     raise ArtifactError("downloaded cache artifact failed validation")
                 with _regular_context(attempt, writable=True) as file:
@@ -223,11 +223,11 @@ async def _ensure(pin, root):
                 cleanup_call(lambda: attempt.unlink(missing_ok=True), primary=sys.exc_info()[1], resource="cache", confirmed=published)
 
 
-async def ensure_cached_artifact(pin: ArtifactPin, cache_dir: Path) -> Path:
+async def ensure_cached_artifact(pin: ArtifactPin, cache_dir: Path, *, mirror: str = "") -> Path:
     """Resolve verified bytes without a deadline; lock waits remain cancellable."""
     validate_pin(pin)
     try:
-        return await _ensure(pin, Path(cache_dir))
+        return await _ensure(pin, Path(cache_dir), mirror=mirror)
     except OSError as error:
         error.fault = Fault("filesystem", "cache", "artifact")
         raise

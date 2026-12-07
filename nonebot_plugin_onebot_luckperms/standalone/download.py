@@ -29,6 +29,9 @@ from .versions import (
 
 _CHUNK = 64 * 1024
 _MAX_METADATA = 4 * 1024 * 1024
+# Faults that justify re-fetching through a configured mirror origin. Anything
+# else (integrity, policy, protocol) is a verdict on the bytes themselves.
+_MIRROR_FALLBACK_CATEGORIES = frozenset({"transport", "unavailable", "http"})
 _MAX_COMPRESSED = MAX_LAYER_BYTES
 _MAX_JAR = MAX_ARTIFACT_BYTES
 _MAX_TAR = MAX_TAR_BYTES
@@ -113,12 +116,15 @@ def _descriptor(items, digest: str, allowed: frozenset) -> dict:
     return descriptor
 
 
-def _url(url: str, *, blob: bool) -> str:
+def _url(url: str, *, blob: bool, mirror_host: str | None = None) -> str:
     try:
         parsed = urlsplit(url)
+        allowed = {"ghcr.io"} | (_BLOB_HOSTS if blob else set())
+        if mirror_host:
+            allowed = allowed | {mirror_host}
         if (parsed.scheme != "https" or parsed.username is not None or parsed.password is not None
                 or parsed.port not in (None, 443) or parsed.fragment
-                or parsed.hostname not in ({"ghcr.io"} | (_BLOB_HOSTS if blob else set()))
+                or parsed.hostname not in allowed
                 or any(ord(c) < 33 or ord(c) == 127 for c in url) or "\\" in url):
             raise ValueError
         return parsed.hostname
@@ -126,13 +132,14 @@ def _url(url: str, *, blob: bool) -> str:
         raise ArtifactError("unapproved artifact URL") from None
 
 
-async def _response(session, url, *, token=None, blob=False, operation=None):
+async def _response(session, url, *, token=None, blob=False, operation=None, mirror_host=None):
     operation = operation or ReadRetryBudgetAsync().operation()
     # No automatic redirects: do not rely on library authorization stripping.
     authorization = None if operation.authorization_stripped else token
     for hop in range(4):
-        host = _url(url, blob=blob)
+        host = _url(url, blob=blob, mirror_host=mirror_host)
         headers = {"Accept-Encoding": "identity", "Accept": ", ".join(sorted(_INDEX_TYPES | _MANIFEST_TYPES))}
+        # Only the real registry gets the bearer token; a mirror never sees it.
         if authorization is not None and host == "ghcr.io":
             headers["Authorization"] = "Bearer " + authorization
         while True:
@@ -152,7 +159,7 @@ async def _response(session, url, *, token=None, blob=False, operation=None):
             if not blob or not location or hop == 3:
                 raise ArtifactError("artifact redirect rejected")
             target = urljoin(url, location)
-            if _url(target, blob=True) != host:
+            if _url(target, blob=True, mirror_host=mirror_host) != host:
                 authorization = None  # Never restore after any host crossing.
                 operation.authorization_stripped = True
             url = target
@@ -168,10 +175,10 @@ async def _response(session, url, *, token=None, blob=False, operation=None):
     raise ArtifactError("artifact redirect limit")
 
 
-async def _bytes(session, url, *, token=None, limit=_MAX_METADATA, budget=None):
+async def _bytes(session, url, *, token=None, limit=_MAX_METADATA, budget=None, mirror_host=None):
     budget = budget or ReadRetryBudgetAsync()
     async def read(operation):
-        response = await _response(session, url, token=token, operation=operation)
+        response = await _response(session, url, token=token, operation=operation, mirror_host=mirror_host)
         try:
             if response.content_length is not None and response.content_length > limit:
                 raise ArtifactError("metadata size limit exceeded")
@@ -186,9 +193,9 @@ async def _bytes(session, url, *, token=None, limit=_MAX_METADATA, budget=None):
     return await budget.run(read)
 
 
-async def _blob(session, url, pin, layer, *, token, budget):
+async def _blob(session, url, pin, layer, *, token, budget, mirror_host=None):
     async def read(operation):
-        response = await _response(session, url, token=token, blob=True, operation=operation)
+        response = await _response(session, url, token=token, blob=True, operation=operation, mirror_host=mirror_host)
         try:
             if response.content_length is not None and response.content_length != pin.compressed_size:
                 raise ArtifactError("layer content size mismatch")
@@ -354,7 +361,48 @@ async def _extract(layer, pin, destination):
             raise ArtifactError("invalid gzip layer") from None
 
 
-async def _download(pin, destination, budget):
+async def _attempt(session, pin, layer, budget, *, mirror_host: str | None):
+    """One full fetch, from the official registry or through a mirror origin.
+
+    A mirror is byte transport only. Every digest check below reads the local
+    pin and never the response, so a hostile or broken mirror makes verification
+    fail exactly the way bad official bytes would.
+    """
+    base_host = "ghcr.io" if mirror_host is None else mirror_host
+    base = "https://" + base_host + "/v2/" + pin.repository
+    raw = await _bytes(session, "https://" + base_host + "/token?service=" + base_host
+                       + "&scope=repository:" + pin.repository + ":pull",
+                       limit=64 * 1024, budget=budget, mirror_host=mirror_host)
+    try:
+        obj = json.loads(raw, object_pairs_hook=_pairs)
+        anonymous = obj.get("token", obj.get("access_token"))
+        if not isinstance(anonymous, str) or not anonymous or len(anonymous) > 16384 or any(ord(c) < 33 or ord(c) > 126 for c in anonymous):
+            raise ValueError
+    except (ValueError, AttributeError, UnicodeError):
+        raise ArtifactError("invalid anonymous registry token") from None
+    index_raw = await _bytes(session, base + "/manifests/" + pin.index_digest, token=anonymous, budget=budget, mirror_host=mirror_host)
+    _digest(index_raw, pin.index_digest)
+    index = _object(index_raw)
+    if index.get("mediaType") not in _INDEX_TYPES:
+        raise ArtifactError("unsupported pinned index")
+    child = _descriptor(index.get("manifests"), pin.manifest_digest, _MANIFEST_TYPES)
+    if child["size"] > _MAX_METADATA:
+        raise ArtifactError("manifest size limit exceeded")
+    manifest_raw = await _bytes(session, base + "/manifests/" + pin.manifest_digest, token=anonymous, limit=child["size"], budget=budget, mirror_host=mirror_host)
+    if len(manifest_raw) != child["size"]:
+        raise ArtifactError("manifest descriptor size mismatch")
+    _digest(manifest_raw, pin.manifest_digest)
+    manifest = _object(manifest_raw)
+    if manifest.get("mediaType") != child["mediaType"]:
+        raise ArtifactError("manifest media type mismatch")
+    descriptor = _descriptor(manifest.get("layers"), pin.layer_digest, _LAYER_TYPES)
+    if descriptor["size"] != pin.compressed_size:
+        raise ArtifactError("layer descriptor size mismatch")
+    await _blob(session, base + "/blobs/" + pin.layer_digest, pin, layer,
+                token=anonymous, budget=budget, mirror_host=mirror_host)
+
+
+async def _download(pin, destination, budget, mirror: str = ""):
     # Same-volume unique attempts, removed only by this invocation.
     layer_fd = jar_fd = -1
     layer = jar = None
@@ -373,35 +421,18 @@ async def _download(pin, destination, budget):
                                          timeout=aiohttp.ClientTimeout(total=None, connect=None,
                                                                        sock_connect=None, sock_read=None)) as session:
             session._retry_connection = False
-            raw = await _bytes(session, "https://ghcr.io/token?service=ghcr.io&scope=repository:" + pin.repository + ":pull", limit=64 * 1024, budget=budget)
+            mirror_host = urlsplit(mirror).hostname if mirror else None
+            # Official first, mirror second, but only for reachability faults.
+            # A digest or policy failure means the bytes are wrong; re-fetching
+            # them from a mirror would hide the real problem instead of fixing it.
             try:
-                obj = json.loads(raw, object_pairs_hook=_pairs)
-                token = obj.get("token", obj.get("access_token"))
-                if not isinstance(token, str) or not token or len(token) > 16384 or any(ord(c) < 33 or ord(c) > 126 for c in token):
-                    raise ValueError
-            except (ValueError, AttributeError, UnicodeError):
-                raise ArtifactError("invalid anonymous registry token") from None
-            base = "https://ghcr.io/v2/" + pin.repository
-            index_raw = await _bytes(session, base + "/manifests/" + pin.index_digest, token=token, budget=budget)
-            _digest(index_raw, pin.index_digest)
-            index = _object(index_raw)
-            if index.get("mediaType") not in _INDEX_TYPES:
-                raise ArtifactError("unsupported pinned index")
-            child = _descriptor(index.get("manifests"), pin.manifest_digest, _MANIFEST_TYPES)
-            if child["size"] > _MAX_METADATA:
-                raise ArtifactError("manifest size limit exceeded")
-            manifest_raw = await _bytes(session, base + "/manifests/" + pin.manifest_digest, token=token, limit=child["size"], budget=budget)
-            if len(manifest_raw) != child["size"]:
-                raise ArtifactError("manifest descriptor size mismatch")
-            _digest(manifest_raw, pin.manifest_digest)
-            manifest = _object(manifest_raw)
-            if manifest.get("mediaType") != child["mediaType"]:
-                raise ArtifactError("manifest media type mismatch")
-            descriptor = _descriptor(manifest.get("layers"), pin.layer_digest, _LAYER_TYPES)
-            if descriptor["size"] != pin.compressed_size:
-                raise ArtifactError("layer descriptor size mismatch")
-            await _blob(session, base + "/blobs/" + pin.layer_digest, pin, layer,
-                        token=token, budget=budget)
+                await _attempt(session, pin, layer, budget, mirror_host=None)
+            except ArtifactError as official_error:
+                if mirror_host is None or official_error.fault.category not in _MIRROR_FALLBACK_CATEGORIES:
+                    raise
+                if layer is None or not layer.exists():
+                    raise
+                await _attempt(session, pin, layer, budget, mirror_host=mirror_host)
             await _extract(layer, pin, jar)
             await asyncio.sleep(0)
             os.replace(jar, destination)
@@ -431,10 +462,10 @@ async def _download(pin, destination, budget):
             raise first
 
 
-async def download_artifact(pin: ArtifactPin, destination: Path) -> Path:
+async def download_artifact(pin: ArtifactPin, destination: Path, *, mirror: str = "") -> Path:
     """Write a verified JAR atomically; preserve any previous destination on failure."""
     validate_pin(pin)
     destination = Path(destination)
     budget = ReadRetryBudgetAsync(timeout=None)
-    await _download(pin, destination, budget)
+    await _download(pin, destination, budget, mirror)
     return destination

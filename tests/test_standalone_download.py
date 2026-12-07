@@ -51,12 +51,23 @@ def artifact(layer=None):
 
 
 @asynccontextmanager
-async def registry(monkeypatch, pin, index, manifest, layer, *, status=200, corrupt=None):
+async def registry(monkeypatch, pin, index, manifest, layer, *, status=200, corrupt=None,
+                   host_status=None):
+    """Serve the pinned chain locally.
+
+    ``host_status`` maps a hostname to an HTTP status so official and mirror
+    origins can fail independently, which the mirror fallback depends on.
+    """
     calls = []
+    host_status = host_status or {}
+    selected = {"status": None}
+
     async def handler(request):
-        calls.append((request.path, dict(request.headers), request.query_string))
+        calls.append((request.path, dict(request.headers), request.query_string, selected["status"]))
         if request.path == "/token":
             return web.json_response({"token": "TEST_SECRET_TOKEN"})
+        if selected["status"] not in (None, 200):
+            return web.Response(status=selected["status"])
         if status != 200:
             return web.Response(status=status)
         if request.path.endswith(pin.index_digest):
@@ -68,6 +79,7 @@ async def registry(monkeypatch, pin, index, manifest, layer, *, status=200, corr
         if corrupt and corrupt in request.path:
             data = data[:-1] + bytes([data[-1] ^ 1])
         return web.Response(body=data)
+
     app = web.Application()
     app.router.add_get("/{path:.*}", handler)
     runner = web.AppRunner(app)
@@ -76,6 +88,7 @@ async def registry(monkeypatch, pin, index, manifest, layer, *, status=200, corr
     await site.start()
     base = "http://127.0.0.1:" + str(site._server.sockets[0].getsockname()[1])
     original = aiohttp.ClientSession
+
     class LocalSession:
         def __init__(self, **kwargs):
             assert kwargs["auto_decompress"] is False and kwargs["trust_env"] is False
@@ -88,7 +101,9 @@ async def registry(monkeypatch, pin, index, manifest, layer, *, status=200, corr
         async def get(self, url, **kwargs):
             assert kwargs["ssl"] is True and kwargs["allow_redirects"] is False
             parsed = urlsplit(url)
+            selected["status"] = host_status.get(parsed.hostname)
             return await self.inner.get(base + parsed.path + ("?" + parsed.query if parsed.query else ""), **kwargs)
+
     monkeypatch.setattr(dl.aiohttp, "ClientSession", LocalSession)
     try:
         yield calls
@@ -410,3 +425,67 @@ async def test_cancel_at_final_fsync_does_not_publish(monkeypatch, tmp_path):
     assert target.read_bytes() == b"OLD" and unrelated.read_bytes() == b"OTHER"
     assert sorted(path.name for path in tmp_path.iterdir()) == [".jar-unrelated", "old.jar"]
     assert len(session.calls) == 4
+
+MIRROR = "https://mirror.example.org"
+
+
+async def test_mirror_is_used_only_after_official_transport_failure(monkeypatch, tmp_path):
+    pin, *objects = artifact()
+    async with registry(monkeypatch, pin, *objects,
+                        host_status={"ghcr.io": 404}) as calls:
+        target = await dl.download_artifact(pin, tmp_path / "a.jar", mirror=MIRROR)
+    assert target.read_bytes() == JAR
+    # Official attempts hit 503; the mirror then replays the same pinned chain.
+    official = [c for c in calls if c[3] == 404]
+    mirror = [c for c in calls if c[3] is None]
+    assert official and mirror
+    assert any(c[0] == "/token" for c in mirror)
+
+
+async def test_mirror_never_receives_the_bearer_token(monkeypatch, tmp_path):
+    pin, *objects = artifact()
+    async with registry(monkeypatch, pin, *objects,
+                        host_status={"ghcr.io": 404}) as calls:
+        await dl.download_artifact(pin, tmp_path / "a.jar", mirror=MIRROR)
+    # The token is only ever attached for the real registry host.
+    for path, headers, query, status in calls:
+        if status is None and "Authorization" in headers:
+            assert False, "mirror received a bearer token"
+
+
+async def test_mirror_does_not_run_after_integrity_failure(monkeypatch, tmp_path):
+    """Bad bytes are a verdict, not a reachability fault: no mirror retry."""
+    pin, *objects = artifact()
+    async with registry(monkeypatch, pin, *objects,
+                        corrupt=pin.layer_digest) as calls:
+        with pytest.raises(dl.ArtifactError, match="layer digest or size mismatch"):
+            await dl.download_artifact(pin, tmp_path / "a.jar", mirror=MIRROR)
+    assert all(c[3] is None for c in calls)
+
+
+async def test_official_failure_without_mirror_stays_fatal(monkeypatch, tmp_path):
+    pin, *objects = artifact()
+    async with registry(monkeypatch, pin, *objects, host_status={"ghcr.io": 404}) as calls:
+        with pytest.raises(dl.ArtifactError):
+            await dl.download_artifact(pin, tmp_path / "a.jar")
+    assert calls
+
+
+@pytest.mark.parametrize("mirror", [
+    "http://mirror.example.org",
+    "https://user:pass@mirror.example.org",
+    "https://mirror.example.org/path",
+    "https://mirror.example.org:8443",
+    "https://mirror.example.org?x=1",
+])
+async def test_mirror_must_be_a_bare_https_origin(mirror):
+    from nonebot_plugin_onebot_luckperms.config import OBLPConfig
+    with pytest.raises(ValueError):
+        OBLPConfig(oblp_artifact_mirror=mirror)
+
+
+async def test_mirror_accepts_plain_origin_and_trailing_slash():
+    from nonebot_plugin_onebot_luckperms.config import OBLPConfig
+    assert OBLPConfig(oblp_artifact_mirror="").oblp_artifact_mirror == ""
+    assert OBLPConfig(oblp_artifact_mirror="https://m.example.org").oblp_artifact_mirror == "https://m.example.org"
+    assert OBLPConfig(oblp_artifact_mirror="https://m.example.org/").oblp_artifact_mirror == "https://m.example.org"

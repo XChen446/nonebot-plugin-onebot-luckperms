@@ -102,7 +102,7 @@ async def test_async_lock_wait_no_timer_cancel_then_success(monkeypatch, tmp_pat
     target = tmp_path / (pin.sha256 + ".jar")
     lock = cache._async_lock(target)
     calls = []
-    async def download(pin, path):
+    async def download(pin, path, **kwargs):
         calls.append(path)
         path.write_bytes(JAR)
     async def forbidden(*args, **kwargs):
@@ -307,7 +307,7 @@ async def test_cache_default_waits_long_verification_without_timer(monkeypatch, 
     pin, *_ = artifact()
     entered, release = asyncio.Event(), asyncio.Event()
     calls = []
-    async def download(pin, path):
+    async def download(pin, path, **kwargs):
         calls.append(path)
         entered.set()
         await release.wait()
@@ -332,7 +332,7 @@ async def test_cache_cancel_at_final_fsync_no_publish_releases_locks(monkeypatch
     target.write_bytes(b"OLD")
     unrelated = tmp_path / ".attempt-other-owner"
     unrelated.write_bytes(b"OTHER")
-    async def download(pin, path):
+    async def download(pin, path, **kwargs):
         path.write_bytes(JAR)
     monkeypatch.setattr(cache, "download_artifact", download)
     original_fsync = cache.os.fsync

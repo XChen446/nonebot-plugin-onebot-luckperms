@@ -292,8 +292,10 @@ class ManagedStandalone:
             raise ManagedStandaloneError("Unknown files in managed extensions directory", fault=Fault("integrity", "validate", "artifact"))
         _private_directory(self.cache_dir)
         self._phase = "download"
-        standalone = await ensure_cached_artifact(spec.standalone, self.cache_dir)
-        rest = await ensure_cached_artifact(spec.rest, self.cache_dir)
+        standalone = await ensure_cached_artifact(spec.standalone, self.cache_dir,
+                                                  mirror=self.config.oblp_artifact_mirror)
+        rest = await ensure_cached_artifact(spec.rest, self.cache_dir,
+                                            mirror=self.config.oblp_artifact_mirror)
         # Cache validation is authoritative; rehash bytes immediately before publish.
         self._phase = "validate"
         raw = rest.read_bytes()

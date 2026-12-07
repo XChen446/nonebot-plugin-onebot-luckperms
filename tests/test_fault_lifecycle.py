@@ -94,7 +94,7 @@ async def test_bootstrap_primary_identity_steps_and_no_replay():
 async def test_cache_unlink_cannot_replace_primary(monkeypatch, tmp_path, caplog, cancel):
     pin, *_ = artifact()
     primary = asyncio.CancelledError("private cancel") if cancel else Hostile()
-    async def fail(*args):
+    async def fail(*args, **kwargs):
         raise primary
     monkeypatch.setattr(cache, "download_artifact", fail)
     original = cache.Path.unlink
@@ -111,7 +111,7 @@ async def test_cache_unlink_cannot_replace_primary(monkeypatch, tmp_path, caplog
 
 async def test_cache_confirmed_publish_survives_unlink(monkeypatch, tmp_path, caplog):
     pin, *_ = artifact()
-    async def valid(pin, path): path.write_bytes(JAR)
+    async def valid(pin, path, **kwargs): path.write_bytes(JAR)
     monkeypatch.setattr(cache, "download_artifact", valid)
     monkeypatch.setattr(cache.Path, "unlink", lambda *a, **k: (_ for _ in ()).throw(OSError("private")))
     target = await cache.ensure_cached_artifact(pin, tmp_path)
@@ -459,7 +459,7 @@ async def test_loader_actual_policy_and_filesystem_sites(monkeypatch, tmp_path, 
 async def test_publish_validation_error_and_close_keep_primary(monkeypatch, tmp_path, caplog):
     pin, *_ = artifact()
     primary = Hostile()
-    async def downloaded(pin, path): path.write_bytes(JAR)
+    async def downloaded(pin, path, **kwargs): path.write_bytes(JAR)
     monkeypatch.setattr(cache, "download_artifact", downloaded)
     monkeypatch.setattr(cache, "verify_cached_artifact", AsyncMock(side_effect=[False, True]))
     class File:

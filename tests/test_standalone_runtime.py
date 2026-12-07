@@ -40,7 +40,7 @@ def rig(monkeypatch, tmp_path):
     java = AsyncMock(return_value=21)
     monkeypatch.setattr(runtime, "check_java_version", java)
 
-    async def download(pin, cache):
+    async def download(pin, cache, **kwargs):
         calls.append(pin)
         target = cache / ("rest.jar" if pin is rest else "standalone.jar")
         target.write_bytes(rest_raw if pin is rest else b"not executed")
@@ -665,7 +665,7 @@ async def test_real_local_health_validation_cleanup(rig, monkeypatch, bad):
 async def test_provision_failure_can_retry_same_version_directory(rig, monkeypatch, failure):
     original = runtime.ensure_cached_artifact
     entered = asyncio.Event()
-    async def interrupted(pin, cache):
+    async def interrupted(pin, cache, **kwargs):
         entered.set()
         if failure == "error":
             raise OSError("synthetic download failure")
@@ -724,7 +724,7 @@ async def test_pending_spawn_retains_lease_until_confirmed_closed(rig, monkeypat
 async def test_close_is_bounded_when_start_resists_cancellation(rig, monkeypatch):
     entered, cancelled, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
     original = runtime.ensure_cached_artifact
-    async def stubborn(pin, cache):
+    async def stubborn(pin, cache, **kwargs):
         entered.set()
         try:
             await release.wait()
@@ -754,7 +754,7 @@ async def test_close_is_bounded_when_start_resists_cancellation(rig, monkeypatch
 
 async def test_download_budget_is_not_startup_budget(rig, monkeypatch):
     original = runtime.ensure_cached_artifact
-    async def slow(pin, cache):
+    async def slow(pin, cache, **kwargs):
         await asyncio.sleep(0.08)
         return await original(pin, cache)
     rig.owner.config.oblp_standalone_startup_timeout = 0.05
