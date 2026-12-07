@@ -84,8 +84,8 @@ async def test_total_wait_budget_is_shared_and_not_per_request(tmp_path):
     await scope.observe_429("600")
     await scope.reserve("snapshot_reservations")
     # wait_seconds accumulates floats; its contract is whole seconds, so compare
-    # on that scale instead of on an exact float sum.
-    assert int((await scope.summary())["wait_seconds"]) == 600
+    # on that scale. Round, not truncate: 599.999... is 600, but int() gives 599.
+    assert round((await scope.summary())["wait_seconds"]) == 600
     with pytest.raises(pc.CooldownStop, match="PUBLIC_WAIT_EXCEEDS_BOUND"):
         await scope.observe_429("61")
     assert [int(delay) for delay in clock.sleeps] == [600]
@@ -104,7 +104,7 @@ async def test_pacing_wait_does_not_consume_cooldown_budget(tmp_path):
     await scope.observe_429("600")
     await scope.reserve("python_public_posts")
     assert [int(delay) for delay in clock.sleeps] == [130, 600]
-    assert int((await scope.summary())["wait_seconds"]) == 600
+    assert round((await scope.summary())["wait_seconds"]) == 600
 
 
 @pytest.mark.asyncio
@@ -283,7 +283,10 @@ async def test_concurrent_waiters_charge_shared_window_once(tmp_path):
     try:
         await asyncio.wait_for(waiting.wait(), 2)
         summary = await original.summary()
-        assert int(summary["wait_seconds"]) == 400 and summary["used"] == 0
+        # Two waiters charge the same window once, so the total is 400s up to
+        # float error. Round rather than truncate: an accumulation of
+        # 399.99999999999994 is 400, but int() would report 399.
+        assert round(summary["wait_seconds"]) == 400 and summary["used"] == 0
         assert not any(task.done() for task in tasks)
     finally:
         for task in tasks:
