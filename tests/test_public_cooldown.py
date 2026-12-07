@@ -83,7 +83,9 @@ async def test_total_wait_budget_is_shared_and_not_per_request(tmp_path):
     scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
     await scope.observe_429("600")
     await scope.reserve("snapshot_reservations")
-    assert (await scope.summary())["wait_seconds"] == pytest.approx(600, rel=0, abs=1)
+    # wait_seconds accumulates floats; its contract is whole seconds, so compare
+    # on that scale instead of on an exact float sum.
+    assert int((await scope.summary())["wait_seconds"]) == 600
     with pytest.raises(pc.CooldownStop, match="PUBLIC_WAIT_EXCEEDS_BOUND"):
         await scope.observe_429("61")
     assert [int(delay) for delay in clock.sleeps] == [600]
@@ -281,7 +283,7 @@ async def test_concurrent_waiters_charge_shared_window_once(tmp_path):
     try:
         await asyncio.wait_for(waiting.wait(), 2)
         summary = await original.summary()
-        assert summary["wait_seconds"] == 400 and summary["used"] == 0
+        assert int(summary["wait_seconds"]) == 400 and summary["used"] == 0
         assert not any(task.done() for task in tasks)
     finally:
         for task in tasks:
