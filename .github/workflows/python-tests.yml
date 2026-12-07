@@ -16,7 +16,9 @@ permissions:
 jobs:
   test:
     name: source-and-wheel-py${{ matrix.python }}-pydantic${{ matrix.pydantic-major }}
-    runs-on: ubuntu-latest
+    # Pure Python: pip, pytest and a venv. No docker daemon, JDK or pwsh here,
+    # which is exactly what ubuntu-slim provides.
+    runs-on: ubuntu-slim
     timeout-minutes: 20
     strategy:
       fail-fast: false
@@ -96,7 +98,7 @@ jobs:
   results:
     if: ${{ always() }}
     needs: [test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Require all seven Python combinations
         env:

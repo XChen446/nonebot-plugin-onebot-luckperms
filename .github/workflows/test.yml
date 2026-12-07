@@ -43,7 +43,8 @@ jobs:
     name: source-wheel-and-verified-backend-gate
     if: ${{ always() }}
     needs: [test, compatibility, integration]
-    runs-on: ubuntu-latest
+    # Shell-only gate over the three reusable workflows' outcomes.
+    runs-on: ubuntu-slim
     steps:
       - name: Fail closed on every matrix outcome
         env:
