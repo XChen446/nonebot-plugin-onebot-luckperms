@@ -96,11 +96,23 @@ def _create_startup_service():
         return None
     from .standalone.runtime import ManagedStandalone
     # Paths are owned by localstore; relocate them through its own settings.
+    cache_dir, data_dir = standalone_paths()
     return ManagedStandalone(
         plugin_config,
-        cache_dir=str(localstore.get_plugin_cache_dir()),
-        data_dir=str(localstore.get_plugin_data_dir() / "standalone"),
+        cache_dir=cache_dir,
+        data_dir=data_dir,
     )
+
+
+def standalone_paths():
+    """Managed storage locations, resolved from inside the plugin.
+
+    localstore infers the owning plugin from the call stack and raises outside a
+    plugin context, so callers that hold a plugin reference must ask through here
+    rather than importing localstore and calling it directly.
+    """
+    return (str(localstore.get_plugin_cache_dir()),
+            str(localstore.get_plugin_data_dir() / "standalone"))
 
 
 async def _close_resources(*resources):
@@ -206,7 +218,7 @@ async def _init():
             phase = "initialize"
             if get_resolver() is None:
                 set_resolver(OneBotV11Resolver())
-            if bridge_url:
+            if bridge_url and getattr(service, "bridge_installed", True):
                 from .editor.bridge import EditorBridgeClient
                 from .editor.sessions import EditorSessionManager
                 bridge = EditorBridgeClient(bridge_url, bridge_key, timeout=plugin_config.oblp_editor_timeout)

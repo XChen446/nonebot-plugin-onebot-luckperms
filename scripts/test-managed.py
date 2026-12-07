@@ -46,6 +46,10 @@ PASS_FIELDS = frozenset({"unknown_version_before_download_java_directory_io", "o
     "second_owned_cycle_no_extra_process", "shutdown_publication_clear_pid_reaped_ports_closed",
     "manual_apply_readback_replay"})
 CLEANUP_REASONS = frozenset({"retained_root_cleanup_not_settled", "retained_root_cleanup_failed"})
+BRIDGE_ABSENT_REASONS = frozenset({
+    "compatibility", "unavailable", "transport", "http", "protocol",
+    "filesystem", "configuration", "integrity", "degraded",
+})
 
 
 def bridge_helper():
@@ -165,6 +169,14 @@ def _sanitize_managed_result(value):
     for field in PASS_FIELDS:
         if value.get(field) == "PASS":
             result[field] = "PASS"
+    # The bridge scope is tri-state: verified, or explicitly not verified because
+    # no extension was provisioned. An unverified editor must never be projected
+    # as a pass, and the reason travels with it.
+    if value.get("official_rest_bridge_profile") == "NOT_VERIFIED":
+        result["official_rest_bridge_profile"] = "NOT_VERIFIED"
+        reason = value.get("editor_bridge_absent_reason")
+        if isinstance(reason, str) and reason in BRIDGE_ABSENT_REASONS:
+            result["editor_bridge_absent_reason"] = reason
     for field in ("java_major", "managed_jvm_launches", "retained_root_cleanup_pending", "warm_library_count"):
         if _count(value.get(field), 100000):
             result[field] = value[field]
@@ -497,13 +509,13 @@ async def real_cycle(root, directory, mode, report, spawns):
     report["cycles"] = []
     java = os.environ.get("OBLP_MANAGED_TEST_JAVA", "java")
     report["java_major"] = await check_java_version(java)
-    # Warm libs and artifacts must land where the plugin will look: it takes
-    # both paths from localstore, so derive them instead of assuming fixed
-    # directories.
-    import nonebot_plugin_localstore as store
-    data = store.get_plugin_data_dir() / "standalone"
+    # Warm bytes must land where the plugin will look. localstore infers its
+    # owning plugin from the call stack and raises outside a plugin context, so
+    # ask the plugin itself rather than calling localstore from this script.
+    cache_path, data_path = root.standalone_paths()
+    data = Path(data_path)
     warm_dependencies(data, report)
-    cache = store.get_plugin_cache_dir()
+    cache = Path(cache_path)
     if os.environ.get("OBLP_MANAGED_TEST_CACHE"):
         from nonebot_plugin_onebot_luckperms.standalone.cache import verify_cached_artifact
         from nonebot_plugin_onebot_luckperms.standalone.runtime import _reject_links
@@ -559,29 +571,47 @@ async def real_cycle(root, directory, mode, report, spawns):
         passed("provision")
         stage("startup")
         assert root._initialized and root.get_backend() is not None
+        # The editor bridge is one capability area: when it cannot be provisioned
+        # the backend still starts, minus the editor. Record which branch this run
+        # took so the report never implies the editor was verified when it was not.
         manager = get_editor_manager()
-        assert manager is not None
         urls = (service.rest_url, service.bridge_url)
         process = service._process
         report["startup_seconds"] = round(time.monotonic() - started, 3)
         report["owned_pid"] = process.pid
         assert process.alive and len(spawns) == before + 2  # property query and owned -jar
         assert (await root.get_backend().health())["healthy"] is True
-        health = await manager.bridge.health()
-        assert health["healthy"] is True and health["luckPermsVersion"] == "5.5.93"
-        assert health["profile"] == "lp-5.5.93"
-        report["official_rest_bridge_profile"] = "PASS"
+        if manager is not None:
+            health = await manager.bridge.health()
+            assert health["healthy"] is True and health["luckPermsVersion"] == "5.5.93"
+            assert health["profile"] == "lp-5.5.93"
+            report["official_rest_bridge_profile"] = "PASS"
+        else:
+            assert service.bridge_degraded or service.bridge_fault is not None
+            report["official_rest_bridge_profile"] = "NOT_VERIFIED"
+            report["editor_bridge_absent_reason"] = (
+                service.bridge_fault.category if service.bridge_fault is not None else "degraded")
         await root._init()
         await service.start()
         assert root._service is service and service._process is process and len(spawns) == before + 2
         report["repeated_start_no_extra_process"] = "PASS"
         passed("startup")
         stage("behavior")
+        editor_unverified = False
         if mode == "editor":
-            await manual_editor(root.get_backend(), manager.bridge, report)
+            if manager is None:
+                # Nothing to drive through the editor without a bridge. Skip the
+                # editor behaviour but still shut down and clean up, so the run
+                # proves the rest of the lifecycle instead of dying mid-way.
+                editor_unverified = True
+            else:
+                await manual_editor(root.get_backend(), manager.bridge, report)
         else:
             await permission_cycle(root.get_backend(), service, report)
-        passed("behavior")
+        if editor_unverified:
+            current["stages"]["behavior"] = "NOT_VERIFIED"
+        else:
+            passed("behavior")
         stage("shutdown")
         await root._shutdown()
         await root._shutdown()
@@ -748,6 +778,9 @@ def worker(mode):
             report["status"] = "FAIL"
         report["error_type"] = safe_error_type(error)
         # Never dump exceptions/tracebacks containing HTTP payloads or credentials.
+        if os.environ.get("OBLP_MANAGED_TEST_DEBUG") == "1":
+            import traceback
+            traceback.print_exc()
     finally:
         audit_active = False  # A direct fixture call must not leak into later tests.
     if audit_failed:

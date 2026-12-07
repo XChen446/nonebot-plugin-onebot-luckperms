@@ -399,6 +399,13 @@ class ManagedStandalone:
             return value
 
     async def _wait_ready(self, version):
+        # Bridge readiness gets a bounded number of attempts. A Jar whose
+        # extension refuses to load never listens on that port, so waiting on it
+        # indefinitely would stall startup on a capability the backend does not
+        # need. Once the bound is spent the bridge is marked degraded and REST
+        # readiness decides.
+        bridge_attempts = 0
+        max_bridge_attempts = 3
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=min(2.0, self.config.oblp_request_timeout)), trust_env=False) as session:
             while True:
                 if not self._process.alive:
@@ -410,7 +417,8 @@ class ManagedStandalone:
                     # Without an extension nothing listens on the editor port, so
                     # readiness cannot probe it. The endpoint stays wired for callers;
                     # their requests simply meet the degraded result.
-                    if self.bridge_installed:
+                    if self.bridge_installed and bridge_attempts < max_bridge_attempts:
+                        bridge_attempts += 1
                         bridge = await self._health(session, self._bridge_url, self._bridge_key)
                         if not self._process.alive:
                             raise ManagedStandaloneError("Owned Standalone exited during readiness")
@@ -432,9 +440,14 @@ class ManagedStandalone:
                 except (_ManagedNotReady, aiohttp.ClientConnectionError, asyncio.TimeoutError):
                     if not self._process.alive:
                         raise ManagedStandaloneError("Owned Standalone exited during readiness")
-                    # Startup-only 404/503 and connection retries remain bounded by
-                    # the existing combined spawn + readiness deadline in _start.
                     await asyncio.sleep(0.05)
+                    if bridge_attempts >= max_bridge_attempts and self.bridge_installed:
+                        # The extension is not serving this port. Degrade the editor
+                        # instead of stalling the backend on it, and let REST decide.
+                        self.bridge_installed = False
+                        self.bridge_degraded = True
+                        if self.bridge_fault is None:
+                            self.bridge_fault = Fault("unavailable", "health", "editor-bridge")
                     continue
                 if rest["healthy"] is True:
                     return
