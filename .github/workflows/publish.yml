@@ -28,7 +28,8 @@ concurrency:
 jobs:
   verify:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
-    runs-on: ubuntu-latest
+    # Checkout plus a stdlib-only gate script: no docker daemon needed.
+    runs-on: ubuntu-slim
     outputs:
       sha: ${{ steps.verify.outputs.sha }}
       tag: ${{ steps.verify.outputs.tag }}
@@ -187,7 +188,9 @@ jobs:
     - build
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master' && needs.verify.outputs.target
       != 'none'
-    runs-on: ubuntu-latest
+    # Downloads artifacts, verifies them with isolated-mode stdlib scripts and
+    # publishes the draft via gh. None of that needs a docker daemon.
+    runs-on: ubuntu-slim
     environment: ${{ needs.verify.outputs.target }}
     permissions:
       contents: write
