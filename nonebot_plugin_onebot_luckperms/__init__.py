@@ -95,10 +95,11 @@ def _create_startup_service():
     if plugin_config.oblp_backend_mode == "external":
         return None
     from .standalone.runtime import ManagedStandalone
+    # Paths are owned by localstore; relocate them through its own settings.
     return ManagedStandalone(
         plugin_config,
-        cache_dir=plugin_config.oblp_standalone_cache_dir or str(localstore.get_plugin_cache_dir()),
-        data_dir=plugin_config.oblp_standalone_data_dir or str(localstore.get_plugin_data_dir() / "standalone"),
+        cache_dir=str(localstore.get_plugin_cache_dir()),
+        data_dir=str(localstore.get_plugin_data_dir() / "standalone"),
     )
 
 

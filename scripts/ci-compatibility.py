@@ -338,6 +338,8 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
     (data / ".managed-version").write_text(version, encoding="ascii")
     # Cache OS locks persist by design. Keep those writes inside the private owner
     # root, never mutate the parent phase's hash-bound official input directory.
+    # Paths are constructor arguments now: the plugin exposes no path settings,
+    # so callers that need a private location pass it directly.
     private_artifacts = directory / 'artifacts'
     shutil.copytree(cache / 'artifacts', private_artifacts)
     diagnostics = startup_diagnostics_helper()
@@ -345,8 +347,8 @@ async def runtime_case(version, cache, directory, report, fresh_bridge=None, can
     process_evidence['health_observations'] = report.setdefault('health_observations', [])
     ObservedStandalone = diagnostics.observed_standalone_class(runtime_module, process_evidence)
     service = ObservedStandalone(OBLPConfig(oblp_standalone_version=version,
-        oblp_standalone_cache_dir=str(private_artifacts), oblp_standalone_data_dir=str(data),
-        oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=8))
+        oblp_standalone_startup_timeout=180, oblp_standalone_shutdown_timeout=8),
+        cache_dir=str(private_artifacts), data_dir=str(data))
     client = bridge = None
     urls = ()
     from nonebot_plugin_onebot_luckperms.standalone import versions as live_versions

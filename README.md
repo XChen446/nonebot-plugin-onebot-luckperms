@@ -8,6 +8,16 @@
 
 变的是上下文，不是一个新模型：这里的 `group_id` 是 QQ 群号，`role` 是群主／管理员／成员，`bot_id` 是机器人自己。
 
+## 安装
+
+用 NB-CLI 安装：
+
+```bash
+nb plugin install nonebot-plugin-onebot-luckperms
+```
+
+或者用 pip：
+
 ```bash
 pip install nonebot-plugin-onebot-luckperms
 ```
@@ -20,10 +30,10 @@ pip install nonebot-plugin-onebot-luckperms
 
 | 模式 | 后端从哪来 | 你还要做什么 |
 |---|---|---|
-| `managed` | 插件自己下载并托管，开箱即用 | 装好 Java 21，其余插件包办 |
-| `external`（默认） | 你自己部署的 Standalone + REST 扩展 | 自己装 Java、部署服务、配鉴权 |
+| `managed`（默认） | 插件自己下载并托管，开箱即用 | 装好 Java 21，其余插件包办 |
+| `external` | 你自己部署的 Standalone + REST 扩展 | 自己装 Java、部署服务、配鉴权 |
 
-想要「装完就能用」，用 `managed`：插件在后台下载并校验官方制品，在本机起一个 JVM，jar、鉴权、端口都不用你操心。
+默认就是 `managed`：装好 Java，配好管理员账号，其余插件包办。它在后台下载并校验官方制品，在本机起一个 JVM，jar、鉴权和端口都不用你操心。首次启动会联网下载，之后走本地缓存。
 
 `external` 适合两种情况：你本来就有服务，或者你要让这份权限**同时被 MC 服使用**。后者是少数需求，但插件支持——两边读写同一个官方服务，配置只有一份。
 

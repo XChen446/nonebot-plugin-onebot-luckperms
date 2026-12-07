@@ -82,6 +82,11 @@ async def test_actual_root_startup_500_captures_unpublished_owner_and_preserves_
     monkeypatch.setenv("OBLP_MANAGED_TEST_JAVA", "C:/Java With Spaces/java.exe")
     monkeypatch.setattr(managed, "warm_dependencies", lambda *args: None)
     monkeypatch.delenv("OBLP_MANAGED_TEST_CACHE", raising=False)
+    # The plugin takes storage paths from localstore only. This fixture never
+    # initialises NoneBot, so localstore cannot resolve a caller plugin; point
+    # both directories at the temporary root instead.
+    monkeypatch.setattr(root.localstore, "get_plugin_cache_dir", lambda: tmp_path / "cache")
+    monkeypatch.setattr(root.localstore, "get_plugin_data_dir", lambda: tmp_path / "data")
     monkeypatch.setattr(runtime.aiohttp, "ClientSession", HealthSession)
     monkeypatch.setattr(runtime.asyncio, "create_subprocess_exec", AsyncMock(side_effect=AssertionError("NO JVM")))
     HealthSession.statuses = [500]

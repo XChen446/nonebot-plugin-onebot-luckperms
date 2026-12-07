@@ -180,12 +180,10 @@ class ManagedStandalone:
     """
     def __init__(self, config, cache_dir=None, data_dir=None):
         self.config = config.model_copy(deep=True) if hasattr(config, "model_copy") else config.copy(deep=True)
-        chosen_data = data_dir or config.oblp_standalone_data_dir
-        if not chosen_data:
+        if not data_dir:
             raise ValueError("Managed data_dir must be supplied explicitly")
-        self.data_dir = Path(os.path.abspath(os.fspath(chosen_data)))
-        chosen_cache = cache_dir or config.oblp_standalone_cache_dir
-        self.cache_dir = Path(os.path.abspath(os.fspath(chosen_cache))) if chosen_cache else self.data_dir / "cache"
+        self.data_dir = Path(os.path.abspath(os.fspath(data_dir)))
+        self.cache_dir = Path(os.path.abspath(os.fspath(cache_dir))) if cache_dir else self.data_dir / "cache"
         self._phase = "validate"
         self.fault = None
         self.completed_steps = ()

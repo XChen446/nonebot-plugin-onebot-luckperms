@@ -497,9 +497,13 @@ async def real_cycle(root, directory, mode, report, spawns):
     report["cycles"] = []
     java = os.environ.get("OBLP_MANAGED_TEST_JAVA", "java")
     report["java_major"] = await check_java_version(java)
-    data = directory / "managed"
+    # Warm libs and artifacts must land where the plugin will look: it takes
+    # both paths from localstore, so derive them instead of assuming fixed
+    # directories.
+    import nonebot_plugin_localstore as store
+    data = store.get_plugin_data_dir() / "standalone"
     warm_dependencies(data, report)
-    cache = directory / "artifacts"
+    cache = store.get_plugin_cache_dir()
     if os.environ.get("OBLP_MANAGED_TEST_CACHE"):
         from nonebot_plugin_onebot_luckperms.standalone.cache import verify_cached_artifact
         from nonebot_plugin_onebot_luckperms.standalone.runtime import _reject_links
@@ -507,14 +511,13 @@ async def real_cycle(root, directory, mode, report, spawns):
         source_cache = Path(os.path.abspath(os.environ["OBLP_MANAGED_TEST_CACHE"]))
         _reject_links(source_cache)
         spec = resolve_version("5.5.93")
-        cache.mkdir()
+        cache.mkdir(parents=True, exist_ok=True)
         for pin in (spec.standalone, spec.rest):
             source_jar = source_cache / (pin.sha256 + ".jar")
             assert await verify_cached_artifact(source_jar, pin), "Supplied warm artifact cache is missing/invalid; no fallback download"
             shutil.copyfile(source_jar, cache / source_jar.name)
         report["artifact_cache"] = "two pinned SHA256 hits copied to private cache; runtime rehashes; shared source read-only"
     root.plugin_config = OBLPConfig(oblp_backend_mode="managed", oblp_standalone_version="5.5.93",
-                                   oblp_standalone_cache_dir=str(cache), oblp_standalone_data_dir=str(data),
                                    oblp_java_command=java, oblp_standalone_startup_timeout=180,
                                    oblp_standalone_shutdown_timeout=3, oblp_editor_timeout=45)
     from nonebot_plugin_onebot_luckperms.standalone import runtime

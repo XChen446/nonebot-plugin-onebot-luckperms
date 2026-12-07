@@ -127,8 +127,9 @@ def test_runtime_uses_private_copy_for_persistent_cache_locks():
     source = (ROOT / 'scripts/ci-compatibility.py').read_text()
     assert "private_artifacts = directory / 'artifacts'" in source
     assert 'shutil.copytree(cache / \'artifacts\', private_artifacts)' in source
-    assert 'oblp_standalone_cache_dir=str(private_artifacts)' in source
-    assert 'oblp_standalone_cache_dir=str(cache / "artifacts")' not in source
+    # Paths are constructor arguments now; the plugin exposes no path settings.
+    assert 'cache_dir=str(private_artifacts)' in source
+    assert 'oblp_standalone_cache_dir' not in source
 
 
 def test_posix_child_home_does_not_recompute_owner_root(tmp_path, monkeypatch):

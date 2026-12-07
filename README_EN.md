@@ -6,6 +6,16 @@ A LuckPerms permission library for NoneBot2 + OneBot v11 bots.
 
 Only the contexts change, not the model: here `group_id` is a QQ group number, `role` is owner/admin/member, and `bot_id` is the bot itself.
 
+## Installation
+
+With NB-CLI:
+
+```bash
+nb plugin install nonebot-plugin-onebot-luckperms
+```
+
+Or with pip:
+
 ```bash
 pip install nonebot-plugin-onebot-luckperms
 ```
@@ -18,10 +28,10 @@ The two modes differ in **where that backend comes from**:
 
 | Mode | Where the backend comes from | What you still do |
 |---|---|---|
-| `managed` | The plugin downloads and hosts it for you | Install Java 21. The plugin handles the rest. |
-| `external` (default) | Your own Standalone + REST extension deployment | Install Java, deploy the service, configure auth. |
+| `managed` (default) | The plugin downloads and hosts it for you | Install Java 21. The plugin handles the rest. |
+| `external` | Your own Standalone + REST extension deployment | Install Java, deploy the service, configure auth. |
 
-For "install and go", use `managed`: it downloads and verifies the official artifacts in the background and starts a JVM locally, so you never deal with jars, credentials or ports.
+The default is `managed`: install Java, configure your admin accounts, and the plugin does the rest. It downloads and verifies the official artifacts in the background and starts a JVM locally, so you never deal with jars, credentials or ports. First start downloads; later starts use the local cache.
 
 `external` fits two cases: you already run a service, or you want the **same permission data shared with a MC server**. The latter is a minority need, but it is supported — both sides read and write one official service, so the configuration stays single.
 
