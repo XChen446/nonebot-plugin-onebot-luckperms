@@ -2,26 +2,30 @@
 
 A LuckPerms permission library for NoneBot2 + OneBot v11 bots.
 
-It does not implement a permission engine of its own. Instead it puts the official LuckPerms service you already run into your chat: permission resolution, inheritance, context matching, temporary nodes and persistence are all handled by the official service, and the plugin only forwards requests and renders results. What you configure in LuckPerms stays the single source of truth, so your bot and your game servers never disagree about who is allowed to do what.
+**Manage permissions in your QQ group exactly the way you manage them on a MC server.** Permission groups, inheritance, contexts, temporary nodes, tracks, command syntax — the same LuckPerms semantics throughout. If you already know LuckPerms, there is nothing new to learn.
+
+Only the contexts change, not the model: here `group_id` is a QQ group number, `role` is owner/admin/member, and `bot_id` is the bot itself.
 
 ```bash
 pip install nonebot-plugin-onebot-luckperms
 ```
 
-## Prerequisites: Java 21 and a running official LuckPerms service
+## Prerequisites: Java 21
 
-**This is not something `pip install` alone makes runnable.** Official LuckPerms is a Java application, so the machine running it needs **Java 21 or newer**. The plugin itself is pure Python, but it cannot work without that Java backend.
+**This is not something `pip install` alone makes runnable.** Behind the plugin sits an official LuckPerms service, which is a Java application, so one machine needs **Java 21 or newer**. The plugin itself is pure Python, but it cannot work without that backend.
 
-The two modes differ only in which machine that Java lives on:
+The two modes differ in **where that backend comes from**:
 
-| Mode | Java lives on | Who installs it |
+| Mode | Where the backend comes from | What you still do |
 |---|---|---|
-| `external` (default) | The machine already running your LuckPerms service | You. The plugin neither manages nor checks it. |
-| `managed` | The machine running NoneBot | You. The plugin probes the version at startup and aborts below 21. |
+| `managed` | The plugin downloads and hosts it for you | Install Java 21. The plugin handles the rest. |
+| `external` (default) | Your own Standalone + REST extension deployment | Install Java, deploy the service, configure auth. |
+
+For "install and go", use `managed`: it downloads and verifies the official artifacts in the background and starts a JVM locally, so you never deal with jars, credentials or ports.
+
+`external` fits two cases: you already run a service, or you want the **same permission data shared with a MC server**. The latter is a minority need, but it is supported — both sides read and write one official service, so the configuration stays single.
 
 Either way, **installing Java is your job.** The plugin handles permission forwarding only; setting up the runtime and `PATH` is a prerequisite outside its scope.
-
-The plugin also ships no permission store of its own and must connect to a running official LuckPerms instance. For deploying the service and wiring it to the plugin, see the [installation guide](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/English-guide).
 
 ## Quick start
 
