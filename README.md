@@ -1,6 +1,6 @@
 # nonebot-plugin-onebot-luckperms（OBLP）
 
-[![Total downloads](https://api.pepy.tech/personalized-badge/nonebot-plugin-onebot-luckperms?period=TOTAL&units=NONE&left_text=Total%20downloads&left_color=GREY&right_color=BLUE)](https://pepy.tech/projects/nonebot-plugin-onebot-luckperms)
+![PyPI License](https://img.shields.io/pypi/l/nonebot-plugin-onebot-luckperms)    [![CI](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/actions/workflows/test.yml/badge.svg)](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/actions/workflows/test.yml)    [![Release](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/actions/workflows/publish.yml/badge.svg)](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/actions/workflows/publish.yml)    ![GitHub Release](https://img.shields.io/github/v/release/XChen446/nonebot-plugin-onebot-luckperms)    ![PyPI Version](https://img.shields.io/pypi/v/nonebot-plugin-onebot-luckperms?color=blue)    [![Total downloads](https://api.pepy.tech/personalized-badge/nonebot-plugin-onebot-luckperms?period=TOTAL&units=NONE&left_text=Total%20downloads&left_color=GREY&right_color=BLUE)](https://pepy.tech/projects/nonebot-plugin-onebot-luckperms)
 
 给 NoneBot2 + OneBot v11 机器人用的 LuckPerms 权限库。
 
