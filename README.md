@@ -21,6 +21,15 @@ nb plugin install nonebot-plugin-onebot-luckperms
 ```bash
 pip install nonebot-plugin-onebot-luckperms
 ```
+## Star History
+
+<a href="https://www.star-history.com/?repos=xchen446%2Fnonebot-plugin-onebot-luckperms&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=xchen446/nonebot-plugin-onebot-luckperms&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=xchen446/nonebot-plugin-onebot-luckperms&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=xchen446/nonebot-plugin-onebot-luckperms&type=date&legend=top-left" />
+ </picture>
+</a>
 
 ## 开始之前：需要 Java 21
 
