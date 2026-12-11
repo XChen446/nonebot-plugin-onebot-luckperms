@@ -186,7 +186,10 @@ async def health_registration(rig, monkeypatch):
 async def test_bridge_running_barrier_prevents_unsafe_rest_registration_probe(rig, health_registration):
     task = asyncio.create_task(rig.owner.start())
     try:
-        await asyncio.wait_for(health_registration.bridge_unready_polled.wait(), 0.8)
+        # Patience, not semantics: the assertions below are structural, and the
+        # server only degrades to a bridge-less start after bridge_probe_window
+        # (15s). A loaded runner can starve the first poll well past 0.8s.
+        await asyncio.wait_for(health_registration.bridge_unready_polled.wait(), 5.0)
         assert not task.done()
         assert all(endpoint == "bridge" and healthy is False
                    for endpoint, healthy in health_registration.requests)
