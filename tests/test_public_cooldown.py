@@ -79,6 +79,20 @@ async def test_long_retry_after_persisted_in_full_not_clipped(tmp_path, value):
 
 
 @pytest.mark.asyncio
+async def test_single_header_beyond_budget_stops_even_when_accounting_claims_charged(tmp_path):
+    # Deriving the stop from the charged increment alone let a 661s cooldown pass
+    # whenever the accounting already looked charged: increment became 0 and the
+    # remaining-deadline branch stayed quiet. The header itself decides.
+    original = await pc.PublicCooldown.create(tmp_path)
+    scope, clock = clock_scope(original)
+    state = json.loads(original.path.read_text("ascii"))
+    state["cooldown_charged_until_mono"] = clock.mono + 661
+    original.path.write_text(json.dumps(state), encoding="ascii")
+    with pytest.raises(pc.CooldownStop, match="PUBLIC_WAIT_EXCEEDS_BOUND"):
+        await scope.observe_429("661")
+
+
+@pytest.mark.asyncio
 async def test_total_wait_budget_is_shared_and_not_per_request(tmp_path):
     scope, clock = clock_scope(await pc.PublicCooldown.create(tmp_path))
     await scope.observe_429("600")

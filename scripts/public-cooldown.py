@@ -333,7 +333,9 @@ class PublicCooldown:
                     reason = "PUBLIC_TOTAL_DEADLINE"
                 elif state["used"] >= state["budget"]:
                     reason = "PUBLIC_BUDGET_EXHAUSTED"
-                elif int(uncharged_cooldown + state["wait_seconds"]) > int(MAX_WAIT) or delay >= remaining:
+                elif (cooldown_delay > MAX_WAIT
+                        or int(uncharged_cooldown + state["wait_seconds"]) > int(MAX_WAIT)
+                        or delay >= remaining):
                     reason = "PUBLIC_WAIT_EXCEEDS_BOUND"
                 if reason:
                     state["last_stop_reason"] = reason
@@ -379,7 +381,12 @@ class PublicCooldown:
             state["cooldown_until_mono"] = max(state.get("cooldown_until_mono", mono), mono + delay)
             cooldown_delay = max(0.0, state["cooldown_until_wall"] - now, state["cooldown_until_mono"] - mono)
             increment = max(0.0, mono + cooldown_delay - max(mono, state["cooldown_charged_until_mono"]))
-            exceeded = int(increment + state["wait_seconds"]) > int(MAX_WAIT) or cooldown_delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono)
+            # A single header longer than the whole wait budget stops on its own
+            # facts. Deriving the stop from charged accounting alone let a 661s
+            # cooldown through whenever the increment looked already charged.
+            exceeded = (delay > MAX_WAIT
+                        or int(increment + state["wait_seconds"]) > int(MAX_WAIT)
+                        or cooldown_delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono))
             if exceeded and not final:
                 state["last_stop_reason"] = "PUBLIC_WAIT_EXCEEDS_BOUND"
             self._write(state)
