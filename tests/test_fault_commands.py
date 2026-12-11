@@ -446,7 +446,9 @@ async def test_full_handler_report_failure_preserves_business(commands, monkeypa
         assert result.fault is None
         assert result.secondary[-1].phase == ("message_load" if stage == "render" else "send")
     assert client.remove_nodes.await_count == int(stage in {"partial", "unknown"})
-    assert client.add_nodes.await_count == int(stage not in {"gate", "preread", "render"})
+    # createuser now also records the two identity meta nodes, so "render"
+    # crosses the add boundary too; only gate/preread never reach a write.
+    assert client.add_nodes.await_count == int(stage not in {"gate", "preread"})
     assert client.create_user.await_count == int(stage == "render")
     assert matcher.send.await_count == 1
 

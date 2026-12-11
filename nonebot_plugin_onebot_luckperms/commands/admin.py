@@ -17,10 +17,12 @@ from nonebot.matcher import Matcher
 from nonebot.params import CommandArg
 
 from ..adapter import permission as permission_adapter
-from ..adapter.identity import subject_for_user, subject_username
-from ..backend.models import ContextSet, PermissionNode, QueryOptions
+from ..adapter.identity import (IDENTITY_META_KEYS, identity_nodes, read_identity,
+                               subject_for_user, subject_username)
+from ..backend.models import ContextSet, PermissionNode, QueryOptions, SearchQuery
 from ..backend.runtime import get_backend
 from ..bootstrap import ENV_SUPERUSERS_GROUP
+from ..core.holders import find_node_holders
 from ..message import msg, format_fault, report_fault
 from ..faults import Fault, OperationResult
 from ..backend.models import BackendError, BackendHTTPError
@@ -141,6 +143,7 @@ HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里�
 
 查权限
   /lp check <用户> <节点> [上下文 ...]
+  /lp find <节点>     谁直接挂着这个节点（含一级组成员，不展开多级继承）
   /lp user <用户> permission info|check <节点> [上下文 ...]
   /lp group <组名> permission info|check <节点> [上下文 ...]
 
@@ -460,12 +463,12 @@ async def _dispatch(bot, event, matcher, parts):
         if cmd == "track":
             await _cmd_track(matcher, client, entity_id, [action, *tail])
         else:
-            await _cmd_entity(matcher, client, cmd, entity_id, action, tail)
+            await _cmd_entity(matcher, client, cmd, entity_id, action, tail, args[0])
         return
     list_kinds = {"listusers": "user", "listgroups": "group", "listtracks": "track"}
     if cmd in list_kinds:
         node = f"luckperms.{list_kinds[cmd]}.list"
-    elif cmd in {"info", "sync", "check", "tree"}:
+    elif cmd in {"info", "sync", "check", "tree", "find"}:
         node = f"luckperms.{cmd}"
     else:
         if await _check_lp(bot, event, matcher, "luckperms.help"):
@@ -501,9 +504,13 @@ async def _dispatch(bot, event, matcher, parts):
         target = _subject(args[1]) if args[0] == "user" else _name(args[1])
         nodes = await _run(matcher, "read", client.get_nodes, args[0], target, entity=True)
         await matcher.send("只列出官方直接节点，不展开继承：\n" + _dump([n.to_payload() for n in nodes]))
+    elif cmd == "find":
+        _need(args, 1, "find <节点>", 1)
+        report = await _run(matcher, "read", find_node_holders, client, args[0])
+        await matcher.send(_format_holders(report, await _run(matcher, "read", _identity_names, client)))
 
 
-async def _cmd_entity(matcher, client, kind, entity_id, action, args):
+async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=None):
     if action not in {'info', 'check', 'listmembers', 'permission', 'parent'}:
         _guard_group(kind, entity_id)
     if kind == 'user' and action in {'delete', 'promote', 'demote'}:
@@ -520,7 +527,12 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
         _need(args, 0, f"{action}", 0)
         if action == "create":
             if kind == "user":
+                # Validate the identity before the first write: a rejected
+                # identity must not leave behind a user nobody can name again.
+                identity = _identity_nodes_for(selector)
                 result = await _run(matcher, "write", client.create_user, entity_id, subject_username(entity_id), write=True)
+                if identity:
+                    await _run(matcher, "add", client.add_nodes, "user", entity_id, identity, "none", write=True)
             else:
                 result = await _run(matcher, "write", client.create_group, entity_id, write=True)
             await matcher.send("官方返回的创建结果：\n" + _dump(result))
@@ -554,7 +566,7 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args):
         await matcher.send("官方track结果:\n" + _dump(result))
     elif action == "listmembers":
         _need(args, 0, "listmembers", 0)
-        await matcher.send("官方返回的继承节点搜索结果（不是推导出的有效成员）：\n" + _dump(await _run(matcher, "read", client.search_users, group=entity_id)))
+        await matcher.send("官方返回的继承节点搜索结果（不是推导出的有效成员）：\n" + _dump(await _run(matcher, "read", client.search_users, SearchQuery(group=entity_id))))
     elif action in {"setweight", "setdisplayname"}:
         _need(args, 1, f"{action} <value> [context ...]")
         context = _parse_context(args[1:])
@@ -682,6 +694,62 @@ async def _cmd_check(matcher, client, entity_id, node_key, ctx_args, *, kind="us
     options = QueryOptions(contexts=_parse_context(ctx_args))
     decision = await _run(matcher, "permission_check", client.check, entity_id, node_key, options, kind=kind)
     await matcher.send(f"官方结果: {decision.result}\n命中节点: " + _dump(decision.node.to_payload() if decision.node else None))
+
+
+def _identity_nodes_for(selector):
+    """Direct identity meta nodes for one user selector; None for a bare UUID.
+
+    A ``uuid:`` selector names a subject without naming a platform account, so
+    there is nothing to record and nothing to guess.
+    """
+    if selector is None or selector.startswith("uuid:"):
+        return None
+    try:
+        if selector.startswith("platform:"):
+            parts = selector.split(":", 2)
+            return identity_nodes(parts[2], parts[1])
+        return identity_nodes(selector)
+    except ValueError:
+        raise CommandUsageError("用户标识无法写入身份节点：平台名与用户ID不能为空，也不能含点号。") from None
+
+
+async def _identity_names(client):
+    """subject -> readable account, built from direct identity meta only.
+
+    Two searches cover every subject at once. Each search returns just the meta
+    node it matched, so both halves are merged before read_identity's self-check
+    can accept them.
+    """
+    merged = {}
+    for meta_key in IDENTITY_META_KEYS:
+        for item in await client.search_users(SearchQuery(meta_key=meta_key)):
+            merged.setdefault(item["uniqueId"], []).extend(item["results"])
+    names = {}
+    for subject, payloads in merged.items():
+        identity = read_identity(subject, [PermissionNode.from_payload(node) for node in payloads])
+        if identity is not None:
+            platform, user_id = identity
+            names[subject] = user_id if platform == "onebot_v11" else f"{platform}:{user_id}"
+    return names
+
+
+def _format_holders(report, names):
+    def entry(subject, nodes=None):
+        item = {"subject": "uuid:" + subject, "identity": names.get(subject)}
+        if nodes is not None:
+            item["nodes"] = [node.to_payload() for node in nodes]
+        return item
+    payload = {
+        "node": report.node_key,
+        "direct_users": [entry(subject, nodes) for subject, nodes in sorted(report.users.items())],
+        "direct_groups": [{"group": group, "nodes": [node.to_payload() for node in nodes]}
+                          for group, nodes in sorted(report.groups.items())],
+        "group_members": {group: [entry(subject) for subject in members]
+                          for group, members in sorted(report.members.items())},
+        "subject_count": len(report.subjects),
+    }
+    return ("只覆盖已存储的直接节点与一级组成员；多级继承、通配符（如 a.*）和上下文筛选都不在结果内。\n"
+            + _dump(payload))
 
 
 async def _cmd_track(matcher, client, name, args):

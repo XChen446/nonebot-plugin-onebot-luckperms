@@ -91,6 +91,9 @@ DEFAULT_QUERY_FLAGS = (
     "apply_inheritance_nodes_without_world_context",
 )
 NODE_TYPES = frozenset(("permission", "regex_permission", "inheritance", "prefix", "suffix", "meta", "weight", "display_name"))
+# SearchRequest.parse maps the `type` query parameter onto NodeType, but has no
+# case for plain PERMISSION; that key is simply unreachable through search.
+SEARCH_NODE_TYPES = frozenset(NODE_TYPES - {"permission"})
 
 
 @dataclass(frozen=True)
@@ -120,6 +123,42 @@ class QueryOptions:
 
     def to_payload(self) -> dict:
         return {"mode": self.mode, "contexts": self.contexts.to_pairs(), "flags": list(self.flags)}
+
+
+@dataclass(frozen=True)
+class SearchQuery:
+    """One official node matcher for GET /user/search and GET /group/search.
+
+    The official ``SearchRequest.parse`` returns the first non-empty parameter in
+    the order key, keyStartsWith, metaKey, type, group and ignores the rest, so a
+    second selector is never evaluated. Accepting several here would let an
+    unread filter look applied; accepting exactly one keeps the caller honest.
+    The selectors match *stored* nodes only, never resolved inheritance.
+    """
+
+    key: str | None = None
+    key_starts_with: str | None = None
+    meta_key: str | None = None
+    node_type: str | None = None
+    group: str | None = None
+
+    def __post_init__(self) -> None:
+        selectors = {"key": self.key, "keyStartsWith": self.key_starts_with,
+                     "metaKey": self.meta_key, "type": self.node_type, "group": self.group}
+        given = {name: value for name, value in selectors.items() if value is not None}
+        if len(given) != 1:
+            raise ValueError("search requires exactly one selector")
+        name, value = next(iter(given.items()))
+        _text(value, f"search {name}")
+        if name == "type" and value not in SEARCH_NODE_TYPES:
+            raise ValueError("unsupported search node type")
+
+    def to_params(self) -> dict[str, str]:
+        for name, value in (("key", self.key), ("keyStartsWith", self.key_starts_with),
+                            ("metaKey", self.meta_key), ("type", self.node_type), ("group", self.group)):
+            if value is not None:
+                return {name: value}
+        raise ValueError("search requires exactly one selector")
 
 
 @dataclass(frozen=True)

@@ -91,6 +91,9 @@ SUPERUSERS=["123456"]
 
 # 查一下某人现在有没有这个权限
 /lp check 654321 demo.ban group_id=987654
+
+# 反过来查：这个节点现在挂在谁身上
+/lp find demo.ban
 ```
 
 几个容易踩的点：
@@ -102,6 +105,8 @@ SUPERUSERS=["123456"]
 **删除永久节点和删除临时节点是两条命令。** `unset` 删永久的，`unsettemp` 删临时的，不能互换。
 
 **授权了不等于生效。** 权限节点只是一份声明，真正会拦住功能的是业务插件里的 `require()` 检查。没接检查的插件，给再多节点也不会拦人。
+
+**「被谁持有」查的是存储，不是生效。** `/lp find` 列出的是直接把这个节点挂在身上的人、直接挂着它的组，以及这些组的直接成员。多级继承（组套组）、通配符（`demo.*`）、以及带上下文的限定授权都不在结果里——所以它和 `/lp check` 的结论可能对不上。这不是 bug，是两件不同的事。细节见[身份槽与持有者扫描契约](docs/identity-and-holder-scan.md)。
 
 更多命令、上下文写法和编辑器用法见 Wiki。
 
@@ -126,6 +131,31 @@ demo = on_command("demo", permission=require("demo.use"))
 ```
 
 把 `654321` 换成目标 QQ 号即可。
+
+### 主体和 QQ 号怎么互转
+
+权限主体的 UUID 是 `uuid5(命名空间, [平台, 账号])` 算出来的，所以「QQ 号 → UUID」不需要查任何东西：
+
+```python
+from nonebot_plugin_onebot_luckperms import subject_for_user
+
+subject = subject_for_user("654321")   # 纯本地哈希，不联网
+```
+
+反方向要查存储。`/lp user <QQ> create` 会同时给这个主体写入两个直接 meta 节点（`meta.platform.*` 和 `meta.userid.*`），读回来即可：
+
+```python
+from nonebot_plugin_onebot_luckperms import get_backend, read_identity
+
+subject = subject_for_user("654321")
+identity = read_identity(subject, await get_backend().get_nodes("user", subject))
+# -> ("onebot_v11", "654321")；没写过身份节点则是 None
+```
+
+两点必须注意：
+
+- **只能用 `get_nodes()` 的结果。** 不要读 `GET /user/{id}` 里的 `metadata`——那个字段是继承展开的，组上挂的 meta 会出现在每个成员身上。
+- 早期用户没有身份节点，返回 `None` 是正常情况，不是错误。
 
 ## 关于 0.2.4
 

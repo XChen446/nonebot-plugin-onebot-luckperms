@@ -87,6 +87,9 @@ Administrators run these directly in chat. The walkthrough below goes from creat
 
 # Check whether someone currently has the permission
 /lp check 654321 demo.ban group_id=987654
+
+# The other direction: who currently holds this node
+/lp find demo.ban
 ```
 
 Things that trip people up:
@@ -98,6 +101,8 @@ Things that trip people up:
 **Removing permanent and temporary nodes are two different commands.** `unset` removes permanent nodes, `unsettemp` removes temporary ones; they are not interchangeable.
 
 **A grant alone does not enforce anything.** A permission node is only a declaration. What actually blocks a feature is the `require()` check inside the business plugin. Plugins that never call it will not be restricted no matter how many nodes you grant.
+
+**"Who holds it" scans storage, not effective permissions.** `/lp find` lists subjects that carry the node directly, groups that carry it directly, and the direct members of those groups. Multi-level inheritance (a group inside a group), wildcards (`demo.*`), and context-scoped grants are all absent — so its answer can disagree with `/lp check`. That is not a bug; they answer different questions. See [the identity and holder-scan contract](docs/identity-and-holder-scan.md) (Chinese).
 
 The Wiki covers further commands, how contexts work, and the editor.
 
@@ -122,6 +127,31 @@ demo = on_command("demo", permission=require("demo.use"))
 ```
 
 Replace `654321` with the target QQ ID.
+
+### Mapping subjects and QQ IDs
+
+A subject UUID is `uuid5(namespace, [platform, account])`, so "QQ ID to UUID" needs no lookup at all:
+
+```python
+from nonebot_plugin_onebot_luckperms import subject_for_user
+
+subject = subject_for_user("654321")   # local hash, no network
+```
+
+The other direction has to read storage. `/lp user <QQ> create` also writes two direct meta nodes for that subject (`meta.platform.*` and `meta.userid.*`); read them back:
+
+```python
+from nonebot_plugin_onebot_luckperms import get_backend, read_identity
+
+subject = subject_for_user("654321")
+identity = read_identity(subject, await get_backend().get_nodes("user", subject))
+# -> ("onebot_v11", "654321"), or None when no identity node was ever written
+```
+
+Two rules that matter:
+
+- **Use `get_nodes()` only.** Never read `metadata` from `GET /user/{id}`: that field is inheritance-resolved, so a group-level meta node shows up on every member.
+- Older subjects have no identity nodes; `None` is a normal answer, not an error.
 
 ## About 0.2.4
 

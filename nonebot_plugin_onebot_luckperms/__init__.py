@@ -13,11 +13,13 @@ from .message import format_fault, report_fault
 from .standalone.retry import fault_for, report_failure
 from .config import OBLPConfig
 from .backend import LuckPermsClient
-from .backend.models import ContextSet, PermissionNode, QueryOptions, PermissionDecision
+from .backend.models import ContextSet, PermissionNode, QueryOptions, PermissionDecision, SearchQuery
 from .backend.runtime import get_backend, set_backend
 from .core.registry import register_node
 from .core.context_provider import register_context_provider, ContextProvider
-from .adapter import set_resolver, require, require_any, require_all, get_context, check_permission_result, get_check_result
+from .adapter import (set_resolver, require, require_any, require_all, get_context,
+                      check_permission_result, get_check_result, identity_nodes,
+                      read_identity, subject_for_user)
 from .adapter.context import LPContext
 
 __version__ = "0.2.4"
@@ -38,6 +40,7 @@ __all__ = [
     "register_node", "require", "require_any", "require_all", "get_context", "check_permission_result", "get_check_result",
     "set_resolver", "ContextSet", "PermissionNode", "QueryOptions",
     "PermissionDecision", "get_backend", "LPContext",
+    "subject_for_user", "identity_nodes", "read_identity", "SearchQuery",
     "register_context_provider", "ContextProvider", "get_startup_result",
     "Fault", "CheckResult", "OperationResult", "format_fault", "report_fault",
 ]
@@ -80,6 +83,8 @@ def _register_builtin_nodes():
             register_node(f"luckperms.{kind}.parent.{action}", default=False)
     for action in ("create", "delete", "list", "info", "set", "append", "remove", "clear"):
         register_node(f"luckperms.track.{action}", default=False)
+    # Ours, not an official command name: /lp find scans stored nodes for holders.
+    register_node("luckperms.find", "Scan stored nodes for the holders of one key", default=False)
 
 
 _register_builtin_nodes()

@@ -8,7 +8,7 @@ from .faults import Fault, OperationResult
 from .standalone.retry import fault_for, report_failure
 
 from .adapter.identity import subject_for_user
-from .backend import BackendHTTPError, LuckPermsClient, PermissionNode
+from .backend import BackendHTTPError, LuckPermsClient, PermissionNode, SearchQuery
 
 ENV_SUPERUSERS_GROUP = "_oblp_builtin_envsuperusers"
 ENV_SUPERUSERS_PERMISSION = "luckperms.*"
@@ -46,7 +46,7 @@ async def _rebuild_envsuperusers(client: LuckPermsClient, superusers: Iterable[s
     # Deleting a group does not reliably delete users' inheritance nodes.
     # Query by group even if the group itself is missing after an interrupted run.
     progress["phase"] = "read"
-    for match in await client.search_users(group=group):
+    for match in await client.search_users(SearchQuery(group=group)):
         subject = match["uniqueId"]
         progress["phase"] = "read"
         nodes = await client.get_nodes("user", subject)
@@ -56,7 +56,7 @@ async def _rebuild_envsuperusers(client: LuckPermsClient, superusers: Iterable[s
         await client.remove_nodes("user", subject, old)
         progress["steps"].append("remove")
     progress["phase"] = "verify"
-    if await client.search_users(group=group):
+    if await client.search_users(SearchQuery(group=group)):
         raise RuntimeError("Reserved group still has user references; aborting bootstrap")
     # Other groups can retain the same dangling inheritance and grant every
     # member management rights when the reserved name is recreated. Enumerate
@@ -111,7 +111,7 @@ async def _rebuild_envsuperusers(client: LuckPermsClient, superusers: Iterable[s
         if not any(n.type == "inheritance" and n.to_payload() == node.to_payload() for n in stored):
             raise RuntimeError("Reserved group membership was not confirmed")
     progress["phase"] = "verify"
-    final = {match["uniqueId"] for match in await client.search_users(group=group)}
+    final = {match["uniqueId"] for match in await client.search_users(SearchQuery(group=group))}
     if final != set(subjects):
         raise RuntimeError("Reserved group membership differs from SUPERUSERS")
 

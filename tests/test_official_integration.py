@@ -46,8 +46,12 @@ from tests.official.harness import configuration, EntityLedger
 
 from nonebot_plugin_onebot_luckperms.backend import (
     BackendError, BackendHTTPError, ContextSet, DEFAULT_QUERY_FLAGS, LuckPermsClient,
-    PermissionNode, QueryOptions,
+    PermissionNode, QueryOptions, SearchQuery,
 )
+from nonebot_plugin_onebot_luckperms.adapter.identity import (
+    IDENTITY_META_KEYS, identity_nodes, read_identity, subject_for_user,
+)
+from nonebot_plugin_onebot_luckperms.core.holders import find_node_holders
 
 
 @dataclass
@@ -152,11 +156,11 @@ async def test_create_user_is_identity_mapping_not_permission_storage(official, 
     parent = PermissionNode(f"group.{group}")
     await s.client.add_nodes("user", s.subject, [parent])
     assert s.subject in await s.client.list_users()
-    found = await s.client.search_users(group=group)
+    found = await s.client.search_users(SearchQuery(group=group))
     assert [r["uniqueId"] for r in found] == [s.subject]
     assert any(n["key"] == parent.key for n in found[0]["results"])
     await s.remove_exact("user", s.subject, parent)
-    assert await s.client.search_users(group=group) == []
+    assert await s.client.search_users(SearchQuery(group=group)) == []
     # No assertion that a default-only user remains in permission UUID list.
 
 
@@ -303,9 +307,78 @@ async def test_envsuperusers_reserved_group_rebuild_revokes_removed_members(offi
     await rebuild(set())
     await s.expect('luckperms.help', 'undefined')
     assert not any(n.key.lower() == 'group.' + group for n in await s.client.get_nodes('group', indirect))
-    assert await s.client.search_users(group=group) == []
+    assert await s.client.search_users(SearchQuery(group=group)) == []
     for subject in subjects:
         await s.expect('luckperms.help', 'undefined', subject=subject)
+
+
+async def test_search_scans_stored_nodes_only_not_effective_permissions(official):
+    """Holder scans must stay stored-node scans: inheritance and wildcards vanish."""
+    s = official
+    group = await s.group("scan")
+    holder = s.node("scan")
+    await s.client.add_nodes("group", group, [holder])
+    await s.client.add_nodes("user", s.subject, [PermissionNode(f"group.{group}")])
+    await s.expect(holder.key, "true")  # effective: allowed through the group
+    # Stored-node reality: the user holds nothing directly.
+    assert await s.client.search_users(SearchQuery(key=holder.key)) == []
+    groups = await s.client.search_groups(SearchQuery(key=holder.key))
+    assert [item["name"] for item in groups] == [group]
+    assert [node.key for node in (PermissionNode.from_payload(n) for n in groups[0]["results"])] == [holder.key]
+    report = await find_node_holders(s.client, holder.key)
+    assert report.users == {} and list(report.groups) == [group]
+    assert report.subjects == (s.subject,)
+    assert report.requests == 3  # two searches plus one member lookup per group
+    # A wildcard grants the key while no stored node ever carries it.
+    wildcard = PermissionNode(f"{s.prefix}.*")
+    await s.client.add_nodes("user", s.subject, [wildcard])
+    await s.expect(f"{s.prefix}.anything", "true")
+    assert await s.client.search_users(SearchQuery(key=f"{s.prefix}.anything")) == []
+    assert [item["uniqueId"] for item in await s.client.search_users(SearchQuery(key=wildcard.key))] == [s.subject]
+
+
+async def test_identity_meta_is_direct_only_while_resolved_meta_inherits(official, record_property):
+    """Why identity is read from nodes: GET /user's metadata is inheritance-aware."""
+    s = official
+    user_id = str(int(uuid4().hex[:16], 16))
+    subject = subject_for_user(user_id)
+    s.ledger.track_user(subject)
+    await s.client.add_nodes("user", subject, list(identity_nodes(user_id)))
+    stored = await s.client.get_nodes("user", subject)
+    assert read_identity(subject, stored) == ("onebot_v11", user_id)
+    # A group-level meta node must never be mistaken for the member's identity.
+    group = await s.group("metaleak")
+    await s.client.add_nodes("group", group, [PermissionNode("meta.leak.1", type="meta")])
+    await s.client.add_nodes("user", subject, [PermissionNode(f"group.{group}")])
+    stored = await s.client.get_nodes("user", subject)
+    assert all(node.key != "meta.leak.1" for node in stored)
+    assert read_identity(subject, stored) == ("onebot_v11", user_id)
+    resolved = (await s.client.get_user(subject))["metadata"]["meta"]
+    record_property("resolved_meta", sorted(resolved))
+    # User#getCachedData().getMetaData() resolves across inheritance, so the
+    # group value is visible here and identity reads must never use this map.
+    assert resolved.get("leak") == "1"
+
+
+async def test_meta_identity_search_returns_the_exact_stored_node(official, record_property):
+    """metaKey search must round-trip the two-segment key our reader relies on."""
+    s = official
+    user_id = str(int(uuid4().hex[:16], 16))
+    subject = subject_for_user(user_id)
+    s.ledger.track_user(subject)
+    await s.client.add_nodes("user", subject, list(identity_nodes(user_id)))
+    merged = []
+    for meta_key in IDENTITY_META_KEYS:
+        found = [item for item in await s.client.search_users(SearchQuery(meta_key=meta_key))
+                 if item["uniqueId"] == subject]
+        assert len(found) == 1
+        keys = [node["key"] for node in found[0]["results"]]
+        record_property(f"meta_{meta_key}", keys)
+        # Exactly meta.<key>.<value>: a third segment would make the split rule
+        # load-bearing, which is why identity values may never contain a dot.
+        assert len(keys) == 1 and keys[0].count(".") == 2
+        merged.extend(PermissionNode.from_payload(node) for node in found[0]["results"])
+    assert read_identity(subject, merged) == ("onebot_v11", user_id)
 
 
 async def test_real_transport_disconnect_is_error_not_cached_allow(official):

@@ -13,7 +13,7 @@ from aiohttp import web
 from nonebot_plugin_onebot_luckperms.backend import (
     BackendError, BackendHTTPError, BackendProtocolError, ContextSet,
     DEFAULT_QUERY_FLAGS, LuckPermsClient, PermissionDecision, PermissionNode,
-    QueryOptions, get_backend, set_backend,
+    QueryOptions, SearchQuery, get_backend, set_backend,
 )
 
 UUID = "c1d60c50-70b5-4722-8057-87767557e50d"
@@ -135,20 +135,71 @@ async def test_check_wire_tristate(result, allowed):
     ("list_tracks", (), ["staff"], 200, "/track"),
     ("get_track", ("staff",), TRACK, 200, "/track/staff"),
     ("create_track", ("staff",), TRACK, 201, "/track"),
-    ("search_users", (), [{"uniqueId": UUID, "results": [NODE]}], 200, "/user/search"),
+    ("search_users", (SearchQuery(group="admin"),), [{"uniqueId": UUID, "results": [NODE]}], 200, "/user/search"),
+    ("search_groups", (SearchQuery(key="example.use"),), [{"name": "admin", "results": [NODE]}], 200, "/group/search"),
     ("health", (), {"healthy": True, "details": {"storageSizeBytes": 24576}}, 200, "/health"),
 ])
 async def test_crud_json(method, args, response, status, path):
     async with scripted(response, status) as (client, calls):
-        kwargs = {"group": "admin"} if method == "search_users" else {}
-        assert await getattr(client, method)(*args, **kwargs) == response
+        assert await getattr(client, method)(*args) == response
         assert calls[0]["path"] == "/api" + path
         if method == "search_users":
             assert calls[0]["query"] == {"group": "admin"}
+        elif method == "search_groups":
+            assert calls[0]["query"] == {"key": "example.use"}
         elif method == "create_user":
             assert calls[0]["json"] == {"uniqueId": UUID, "username": "Luck"}
         elif method.startswith("create_"):
             assert calls[0]["json"] == {"name": "admin" if method == "create_group" else "staff"}
+
+
+@pytest.mark.parametrize("query,params", [
+    (SearchQuery(key="example.use"), {"key": "example.use"}),
+    (SearchQuery(key_starts_with="example."), {"keyStartsWith": "example."}),
+    (SearchQuery(meta_key="userid"), {"metaKey": "userid"}),
+    (SearchQuery(node_type="meta"), {"type": "meta"}),
+    (SearchQuery(group="admin"), {"group": "admin"}),
+])
+async def test_search_selector_wire(query, params):
+    async with scripted([{"uniqueId": UUID, "results": [NODE]}]) as (client, calls):
+        assert await client.search_users(query) == [{"uniqueId": UUID, "results": [NODE]}]
+        assert calls[0]["method"] == "GET" and calls[0]["path"] == "/api/user/search"
+        assert calls[0]["query"] == params
+    found = [{"name": "admin", "results": [NODE]}]
+    async with scripted(found) as (client, calls):
+        assert await client.search_groups(query) == found
+        assert calls[0]["method"] == "GET" and calls[0]["path"] == "/api/group/search"
+        assert calls[0]["query"] == params
+
+
+@pytest.mark.parametrize("kwargs", [
+    {}, {"key": "a", "group": "b"}, {"key": ""}, {"group": ""},
+    {"node_type": "permission"}, {"node_type": "unknown"}, {"key": "a\n"}, {"key": 1},
+])
+def test_search_query_requires_one_valid_selector(kwargs):
+    # The official parser keeps only the first non-empty selector and silently
+    # ignores the rest, so a second selector must be refused here instead.
+    with pytest.raises(ValueError):
+        SearchQuery(**kwargs)
+
+
+def test_search_node_types_never_include_plain_permission():
+    from nonebot_plugin_onebot_luckperms.backend import SEARCH_NODE_TYPES
+    assert "permission" not in SEARCH_NODE_TYPES
+    assert SEARCH_NODE_TYPES == {"regex_permission", "inheritance", "prefix", "suffix",
+                                 "meta", "weight", "display_name"}
+
+
+async def test_search_rejects_unsafe_selector_before_any_request():
+    async with scripted([]) as (client, calls):
+        for bad in (SearchQuery(group="a/b"), SearchQuery(group="a b"), SearchQuery(group="..")):
+            with pytest.raises(ValueError):
+                await client.search_users(bad)
+        with pytest.raises(ValueError):
+            await client.search_users("admin")
+        with pytest.raises(ValueError):
+            await client.search_groups(None)
+        assert calls == []
 
 
 @pytest.mark.parametrize("kind,subject", [("user", UUID), ("group", "admin")])
@@ -332,12 +383,15 @@ async def test_no_python_result_cache():
     ("promote", (UUID, "staff", ContextSet()), {"success": True, "status": "SUCCESS"}),
     ("get_nodes", ("user", UUID), [{**NODE, "type": "PERMISSION"}]),
     ("promote", (UUID, "staff", ContextSet()), {"success": 1, "status": "success"}),
-    ("search_users", (), [{"uniqueId": UUID, "results": {}}]),
+    ("search_users", (SearchQuery(group="admin"),), [{"uniqueId": UUID, "results": {}}]),
+    ("search_groups", (SearchQuery(key="a"),), [{"name": "admin", "results": {}}]),
+    ("search_groups", (SearchQuery(key="a"),), [{"name": "bad name", "results": [NODE]}]),
+    ("search_groups", (SearchQuery(key="a"),), {"name": "admin"}),
 ])
 async def test_bad_entity_responses(method, args, payload):
     async with scripted(payload) as (client, calls):
         with pytest.raises(BackendProtocolError):
-            await getattr(client, method)(*args, **({"group": "admin"} if method == "search_users" else {}))
+            await getattr(client, method)(*args)
 
 
 @pytest.mark.parametrize("raw", ['{"result":"false","result":"true"}', '{"result":"true","node":NaN}'])

@@ -21,7 +21,7 @@ from yarl import URL
 
 from .models import (
     BackendError, BackendHTTPError, BackendProtocolError, ContextSet,
-    PermissionDecision, PermissionNode, QueryOptions, _text,
+    PermissionDecision, PermissionNode, QueryOptions, SearchQuery, _text,
 )
 
 MERGE_STRATEGIES = frozenset(("none", "add_new_duration_to_existing", "replace_existing_if_duration_longer"))
@@ -147,6 +147,43 @@ def _track(value: object) -> dict:
     except (KeyError, TypeError, ValueError):
         raise BackendProtocolError("Invalid LuckPerms track response") from None
     return data
+
+
+def _search_params(query: SearchQuery) -> dict:
+    if not isinstance(query, SearchQuery):
+        raise ValueError("query must be SearchQuery")
+    params = query.to_params()
+    if "group" in params:
+        # Official SearchRequest.parse turns this into NodeMatcher.key("group."
+        # + group) by raw concatenation, so the name must stay one safe segment.
+        params["group"] = _name(params["group"])
+    return params
+
+
+def _user_search_results(value: object) -> list:
+    if not isinstance(value, list):
+        raise BackendProtocolError("Invalid LuckPerms search response")
+    try:
+        for result in value:
+            _object(result)
+            _uuid(result["uniqueId"])
+            _nodes(result["results"])
+    except (KeyError, TypeError, ValueError):
+        raise BackendProtocolError("Invalid LuckPerms search response") from None
+    return value
+
+
+def _group_search_results(value: object) -> list:
+    if not isinstance(value, list):
+        raise BackendProtocolError("Invalid LuckPerms group search response")
+    try:
+        for result in value:
+            _object(result)
+            _name(result["name"])
+            _nodes(result["results"])
+    except (KeyError, TypeError, ValueError):
+        raise BackendProtocolError("Invalid LuckPerms group search response") from None
+    return value
 
 
 class LuckPermsClient:
@@ -326,18 +363,13 @@ class LuckPermsClient:
     async def demote(self, uuid: str, track: str, contexts: ContextSet) -> dict:
         return await self._move(uuid, track, contexts, "demote")
 
-    async def search_users(self, *, group: str) -> list:
-        data = await self._request("GET", "/user/search", params={"group": _name(group)})
-        if not isinstance(data, list):
-            raise BackendProtocolError("Invalid LuckPerms search response")
-        try:
-            for result in data:
-                _object(result)
-                _uuid(result["uniqueId"])
-                _nodes(result["results"])
-        except (KeyError, TypeError, ValueError):
-            raise BackendProtocolError("Invalid LuckPerms search response") from None
-        return data
+    async def search_users(self, query: SearchQuery) -> list:
+        """Official node search over stored user nodes; one request, no evaluation."""
+        return _user_search_results(await self._request("GET", "/user/search", params=_search_params(query)))
+
+    async def search_groups(self, query: SearchQuery) -> list:
+        """Official node search over stored group nodes; the group half of a holder scan."""
+        return _group_search_results(await self._request("GET", "/group/search", params=_search_params(query)))
 
     async def push_update(self, subject_id: str | None = None) -> None:
         path = "/messaging/update"

@@ -4,6 +4,7 @@ from .client import LuckPermsClient
 from .models import (
     BackendError, BackendHTTPError, BackendProtocolError, ContextSet,
     DEFAULT_QUERY_FLAGS, PermissionDecision, PermissionNode, QueryOptions,
+    SEARCH_NODE_TYPES, SearchQuery,
 )
 from .runtime import get_backend, set_backend
 
@@ -11,5 +12,5 @@ __all__ = [
     "Fault", "CheckResult", "OperationResult",
     "LuckPermsClient", "BackendError", "BackendHTTPError", "BackendProtocolError",
     "ContextSet", "DEFAULT_QUERY_FLAGS", "PermissionDecision", "PermissionNode",
-    "QueryOptions", "get_backend", "set_backend",
+    "QueryOptions", "SEARCH_NODE_TYPES", "SearchQuery", "get_backend", "set_backend",
 ]
