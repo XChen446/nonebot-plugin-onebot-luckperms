@@ -331,16 +331,26 @@ async def test_candidate_local_zip_uses_original_loader_and_restores_every_seam(
     monkeypatch.setattr(ci, "read_candidate", lambda *a, **k: candidate_spec)
     monkeypatch.setattr(aiohttp, "ClientSession", lambda *a, **k: pytest.fail("verified local candidate opened network"))
     runtime_resolver, live_resolver, original_loader = runtime.resolve_version, versions.resolve_version, runtime.ensure_bridge_resource
+    original_picker = versions.bridge_source
+    # Production borrows the newest reviewed bridge and degrades; the candidate
+    # guard rejects that borrowed version, so without its own picker the runtime
+    # silently started with no editor bridge at all.
+    assert versions.bridge_source("5.5.999") == ("5.5.93", True)
     with pytest.raises(RuntimeError, match="synthetic owner failure"):
         with ci.activate_candidate(manifest, tmp_path, fresh):
             assert runtime.resolve_version("5.5.999") is candidate_spec
             assert versions.resolve_version("5.5.999") is candidate_spec
+            assert runtime.bridge_source("5.5.999") == ("5.5.999", False)
+            assert versions.bridge_source("5.5.999") == ("5.5.999", False)
+            # A reviewed version still keeps its own exact bridge, never the candidate.
+            assert runtime.bridge_source("5.5.93") == ("5.5.93", False)
             resource = await runtime.ensure_bridge_resource("5.5.999", tmp_path / "cache")
             assert resource.content == raw and resource.sha256 == hashlib.sha256(raw).hexdigest()
             assert resource.filename == "editor-bridge-lp-5.5.999.jar"
             assert not (tmp_path / "cache").exists()
             raise RuntimeError("synthetic owner failure")
     assert runtime.resolve_version is runtime_resolver and versions.resolve_version is live_resolver
+    assert runtime.bridge_source is original_picker and versions.bridge_source is original_picker
     assert runtime.ensure_bridge_resource is original_loader
     with pytest.raises(ValueError):
         versions.resolve_version("5.5.999")

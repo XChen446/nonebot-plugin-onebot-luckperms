@@ -354,9 +354,18 @@ def activate_candidate(manifest, prepared, fresh_bridge):
     approved_local = LocalBridge(path, sha, size)
     resolver, loader = runtime.resolve_version, runtime.ensure_bridge_resource
     version_resolver = versions.resolve_version
+    bridge_picker = runtime.bridge_source
     # Only this marked CI exact candidate is approved here, never production pins.
     versions.resolve_version = lambda selected: spec if selected == spec.version else version_resolver(selected)
     runtime.resolve_version = lambda selected: spec if selected == spec.version else resolver(selected)
+    # Production borrows the newest REVIEWED bridge for an unknown version and
+    # marks the run degraded. A candidate must provision its own attested build:
+    # the borrowed version (5.5.93 for 5.5.96) is rejected by the guard below,
+    # and runtime.py treats that rejection as a degraded start - which left the
+    # editor port with no listener at all while BEHAVIOR still demanded one.
+    def bridge_source(selected):
+        return (spec.version, False) if selected == spec.version else bridge_picker(selected)
+    versions.bridge_source = runtime.bridge_source = bridge_source
     async def ensure_bridge_resource(selected, cache_dir, *, local=None):
         if selected != spec.version or local is not None and local != approved_local:
             raise ValueError("Candidate bridge requires exact attested version and receipt")
@@ -366,6 +375,7 @@ def activate_candidate(manifest, prepared, fresh_bridge):
         yield spec
     finally:
         versions.resolve_version = version_resolver
+        versions.bridge_source = runtime.bridge_source = bridge_picker
         runtime.resolve_version, runtime.ensure_bridge_resource = resolver, loader
 
 

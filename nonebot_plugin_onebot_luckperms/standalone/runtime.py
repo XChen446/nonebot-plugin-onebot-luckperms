@@ -288,7 +288,10 @@ class ManagedStandalone:
                                              fault=Fault("compatibility", "download", "artifact"))
             bridge = await ensure_bridge_resource(bridge_version, self.cache_dir)
         except Exception as error:
-            self.bridge_fault = report_failure(error, "download", "artifact", "editor-bridge")
+            # Degrading is intended: a backend without an editor is still usable.
+            # The resource name must come from report_failure's vocabulary, or it
+            # is silently reported as "observer" and the cause disappears.
+            self.bridge_fault = report_failure(error, "download", "artifact", "bridge")
         self.completed_steps += ("download",)
         self._phase = "java_probe"
         await check_java_version(self.config.oblp_java_command)
