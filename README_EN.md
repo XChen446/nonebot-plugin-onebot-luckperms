@@ -202,6 +202,33 @@ await read_actions(ActionQuery(page_size=10, page_number=1))        # official a
 
 `read_effective_meta` is the exact opposite of `read_subject_identity`: it is **inheritance-resolved** (official `CachedMetaData`), so it is fine for display and wrong for deciding who somebody is.
 
+### Who can actually use this permission
+
+`/lp find` reads storage, `require()` only judges the current speaker. The layer between them:
+
+```python
+from nonebot_plugin_onebot_luckperms import QueryOptions, effective_subjects
+
+matches = await effective_subjects("vrc.ops.alert", QueryOptions(contexts=...))
+# {"<subject>": "vrc.ops.*"}      # who, and which key matched
+```
+
+It enumerates candidates with official searches - the exact key, every dotted wildcard that covers it (`vrc.ops.*`, `vrc.*`), `*`, and every transitive descendant group of a matching group - then asks the official server about each candidate. **Cost scales with the number of holders, not with the number of subjects.**
+
+`matched_key` is whatever the server reported, so a subject covered only by `vrc.ops.*` stays distinguishable from one holding `vrc.ops.alert` outright. When the server answers true without a node it is `None`; the requested key is never substituted for it.
+
+To tell "never had it" from "explicitly turned it off" (`vrc.ops.alert=false`), ask again for the subjects you care about:
+
+```python
+from nonebot_plugin_onebot_luckperms import check_subject
+
+decision = await check_subject(subject, "vrc.ops.alert", QueryOptions(contexts=...))
+if decision.result == "false" and decision.node is not None:
+    ...   # decision.node.key is the negated node
+```
+
+Two limits: candidates do not cover **regex permission nodes** (`r=...`), so a subject whose only grant is one is missed; and the answer is relative to `options`, so another context set can answer differently.
+
 ## About 0.2
 
 `0.2` is a breaking rewrite. The memory / SQLite / Redis local permission backends, `get_store`, and local `User/Group` evaluation have all been removed, and old data is not read, deleted or migrated automatically.

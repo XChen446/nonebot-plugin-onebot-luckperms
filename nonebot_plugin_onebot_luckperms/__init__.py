@@ -19,7 +19,8 @@ from .backend.runtime import get_backend, set_backend
 from .core.registry import register_node
 from .core.context_provider import register_context_provider, ContextProvider
 from .core.holders import HolderReport
-from .queries import (find_holders, lookup_user, read_actions, read_effective_meta,
+from .queries import (EnumerationLimitError, check_subject, effective_subjects,
+                      find_holders, lookup_user, read_actions, read_effective_meta,
                       read_subject_identity, search_groups, search_users)
 from .adapter import (set_resolver, require, require_any, require_all, get_context,
                       check_permission_result, get_check_result, identity_nodes,
@@ -48,6 +49,7 @@ __all__ = [
     "find_holders", "search_users", "search_groups", "lookup_user",
     "read_subject_identity", "HolderReport", "ActionQuery",
     "read_effective_meta", "read_actions",
+    "effective_subjects", "check_subject", "EnumerationLimitError",
     "register_context_provider", "ContextProvider", "get_startup_result",
     "Fault", "CheckResult", "OperationResult", "format_fault", "report_fault",
 ]

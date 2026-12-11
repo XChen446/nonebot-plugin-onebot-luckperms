@@ -215,6 +215,33 @@ await read_actions(ActionQuery(page_size=10, page_number=1))        # 官方操�
 
 `read_effective_meta` 和 `read_subject_identity` 恰好相反：它是**继承展开后**的有效值（官方 `CachedMetaData`），所以能用来做展示，不能用它判断「这个人是谁」。
 
+### 查「谁真的能用这个权限」
+
+`/lp find` 查的是存储，`require()` 只查当前说话的人。中间这一层是：
+
+```python
+from nonebot_plugin_onebot_luckperms import QueryOptions, effective_subjects
+
+matches = await effective_subjects("vrc.ops.alert", QueryOptions(contexts=...))
+# {"<主体>": "vrc.ops.*"}      ← 谁 + 命中哪条键
+```
+
+它先用官方搜索枚举候选——精确 key、各级点分通配符（`vrc.ops.*`、`vrc.*`）、`*`，以及命中组的全部下游组成员——再对每个候选问一次官方判定。**成本跟持有者数量成正比，不跟总用户数成正比。**
+
+`matched_key` 是官方报回来的命中节点，所以被 `vrc.ops.*` 覆盖的人和显式授权的人一眼就能分开。官方答 true 但没给节点时它是 `None`，**不会拿你请求的 key 顶替**。
+
+要区分「本来就没权限」和「明确关掉了」（`vrc.ops.alert=false`），对关心的人再问一次：
+
+```python
+from nonebot_plugin_onebot_luckperms import check_subject
+
+decision = await check_subject(subject, "vrc.ops.alert", QueryOptions(contexts=...))
+if decision.result == "false" and decision.node is not None:
+    ...   # decision.node.key 就是那条拒绝节点
+```
+
+两条边界：候选集覆盖不到**正则权限节点**（`r=...`），只挂正则的人会漏；结果相对 `options` 而言，换个上下文答案可能不同。
+
 ## 关于 0.2
 
 `0.2` 是一次破坏性重构。以下内容已移除：memory / SQLite / Redis 本地权限后端、`get_store`、本地 `User/Group` 求值。旧数据不会被自动读取、删除或迁移。

@@ -77,6 +77,8 @@
 | `lookup_user(username=/unique_id=)` | `/user/lookup` | `{uniqueId, username}`，或 `None`（官方 404） |
 | `read_subject_identity(subject_id)` | `/user/{id}/nodes` | `(platform, user_id)`，或 `None` |
 | `read_effective_meta(subject_id, kind="user")` | `/user\|group/{id}/meta` | 继承展开后的 prefix / suffix / primaryGroup / meta |
+| `effective_subjects(node_key, options)` | `/user/search` + `/group/search` + 逐主体 `permission-check` | `{主体: 命中的 key}`，只含官方答 `true` 的 |
+| `check_subject(subject_id, node_key, options)` | `/{kind}/{id}/permission-check` | 单个主体的完整判定，`node` 含 key、上下文和过期 |
 
 必须遵守：
 
@@ -84,6 +86,7 @@
 2. 不缓存、不求值。每次调用都打官方；`find_holders` 内部串行，成本随匹配组数增长。
 3. `lookup_user` 的 `?username=` 命中也只证明映射存在（官方回显你传的串）；`?uniqueId=` 在目标 username 为空时返回 404，所以 `None` 是正常答案，不是故障。
 4. `read_effective_meta` 是这条线上**唯一**故意返回继承展开值的读取（官方 `CachedMetaData`）。它和 `read_subject_identity` 必须分开用：前者用于展示（前缀、后缀、主组），后者用于认人。混用等于把组上的 meta 当成所有成员的身份。
+5. `effective_subjects` 是**唯一**会逐主体求值的入口，但它不在本地求值：候选由存储搜索枚举（精确 key、各级点分通配符、`*`、命中组的全部下游组成员），真值来自官方 `permission-check`。`matched_key` 取自官方返回的 `node`，官方没给就是 `None`，**禁止用请求的 key 顶替**。正则权限节点（`r=...`）不在候选内，只挂正则的主体查不到；结果相对 `options` 而言。候选超过 `max_groups` / `max_subjects` 时抛 `EnumerationLimitError`，不返回部分结果。
 
 操作日志的读取契约见 [action-log.md](action-log.md)。
 

@@ -1,8 +1,9 @@
 """Consumer-facing read queries over the official backend.
 
-Every function here reads stored official state. None of them evaluates
-permissions, inheritance or contexts, and none of them caches: each call is
-answered by the official server at the moment it is made.
+Every function here reads stored official state or asks the official server to
+evaluate it. None of them evaluates permissions, inheritance, wildcards or
+contexts locally, and none of them caches: each call is answered by the official
+server at the moment it is made.
 
 They raise :class:`BackendError` (carrying a ``fault``) rather than returning a
 fault-bearing result, so a caller that forgets to look ends up with an exception
@@ -11,10 +12,20 @@ instead of a silently empty answer.
 from __future__ import annotations
 
 from .adapter.identity import read_identity
-from .backend.models import ActionQuery, BackendError, SearchQuery
+from .backend.models import ActionQuery, BackendError, PermissionDecision, QueryOptions, SearchQuery
 from .backend.runtime import get_backend
 from .core.holders import HolderReport, find_node_holders
 from .faults import Fault
+
+# Safety bounds for candidate enumeration. A hostile or accidental graph must not
+# turn one call into an unbounded number of official requests.
+MAX_GROUPS = 256
+MAX_SUBJECTS = 512
+WILDCARD = "*"
+
+
+class EnumerationLimitError(RuntimeError):
+    """Candidate enumeration hit a safety bound instead of returning a partial set."""
 
 
 def _client():
@@ -73,3 +84,92 @@ async def read_effective_meta(subject_id: str, *, kind: str = "user") -> dict:
 async def read_actions(query: ActionQuery) -> dict:
     """One page of the official action log: ``{entries, overallSize}``."""
     return await _client().query_actions(query)
+
+
+def _candidate_keys(node_key: str) -> tuple[str, ...]:
+    """Every stored key that can satisfy ``node_key``: exact, dotted wildcards, ``*``.
+
+    LuckPerms matches dotted wildcards by segment prefix, so the set is bounded:
+    for ``a.b.c`` it is ``a.b.c``, ``a.b.*``, ``a.*`` and ``*``. Regex nodes are
+    not enumerated; deciding those would mean evaluating them here.
+    """
+    if not isinstance(node_key, str) or not node_key or any(ord(c) < 32 or ord(c) == 127 for c in node_key):
+        raise ValueError("node key must be a nonempty string without control characters")
+    parts = node_key.split(".")
+    keys = [node_key]
+    for index in range(len(parts) - 1, 0, -1):
+        keys.append(".".join(parts[:index]) + ".*")
+    keys.append(WILDCARD)
+    return tuple(dict.fromkeys(keys))
+
+
+async def effective_subjects(node_key: str, options: QueryOptions, *,
+                             max_groups: int = MAX_GROUPS,
+                             max_subjects: int = MAX_SUBJECTS) -> dict[str, str | None]:
+    """Subjects the official server answers ``true`` for, with the key that matched.
+
+    Candidates come from stored nodes only: the exact key, every dotted wildcard
+    that can cover it, ``*``, and the transitive group descendants of every group
+    holding any of those keys. Each candidate is then checked by the official
+    server with ``options``, so the work is bounded by who holds something
+    relevant rather than by how many subjects exist.
+
+    ``matched_key`` is whatever the server reports as the matching node, and None
+    when it answers true without one. It is never replaced by the requested key:
+    a subject covered only by ``a.b.*`` must stay distinguishable from one holding
+    ``a.b.c`` explicitly.
+
+    Regex permission nodes are outside the candidate scan, so a subject whose only
+    grant is one is missed. The answer is relative to ``options``: another context
+    set can answer differently.
+    """
+    if not isinstance(options, QueryOptions):
+        raise ValueError("options must be QueryOptions")
+    client = _client()
+    subjects: set[str] = set()
+    groups: set[str] = set()
+    for key in _candidate_keys(node_key):
+        for item in await client.search_users(SearchQuery(key=key)):
+            subjects.add(item["uniqueId"])
+        for item in await client.search_groups(SearchQuery(key=key)):
+            groups.add(item["name"])
+    # Walk down the inheritance graph. search_groups(group=G) returns the groups
+    # that directly inherit G, so this reaches every subject whose chain includes
+    # a group holding one of the candidate keys. A visited set makes cycles safe.
+    pending = list(groups)
+    while pending:
+        name = pending.pop()
+        for item in await client.search_groups(SearchQuery(group=name)):
+            child = item["name"]
+            if child in groups:
+                continue
+            groups.add(child)
+            if len(groups) > max_groups:
+                raise EnumerationLimitError(
+                    f"effective_subjects exceeded {max_groups} groups; narrow the key")
+            pending.append(child)
+    for name in groups:
+        for item in await client.search_users(SearchQuery(group=name)):
+            subjects.add(item["uniqueId"])
+    if len(subjects) > max_subjects:
+        raise EnumerationLimitError(
+            f"effective_subjects exceeded {max_subjects} subjects; narrow the key")
+    matched: dict[str, str | None] = {}
+    for subject in sorted(subjects):
+        decision = await client.check(subject, node_key, options)
+        if decision.allowed:
+            matched[subject] = decision.node.key if decision.node is not None else None
+    return matched
+
+
+async def check_subject(subject_id: str, node_key: str, options: QueryOptions) -> PermissionDecision:
+    """One official check for a subject that is not the current event's sender.
+
+    The caller decides what the extra detail is for: ``node`` carries the matched
+    key with its contexts and expiry, including for a negated node that answered
+    ``false`` - which is how an explicit opt-out stays distinguishable from never
+    having held the permission at all.
+    """
+    if not isinstance(options, QueryOptions):
+        raise ValueError("options must be QueryOptions")
+    return await _client().check(subject_id, node_key, options)

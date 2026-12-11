@@ -11,7 +11,9 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms import queries
 from nonebot_plugin_onebot_luckperms.adapter.identity import identity_nodes, subject_for_user
-from nonebot_plugin_onebot_luckperms.backend import ActionQuery, BackendError, SearchQuery
+from nonebot_plugin_onebot_luckperms.backend import (
+    ActionQuery, BackendError, PermissionDecision, PermissionNode, QueryOptions, SearchQuery,
+)
 from nonebot_plugin_onebot_luckperms.core.holders import HolderReport
 
 U1 = "c1d60c50-70b5-4722-8057-87767557e50d"
@@ -32,6 +34,8 @@ def live(monkeypatch, **methods):
     ("read_subject_identity", {"subject_id": U1}),
     ("read_effective_meta", {"subject_id": U1}),
     ("read_actions", {"query": ActionQuery()}),
+    ("effective_subjects", {"node_key": "a", "options": QueryOptions()}),
+    ("check_subject", {"subject_id": U1, "node_key": "a", "options": QueryOptions()}),
 ])
 async def test_missing_backend_raises_instead_of_answering(monkeypatch, name, kwargs):
     monkeypatch.setattr(queries, "get_backend", lambda: None)
@@ -83,3 +87,79 @@ async def test_find_holders_scans_through_the_live_backend(monkeypatch):
         SearchQuery(key="mc.alert"), SearchQuery(group="ops"),
     ]
     groups.assert_awaited_once_with(SearchQuery(key="mc.alert"))
+
+
+class ScriptedBackend:
+    """Official stub: exact ``params -> response`` matching that records every call."""
+
+    def __init__(self, users=(), groups=(), decisions=None):
+        self.users = {tuple(sorted(p.items())): r for p, r in users}
+        self.groups = {tuple(sorted(p.items())): r for p, r in groups}
+        self.decisions = decisions or {}
+        self.calls = []
+
+    async def search_users(self, query):
+        params = query.to_params()
+        self.calls.append(("users", params))
+        return self.users.get(tuple(sorted(params.items())), [])
+
+    async def search_groups(self, query):
+        params = query.to_params()
+        self.calls.append(("groups", params))
+        return self.groups.get(tuple(sorted(params.items())), [])
+
+    async def check(self, subject_id, permission, options):
+        self.calls.append(("check", subject_id))
+        return self.decisions[subject_id]
+
+
+async def test_effective_subjects_matches_through_wildcards_and_group_chains(monkeypatch):
+    exact, wildcard, inherited, denied, bare = "u-exact", "u-wildcard", "u-inherited", "u-denied", "u-bare"
+    backend = ScriptedBackend(
+        users=[
+            ({"key": "vrc.ops.alert"}, [{"uniqueId": exact, "results": []}]),
+            ({"key": "vrc.ops.*"}, [{"uniqueId": wildcard, "results": []}]),
+            ({"key": "*"}, [{"uniqueId": denied, "results": []}, {"uniqueId": bare, "results": []}]),
+            ({"group": "ops_child"}, [{"uniqueId": inherited, "results": []}]),
+        ],
+        groups=[
+            ({"key": "vrc.ops.alert"}, [{"name": "ops_root", "results": []}]),
+            ({"group": "ops_root"}, [{"name": "ops_child", "results": []}]),
+        ],
+        decisions={
+            exact: PermissionDecision("true", PermissionNode("vrc.ops.alert")),
+            wildcard: PermissionDecision("true", PermissionNode("vrc.ops.*")),
+            inherited: PermissionDecision("true", PermissionNode("vrc.ops.alert")),
+            denied: PermissionDecision("false", PermissionNode("vrc.ops.alert", value=False)),
+            bare: PermissionDecision("true", None),
+        },
+    )
+    monkeypatch.setattr(queries, "get_backend", lambda: backend)
+    matches = await queries.effective_subjects("vrc.ops.alert", QueryOptions())
+    # The matched key is whatever the server reported: a wildcard grant stays
+    # visible as one, and a true without a node is reported as None, never as the
+    # requested key.
+    assert matches == {exact: "vrc.ops.alert", wildcard: "vrc.ops.*",
+                       inherited: "vrc.ops.alert", bare: None}
+    assert denied not in matches
+    # Group-of-group members are reached, and every covering key is searched.
+    assert ("groups", {"group": "ops_root"}) in backend.calls
+    assert {params["key"] for kind, params in backend.calls if kind == "users" and "key" in params} == {
+        "vrc.ops.alert", "vrc.ops.*", "vrc.*", "*"}
+
+
+async def test_check_subject_keeps_the_negated_node_visible(monkeypatch):
+    backend = ScriptedBackend(decisions={
+        U1: PermissionDecision("false", PermissionNode("vrc.ops.alert", value=False))})
+    monkeypatch.setattr(queries, "get_backend", lambda: backend)
+    decision = await queries.check_subject(U1, "vrc.ops.alert", QueryOptions())
+    assert decision.result == "false" and decision.node.key == "vrc.ops.alert"
+    assert backend.calls == [("check", U1)]
+
+
+async def test_effective_subjects_refuses_a_partial_set(monkeypatch):
+    backend = ScriptedBackend(
+        users=[({"key": "a"}, [{"uniqueId": f"u{index}", "results": []} for index in range(3)])])
+    monkeypatch.setattr(queries, "get_backend", lambda: backend)
+    with pytest.raises(queries.EnumerationLimitError):
+        await queries.effective_subjects("a", QueryOptions(), max_subjects=2)
