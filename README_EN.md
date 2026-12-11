@@ -90,6 +90,11 @@ Administrators run these directly in chat. The walkthrough below goes from creat
 
 # The other direction: who currently holds this node
 /lp find demo.ban
+
+# The official action log: who changed what, and when
+/lp log
+/lp log user 654321
+/lp log search ban
 ```
 
 Things that trip people up:
@@ -185,6 +190,17 @@ await search_users(SearchQuery(group="staff"))                # direct group mem
 **Exactly one** selector may be given (`key` / `key_starts_with` / `meta_key` / `node_type` / `group`): the official parser honours only the first non-empty one and silently ignores the rest, so a second one is refused here instead of quietly disappearing.
 
 These raise `BackendError` (with a `fault`) when the backend is not up; they never return an empty result that pretends nothing was found.
+
+Two more read entry points:
+
+```python
+from nonebot_plugin_onebot_luckperms import read_effective_meta, read_actions, ActionQuery
+
+await read_effective_meta(subject)                                  # resolved prefix / suffix / primaryGroup / meta
+await read_actions(ActionQuery(page_size=10, page_number=1))        # official action log
+```
+
+`read_effective_meta` is the exact opposite of `read_subject_identity`: it is **inheritance-resolved** (official `CachedMetaData`), so it is fine for display and wrong for deciding who somebody is.
 
 ## About 0.2.4
 

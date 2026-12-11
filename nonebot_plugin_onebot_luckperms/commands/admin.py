@@ -19,7 +19,7 @@ from nonebot.params import CommandArg
 from ..adapter import permission as permission_adapter
 from ..adapter.identity import (IDENTITY_META_KEYS, identity_nodes, read_identity,
                                subject_for_user, subject_username)
-from ..backend.models import ContextSet, PermissionNode, QueryOptions, SearchQuery
+from ..backend.models import ActionQuery, ContextSet, PermissionNode, QueryOptions, SearchQuery
 from ..backend.runtime import get_backend
 from ..bootstrap import ENV_SUPERUSERS_GROUP
 from ..core.holders import find_node_holders
@@ -166,6 +166,7 @@ HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里�
   /lp group <组名> setweight <整数> | setdisplayname <加引号的名称> | listmembers
   /lp track <轨道> set|append|remove|clear ...
   /lp tree <user|group> <名字>    只看官方直接节点，不展开继承
+  /lp log [page <页码>|user|group|track|search <值>]  官方操作日志
   /lp sync [user]                 通知官方推送变更，不代表本地重载
 
 编辑器（需要官方 Java 编辑扩展）
@@ -468,7 +469,7 @@ async def _dispatch(bot, event, matcher, parts):
     list_kinds = {"listusers": "user", "listgroups": "group", "listtracks": "track"}
     if cmd in list_kinds:
         node = f"luckperms.{list_kinds[cmd]}.list"
-    elif cmd in {"info", "sync", "check", "tree", "find"}:
+    elif cmd in {"info", "sync", "check", "tree", "find", "log"}:
         node = f"luckperms.{cmd}"
     else:
         if await _check_lp(bot, event, matcher, "luckperms.help"):
@@ -508,6 +509,8 @@ async def _dispatch(bot, event, matcher, parts):
         _need(args, 1, "find <节点>", 1)
         report = await _run(matcher, "read", find_node_holders, client, args[0])
         await matcher.send(_format_holders(report, await _run(matcher, "read", _identity_names, client)))
+    elif cmd == "log":
+        await _cmd_log(matcher, client, args)
 
 
 async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=None):
@@ -750,6 +753,53 @@ def _format_holders(report, names):
     }
     return ("只覆盖已存储的直接节点与一级组成员；多级继承、通配符（如 a.*）和上下文筛选都不在结果内。\n"
             + _dump(payload))
+
+
+LOG_PAGE_SIZE = 10
+
+
+def _format_actions(payload, page):
+    entries = payload.get("entries") or []
+    if not entries:
+        return "官方没有返回记录。如果这里应该有记录，检查后端的 action-log 是否启用。"
+    lines = [f"共 {payload.get('overallSize', 0)} 条，第 {page} 页（每页 {LOG_PAGE_SIZE} 条）"]
+    for entry in entries:
+        target = entry["target"]
+        stamp = entry.get("timestamp")
+        when = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(stamp)) if isinstance(stamp, int) else "时间未知"
+        lines.append(f"{when}  {entry['source']['name']} -> {target['type']}:{target['name']}  {entry['description'][:120]}")
+    return "\n".join(lines)
+
+
+async def _cmd_log(matcher, client, args):
+    _need(args, 0, "log [page <页码>|user|group|track|search <值>]", 2)
+    page, selector = 1, None
+    if args:
+        kind = args[0].lower()
+        if kind == "page":
+            _need(args, 2, "log page <页码>", 2)
+            try:
+                page = int(args[1])
+            except ValueError:
+                raise CommandUsageError("页码必须是正整数。") from None
+            if page < 1:
+                raise CommandUsageError("页码必须是正整数。")
+        elif kind in {"user", "group", "track", "search"}:
+            _need(args, 2, f"log {kind} <值>", 2)
+            selector = (kind, args[1])
+        else:
+            raise CommandUsageError("log 只接受 page、user、group、track、search。")
+    query = {"page_size": LOG_PAGE_SIZE, "page_number": page}
+    if selector is not None:
+        kind, value = selector
+        if kind == "user":
+            query["user"] = _subject(value)
+        elif kind == "search":
+            query["search"] = value
+        else:
+            query[kind] = _name(value)
+    await matcher.send(_format_actions(
+        await _run(matcher, "read", client.query_actions, ActionQuery(**query)), page))
 
 
 async def _cmd_track(matcher, client, name, args):

@@ -94,6 +94,8 @@ NODE_TYPES = frozenset(("permission", "regex_permission", "inheritance", "prefix
 # SearchRequest.parse maps the `type` query parameter onto NodeType, but has no
 # case for plain PERMISSION; that key is simply unreachable through search.
 SEARCH_NODE_TYPES = frozenset(NODE_TYPES - {"permission"})
+# Official Action.Target.type enum.
+ACTION_TARGET_TYPES = frozenset(("user", "group", "track"))
 
 
 @dataclass(frozen=True)
@@ -159,6 +161,52 @@ class SearchQuery:
             if value is not None:
                 return {name: value}
         raise ValueError("search requires exactly one selector")
+
+
+@dataclass(frozen=True)
+class ActionQuery:
+    """One official action-log filter plus optional pagination.
+
+    ``ActionRequest.parseFilter`` returns the first non-empty filter in the order
+    source, user, group, track, search and ignores the rest, so at most one may
+    be given. Pagination is both-or-neither: the controller answers a bare 400
+    when only one of pageSize/pageNumber is present. An empty query asks for
+    everything the action log holds.
+    """
+
+    source: str | None = None
+    user: str | None = None
+    group: str | None = None
+    track: str | None = None
+    search: str | None = None
+    page_size: int | None = None
+    page_number: int | None = None
+
+    def __post_init__(self) -> None:
+        filters = {"source": self.source, "user": self.user, "group": self.group,
+                   "track": self.track, "search": self.search}
+        given = {name: value for name, value in filters.items() if value is not None}
+        if len(given) > 1:
+            raise ValueError("an action query accepts at most one filter")
+        for name, value in given.items():
+            _text(value, f"action {name} filter")
+        if (self.page_size is None) != (self.page_number is None):
+            raise ValueError("pagination requires both page_size and page_number")
+        for name, value in (("page_size", self.page_size), ("page_number", self.page_number)):
+            if value is not None and (type(value) is not int or value < 1):
+                raise ValueError(f"{name} must be a positive integer")
+
+    def to_params(self) -> dict:
+        params: dict = {}
+        for name, value in (("source", self.source), ("user", self.user), ("group", self.group),
+                            ("track", self.track), ("search", self.search)):
+            if value is not None:
+                params[name] = value
+                break
+        if self.page_size is not None:
+            params["pageSize"] = self.page_size
+            params["pageNumber"] = self.page_number
+        return params
 
 
 @dataclass(frozen=True)

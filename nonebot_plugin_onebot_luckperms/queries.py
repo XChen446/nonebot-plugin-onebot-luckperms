@@ -11,7 +11,7 @@ instead of a silently empty answer.
 from __future__ import annotations
 
 from .adapter.identity import read_identity
-from .backend.models import BackendError, SearchQuery
+from .backend.models import ActionQuery, BackendError, SearchQuery
 from .backend.runtime import get_backend
 from .core.holders import HolderReport, find_node_holders
 from .faults import Fault
@@ -58,3 +58,18 @@ async def read_subject_identity(subject_id: str) -> tuple[str, str] | None:
     would be reported as every member's identity.
     """
     return read_identity(subject_id, await _client().get_nodes("user", subject_id))
+
+
+async def read_effective_meta(subject_id: str, *, kind: str = "user") -> dict:
+    """Resolved ``prefix`` / ``suffix`` / ``primaryGroup`` / ``meta`` for one holder.
+
+    The mirror image of :func:`read_subject_identity`: this is deliberately
+    inheritance-resolved (official CachedMetaData), so it must never be used to
+    decide who somebody is.
+    """
+    return await _client().get_meta(kind, subject_id)
+
+
+async def read_actions(query: ActionQuery) -> dict:
+    """One page of the official action log: ``{entries, overallSize}``."""
+    return await _client().query_actions(query)

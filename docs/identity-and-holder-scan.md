@@ -76,12 +76,16 @@
 | `search_groups(query)` | `/group/search` | 同上，返回组 |
 | `lookup_user(username=/unique_id=)` | `/user/lookup` | `{uniqueId, username}`，或 `None`（官方 404） |
 | `read_subject_identity(subject_id)` | `/user/{id}/nodes` | `(platform, user_id)`，或 `None` |
+| `read_effective_meta(subject_id, kind="user")` | `/user\|group/{id}/meta` | 继承展开后的 prefix / suffix / primaryGroup / meta |
 
 必须遵守：
 
 1. 后端未初始化时**抛 `BackendError`**（`fault.category == "not_initialized"`），不返回空结果。空列表只表示「官方说没有」，这两种情况不能被同一个返回值糊在一起。
 2. 不缓存、不求值。每次调用都打官方；`find_holders` 内部串行，成本随匹配组数增长。
 3. `lookup_user` 的 `?username=` 命中也只证明映射存在（官方回显你传的串）；`?uniqueId=` 在目标 username 为空时返回 404，所以 `None` 是正常答案，不是故障。
+4. `read_effective_meta` 是这条线上**唯一**故意返回继承展开值的读取（官方 `CachedMetaData`）。它和 `read_subject_identity` 必须分开用：前者用于展示（前缀、后缀、主组），后者用于认人。混用等于把组上的 meta 当成所有成员的身份。
+
+操作日志的读取契约见 [action-log.md](action-log.md)。
 
 ## 验收
 

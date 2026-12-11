@@ -11,7 +11,7 @@ import pytest
 
 from nonebot_plugin_onebot_luckperms import queries
 from nonebot_plugin_onebot_luckperms.adapter.identity import identity_nodes, subject_for_user
-from nonebot_plugin_onebot_luckperms.backend import BackendError, SearchQuery
+from nonebot_plugin_onebot_luckperms.backend import ActionQuery, BackendError, SearchQuery
 from nonebot_plugin_onebot_luckperms.core.holders import HolderReport
 
 U1 = "c1d60c50-70b5-4722-8057-87767557e50d"
@@ -30,6 +30,8 @@ def live(monkeypatch, **methods):
     ("find_holders", {"node_key": "a"}),
     ("lookup_user", {"username": "1"}),
     ("read_subject_identity", {"subject_id": U1}),
+    ("read_effective_meta", {"subject_id": U1}),
+    ("read_actions", {"query": ActionQuery()}),
 ])
 async def test_missing_backend_raises_instead_of_answering(monkeypatch, name, kwargs):
     monkeypatch.setattr(queries, "get_backend", lambda: None)

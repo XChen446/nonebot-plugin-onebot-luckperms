@@ -11,7 +11,7 @@ import pytest
 from aiohttp import web
 
 from nonebot_plugin_onebot_luckperms.backend import (
-    BackendError, BackendHTTPError, BackendProtocolError, ContextSet,
+    ActionQuery, BackendError, BackendHTTPError, BackendProtocolError, ContextSet,
     DEFAULT_QUERY_FLAGS, LuckPermsClient, PermissionDecision, PermissionNode,
     QueryOptions, SearchQuery, get_backend, set_backend,
 )
@@ -234,6 +234,100 @@ async def test_lookup_rejects_malformed_payload(payload):
     async with scripted(payload) as (client, calls):
         with pytest.raises(BackendProtocolError):
             await client.lookup_user(unique_id=UUID)
+
+
+META = {"meta": {"prefix-color": "red"}, "prefix": "[Admin] ", "primaryGroup": "default"}
+ACTION = {"timestamp": 1658428395,
+          "source": {"uniqueId": UUID, "name": "Luck"},
+          "target": {"uniqueId": UUID, "name": "Notch", "type": "user"},
+          "description": "permission set minecraft.command.ban true"}
+
+
+@pytest.mark.parametrize("kind,subject,path", [
+    ("user", UUID, f"/user/{UUID}/meta"),
+    ("group", "admin", "/group/admin/meta"),
+])
+async def test_meta_reads_the_resolved_metadata(kind, subject, path):
+    async with scripted(META) as (client, calls):
+        assert await client.get_meta(kind, subject) == META
+        assert calls[0]["method"] == "GET" and calls[0]["path"] == "/api" + path
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"meta": None}, {"meta": []}, {"meta": {"": "x"}}, {"meta": {"a": 1}},
+    {"meta": {}, "prefix": 1}, {"meta": {}, "suffix": None}, {"meta": {}, "primaryGroup": ""},
+])
+async def test_meta_response_is_strict(payload):
+    async with scripted(payload) as (client, calls):
+        with pytest.raises(BackendProtocolError):
+            await client.get_meta("user", UUID)
+
+
+@pytest.mark.parametrize("kwargs,params", [
+    ({}, {}),
+    ({"source": UUID}, {"source": UUID}),
+    ({"user": UUID}, {"user": UUID}),
+    ({"group": "admin"}, {"group": "admin"}),
+    ({"track": "staff"}, {"track": "staff"}),
+    ({"search": "ban"}, {"search": "ban"}),
+    ({"page_size": 10, "page_number": 2}, {"pageSize": "10", "pageNumber": "2"}),
+    ({"user": UUID, "page_size": 5, "page_number": 1},
+     {"user": UUID, "pageSize": "5", "pageNumber": "1"}),
+])
+async def test_action_query_wire(kwargs, params):
+    payload = {"entries": [ACTION], "overallSize": 1}
+    async with scripted(payload) as (client, calls):
+        assert await client.query_actions(ActionQuery(**kwargs)) == payload
+        assert calls[0]["method"] == "GET" and calls[0]["path"] == "/api/action"
+        assert calls[0]["query"] == params
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"source": UUID, "user": UUID},
+    {"group": "a", "search": "b"},
+    {"search": "a", "track": "b"},
+    {"page_size": 10},
+    {"page_number": 1},
+    {"page_size": 0, "page_number": 1},
+    {"page_size": 10, "page_number": -1},
+    {"page_size": True, "page_number": 1},
+    {"page_size": 10, "page_number": "1"},
+    {"search": ""},
+    {"group": "a\n"},
+])
+def test_action_query_validation(kwargs):
+    # Official parseFilter keeps only the first non-empty filter, and the
+    # controller answers a bare 400 when pageSize and pageNumber disagree.
+    with pytest.raises(ValueError):
+        ActionQuery(**kwargs)
+
+
+async def test_action_selector_rejected_before_any_request():
+    async with scripted({"entries": [], "overallSize": 0}) as (client, calls):
+        for kwargs in ({"source": "not-a-uuid"}, {"user": "not-a-uuid"},
+                       {"group": "a/b"}, {"track": "a b"}):
+            with pytest.raises(ValueError):
+                await client.query_actions(ActionQuery(**kwargs))
+        with pytest.raises(ValueError):
+            await client.query_actions(None)
+        assert calls == []
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"entries": []}, {"entries": {}, "overallSize": 0},
+    {"entries": [], "overallSize": -1}, {"entries": [], "overallSize": True},
+    {"entries": [{}], "overallSize": 1},
+    {"entries": [{**ACTION, "source": {"uniqueId": "bad", "name": "x"}}], "overallSize": 1},
+    {"entries": [{**ACTION, "source": {"uniqueId": UUID, "name": ""}}], "overallSize": 1},
+    {"entries": [{**ACTION, "target": {"name": "x", "type": "server"}}], "overallSize": 1},
+    {"entries": [{**ACTION, "description": ""}], "overallSize": 1},
+    {"entries": [{**ACTION, "timestamp": 0}], "overallSize": 1},
+    {"entries": [{**ACTION, "timestamp": True}], "overallSize": 1},
+])
+async def test_action_log_response_is_strict(payload):
+    async with scripted(payload) as (client, calls):
+        with pytest.raises(BackendProtocolError):
+            await client.query_actions(ActionQuery())
 
 
 @pytest.mark.parametrize("kind,subject", [("user", UUID), ("group", "admin")])

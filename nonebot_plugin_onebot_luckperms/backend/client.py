@@ -20,8 +20,8 @@ import aiohttp
 from yarl import URL
 
 from .models import (
-    BackendError, BackendHTTPError, BackendProtocolError, ContextSet,
-    PermissionDecision, PermissionNode, QueryOptions, SearchQuery, _text,
+    ACTION_TARGET_TYPES, ActionQuery, BackendError, BackendHTTPError, BackendProtocolError,
+    ContextSet, PermissionDecision, PermissionNode, QueryOptions, SearchQuery, _text,
 )
 
 MERGE_STRATEGIES = frozenset(("none", "add_new_duration_to_existing", "replace_existing_if_duration_longer"))
@@ -186,6 +186,78 @@ def _group_search_results(value: object) -> list:
     return value
 
 
+def _action_params(query: ActionQuery) -> dict:
+    if not isinstance(query, ActionQuery):
+        raise ValueError("query must be ActionQuery")
+    params = query.to_params()
+    for key in ("source", "user"):
+        if key in params:
+            # Official parseUuid deserializes the raw query value, so a malformed
+            # id would surface as a 400 from the server instead of a local error.
+            params[key] = _uuid(params[key])
+    for key in ("group", "track"):
+        if key in params:
+            params[key] = _name(params[key])
+    if "search" in params:
+        params["search"] = _text(params["search"], "action search filter")
+    return params
+
+
+def _label(value: object, name: str) -> str:
+    if not isinstance(value, str) or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(f"{name} must be a string without control characters")
+    return value
+
+
+def _metadata(value: object) -> dict:
+    """Resolved CachedMetaData: prefix, suffix, primaryGroup and the meta map."""
+    data = _object(value)
+    try:
+        meta = data["meta"]
+        if not isinstance(meta, dict):
+            raise ValueError
+        for key, item in meta.items():
+            _text(key, "meta key")
+            _label(item, "meta value")
+        for field in ("prefix", "suffix"):
+            if field in data:
+                _label(data[field], field)
+        if "primaryGroup" in data:
+            _text(data["primaryGroup"], "primary group")
+    except (KeyError, TypeError, ValueError):
+        raise BackendProtocolError("Invalid LuckPerms metadata response") from None
+    return data
+
+
+def _action_entry(value: object) -> dict:
+    data = _object(value)
+    try:
+        source, target = _object(data["source"]), _object(data["target"])
+        _uuid(source["uniqueId"])
+        _text(source["name"], "action source name")
+        _label(target["name"], "action target name")
+        if target["type"] not in ACTION_TARGET_TYPES:
+            raise ValueError
+        if "uniqueId" in target:
+            _uuid(target["uniqueId"])
+        _text(data["description"], "action description")
+        if "timestamp" in data and (type(data["timestamp"]) is not int or data["timestamp"] <= 0):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        raise BackendProtocolError("Invalid LuckPerms action log entry") from None
+    return data
+
+
+def _actions(value: object) -> dict:
+    data = _object(value)
+    entries, total = data.get("entries"), data.get("overallSize")
+    if not isinstance(entries, list) or type(total) is not int or total < 0:
+        raise BackendProtocolError("Invalid LuckPerms action log response")
+    for entry in entries:
+        _action_entry(entry)
+    return data
+
+
 class LuckPermsClient:
     def __init__(self, base_url: str, api_key: str | None = None, timeout: float = 10.0):
         self._base_url = _base_url(base_url)
@@ -307,6 +379,10 @@ class LuckPermsClient:
     async def get_nodes(self, kind: str, subject_id: str) -> list[PermissionNode]:
         return _nodes(await self._request("GET", _subject(kind, subject_id) + "/nodes"))
 
+    async def get_meta(self, kind: str, subject_id: str) -> dict:
+        """Effective metadata for one holder; resolved across inheritance."""
+        return _metadata(await self._request("GET", _subject(kind, subject_id) + "/meta"))
+
     async def add_nodes(self, kind: str, subject_id: str, nodes: Iterable[PermissionNode], merge_strategy: str = "none") -> list[PermissionNode]:
         path = _subject(kind, subject_id) + "/nodes"
         payload = _node_payloads(nodes)
@@ -396,6 +472,10 @@ class LuckPermsClient:
     async def search_groups(self, query: SearchQuery) -> list:
         """Official node search over stored group nodes; the group half of a holder scan."""
         return _group_search_results(await self._request("GET", "/group/search", params=_search_params(query)))
+
+    async def query_actions(self, query: ActionQuery) -> dict:
+        """Official action log: {entries, overallSize}, filtered and paged by the query."""
+        return _actions(await self._request("GET", "/action", params=_action_params(query)))
 
     async def push_update(self, subject_id: str | None = None) -> None:
         path = "/messaging/update"

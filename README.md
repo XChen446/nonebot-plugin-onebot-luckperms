@@ -94,6 +94,11 @@ SUPERUSERS=["123456"]
 
 # 反过来查：这个节点现在挂在谁身上
 /lp find demo.ban
+
+# 看官方操作日志（谁在什么时候改了什么）
+/lp log
+/lp log user 654321
+/lp log search ban
 ```
 
 几个容易踩的点：
@@ -189,6 +194,17 @@ await search_users(SearchQuery(group="staff"))               # 组内直接成�
 五个选择器**只能给一个**（`key` / `key_starts_with` / `meta_key` / `node_type` / `group`）：官方只认第一个非空的，剩下的静默忽略，所以多给会被直接拒绝而不是悄悄少一个过滤条件。
 
 这些查询在后端没起来时抛 `BackendError`（带 `fault`），不会返回空结果冒充「查无此人」。
+
+另外两个读接口：
+
+```python
+from nonebot_plugin_onebot_luckperms import read_effective_meta, read_actions, ActionQuery
+
+await read_effective_meta(subject)                                  # 有效 prefix / suffix / 主组 / meta
+await read_actions(ActionQuery(page_size=10, page_number=1))        # 官方操作日志
+```
+
+`read_effective_meta` 和 `read_subject_identity` 恰好相反：它是**继承展开后**的有效值（官方 `CachedMetaData`），所以能用来做展示，不能用它判断「这个人是谁」。
 
 ## 关于 0.2.4
 

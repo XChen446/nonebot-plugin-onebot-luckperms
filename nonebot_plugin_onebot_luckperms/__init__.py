@@ -13,13 +13,14 @@ from .message import format_fault, report_fault
 from .standalone.retry import fault_for, report_failure
 from .config import OBLPConfig
 from .backend import LuckPermsClient
-from .backend.models import ContextSet, PermissionNode, QueryOptions, PermissionDecision, SearchQuery
+from .backend.models import (ActionQuery, ContextSet, PermissionNode, PermissionDecision,
+                             QueryOptions, SearchQuery)
 from .backend.runtime import get_backend, set_backend
 from .core.registry import register_node
 from .core.context_provider import register_context_provider, ContextProvider
 from .core.holders import HolderReport
-from .queries import (find_holders, lookup_user, read_subject_identity,
-                      search_groups, search_users)
+from .queries import (find_holders, lookup_user, read_actions, read_effective_meta,
+                      read_subject_identity, search_groups, search_users)
 from .adapter import (set_resolver, require, require_any, require_all, get_context,
                       check_permission_result, get_check_result, identity_nodes,
                       read_identity, subject_for_user)
@@ -45,7 +46,8 @@ __all__ = [
     "PermissionDecision", "get_backend", "LPContext",
     "subject_for_user", "identity_nodes", "read_identity", "SearchQuery",
     "find_holders", "search_users", "search_groups", "lookup_user",
-    "read_subject_identity", "HolderReport",
+    "read_subject_identity", "HolderReport", "ActionQuery",
+    "read_effective_meta", "read_actions",
     "register_context_provider", "ContextProvider", "get_startup_result",
     "Fault", "CheckResult", "OperationResult", "format_fault", "report_fault",
 ]
@@ -69,7 +71,7 @@ def _register_builtin_nodes():
     # Discovery only. Default grants belong to LuckPerms, never this registry.
     for key in (
         "luckperms.*", "luckperms.help", "luckperms.info", "luckperms.sync",
-        "luckperms.check", "luckperms.tree", "luckperms.editor",
+        "luckperms.check", "luckperms.tree", "luckperms.log", "luckperms.editor",
         "luckperms.applyedits", "luckperms.trusteditor", "luckperms.user.info", "luckperms.user.permission",
         "luckperms.user.parent", "luckperms.user.promote", "luckperms.user.demote",
         "luckperms.user.clear", "luckperms.user.create", "luckperms.user.delete",
