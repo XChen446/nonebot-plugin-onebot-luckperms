@@ -227,3 +227,52 @@ async def test_observed_cleanup_accepts_production_keyword_and_preserves_error()
         await owner._cleanup(timeout=0)
     assert calls == [3, 0] and evidence['cleanup_errors'] == ['RuntimeError']
     assert 'private' not in json.dumps(diag.snapshot(evidence))
+
+
+def test_raw_echo_is_off_by_default(capfd):
+    sink = diag.StreamEvidence(['supersecretvalue'])
+    sink.extend(b'Exception in thread "main" java.lang.RuntimeException: boom\n')
+    captured = capfd.readouterr()
+    result = sink.snapshot()
+    assert captured.err == '' and captured.out == ''
+    assert result['raw_echo_bytes'] == 0
+    assert result['bytes_dropped'] == result['bytes_received']
+    assert diag.snapshot({'streams': [sink, diag.StreamEvidence()]})['policy'].startswith(
+        'structural allowlist only')
+
+
+def test_raw_echo_redacts_secrets_and_stops_at_the_cap(capfd):
+    sink = diag.StreamEvidence(['supersecretvalue'], echo=True, label='stdout')
+    sink.extend(b'token=supersecretvalue\n')
+    captured = capfd.readouterr().err
+    assert 'raw stdout follows' in captured
+    assert 'supersecretvalue' not in captured and '***' in captured
+    # The echo is published, so it must also be accounted for, not called dropped.
+    result = sink.snapshot()
+    assert result['raw_echo_bytes'] > 0
+    assert result['bytes_dropped'] == result['bytes_received'] - result['raw_echo_bytes']
+
+    capfd.readouterr()
+    chunk = b'x' * 65536
+    for _ in range(diag.ECHO_LIMIT // len(chunk) + 2):
+        sink.extend(chunk)
+    tail = capfd.readouterr().err
+    assert 'truncated' in tail
+    assert sink.snapshot()['raw_echo_bytes'] <= diag.ECHO_LIMIT
+    assert diag.snapshot({'streams': [sink, diag.StreamEvidence()], 'raw_echo': True})['policy'].startswith(
+        'structural allowlist plus opt-in raw echo')
+
+
+@pytest.mark.parametrize('env,expected', [
+    ({}, False),
+    ({'RUNNER_DEBUG': '1'}, True),
+    ({'OBLP_CI_DEBUG_TRACEBACK': '1'}, True),
+    ({'ACTIONS_STEP_DEBUG': 'TRUE'}, True),
+    ({'RUNNER_DEBUG': '0'}, False),
+])
+def test_raw_echo_switch_only_follows_debug_markers(monkeypatch, env, expected):
+    for name in ('RUNNER_DEBUG', 'OBLP_CI_DEBUG_TRACEBACK', 'ACTIONS_STEP_DEBUG'):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert diag._debug_enabled() is expected

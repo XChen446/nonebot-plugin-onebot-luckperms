@@ -1,9 +1,17 @@
-"""CI-only structural JVM observation; no raw logs or exception messages exported.
+"""CI-only structural JVM observation; raw logs stay off unless debug is enabled.
 
 The test owner's output hook parses and discards every chunk. Production output
 is still discarded without capture, and Java property queries are handled by
 java-utilities. Only bounded exception names and strict frames survive.
+
+A debug run (RUNNER_DEBUG=1 or OBLP_CI_DEBUG_TRACEBACK=1) additionally echoes the
+raw stream to the worker's stderr, which the CI harness stores in the uploaded
+*.log. That echo is opt-in, capped, and redacts every env-derived secret the
+observer already knows about, but it does publish JVM output: treat an enabled
+run as a deliberate disclosure.
 """
+import os
+import sys
 from collections import deque
 import re
 import time
@@ -11,6 +19,8 @@ import time
 LINE_LIMIT = 2048
 CLASS_LIMIT = 40
 FRAME_LIMIT = 80
+# Bounded so a chatty or looping JVM cannot flood the uploaded log.
+ECHO_LIMIT = 262144
 _IDENTIFIER = r"[A-Za-z_$][A-Za-z0-9_$]{0,63}"
 _CLASS = rf"{_IDENTIFIER}(?:\.{_IDENTIFIER})+"
 _EXCEPTION = re.compile(rf'^(?:Caused by: |Suppressed: |Exception in thread "main" )?({_CLASS}(?:Exception|Error))(?::.*)?$')
@@ -27,8 +37,12 @@ _SENSITIVE = re.compile(r'authorization|bearer|token|password|secret|private.?ke
 
 
 class StreamEvidence:
-    def __init__(self, secrets=()):
+    def __init__(self, secrets=(), echo=False, label="stream"):
         self.secrets = tuple(v for v in secrets if isinstance(v, str) and v)
+        self.label = label
+        self.echo = bool(echo)
+        self.echoed = 0
+        self.echo_stopped = False
         self.classes = deque(maxlen=CLASS_LIMIT)
         self.frames = deque(maxlen=FRAME_LIMIT)
         self.pending = bytearray()
@@ -40,8 +54,43 @@ class StreamEvidence:
     def __len__(self):
         return 0  # Preserve continuous production drain, not its first-8-KiB cache.
 
+    def _write(self, data):
+        try:
+            sys.stderr.buffer.write(data)
+            sys.stderr.buffer.flush()
+        except (AttributeError, ValueError, OSError):
+            try:
+                sys.stderr.write(data.decode("utf-8", "replace"))
+                sys.stderr.flush()
+            except Exception:
+                self.echo_stopped = True
+
+    def _echo(self, chunk):
+        if not self.echo or self.echo_stopped:
+            return
+        if not self.echoed:
+            self._write(f"\n[ci-debug] raw {self.label} follows\n".encode("utf-8"))
+        data = chunk
+        for secret in self.secrets:
+            try:
+                data = data.replace(secret.encode("utf-8"), b"***")
+            except (UnicodeError, AttributeError):
+                continue
+        room = ECHO_LIMIT - self.echoed
+        if room <= 0:
+            self.echo_stopped = True
+            self._write(f"\n[ci-debug] {self.label} truncated at {ECHO_LIMIT} bytes\n".encode("utf-8"))
+            return
+        cut = len(data) > room
+        self._write(data[:room])
+        self.echoed += min(len(data), room)
+        if cut:
+            self.echo_stopped = True
+            self._write(f"\n[ci-debug] {self.label} truncated at {ECHO_LIMIT} bytes\n".encode("utf-8"))
+
     def extend(self, chunk):
         self.bytes_received += len(chunk)
+        self._echo(chunk)
         if self.failure_class:
             return
         try:
@@ -108,7 +157,9 @@ class StreamEvidence:
         return {'recognized_classes': list(self.classes), 'frames': list(self.frames),
                 'logging_signals': sorted(self.logging_signals),
                 'event_count': self.events, 'bytes_received': self.bytes_received,
-                'bytes_dropped': self.bytes_received, 'truncated_lines': self.truncated_lines,
+                'bytes_dropped': self.bytes_received - self.echoed,
+                'raw_echo_bytes': self.echoed,
+                'truncated_lines': self.truncated_lines,
                 'events_evicted': self.evicted, 'partial_line_discarded': bool(self.pending),
                 'observer_failure_class': self.failure_class}
 
@@ -118,14 +169,24 @@ async def _drain(stream, sink):
         sink.extend(chunk)
 
 
+def _debug_enabled():
+    """Raw echo is opt-in: a normal run must keep discarding JVM output."""
+    return (os.environ.get('RUNNER_DEBUG') == '1'
+            or os.environ.get('OBLP_CI_DEBUG_TRACEBACK') == '1'
+            or os.environ.get('ACTIONS_STEP_DEBUG', '').strip().lower() == 'true')
+
+
 def observed_process_class(base, evidence):
     """Observe only the owned runtime process; property queries stay independent."""
     class ObservedProcess(base):
         async def _adopt(self, argv, cwd, env):
             known_secrets = [value for key, value in (env or {}).items()
                              if _SENSITIVE.search(key) or len(value) >= 16]
-            self._evidence_streams = [StreamEvidence(known_secrets) for _ in range(2)]
+            echo = _debug_enabled()
+            self._evidence_streams = [StreamEvidence(known_secrets, echo=echo, label=name)
+                                      for name in ('stdout', 'stderr')]
             evidence['streams'] = self._evidence_streams
+            evidence['raw_echo'] = echo
             try:
                 await super()._adopt(argv, cwd, env)
             finally:
@@ -213,7 +274,9 @@ def snapshot(evidence):
            'failure_stage': evidence.get('failure_stage'),
            'cleanup_errors': evidence.get('cleanup_errors', []),
            'fault': evidence.get('fault'),
-           'policy': 'structural allowlist only; all raw bytes/messages discarded'}
+           'policy': ('structural allowlist plus opt-in raw echo; env-derived secrets redacted, '
+                      'echo capped at %d bytes' % ECHO_LIMIT) if evidence.get('raw_echo')
+                     else 'structural allowlist only; all raw bytes/messages discarded'}
     out['coverage'] = ('NO_PROCESS_OBSERVED' if not streams else
                        'DIAGNOSTIC_EVENTS_CAPTURED' if any(
                            out[k]['event_count'] for k in ('stdout', 'stderr')) else 'NO_MATCHING_TRACE')

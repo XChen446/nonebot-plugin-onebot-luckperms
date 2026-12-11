@@ -465,9 +465,15 @@ def worker(version, cache, result_path, fresh_bridge=None, candidate=None):
                 report["stage"] = stage
         if type(error).__name__ in {"ManagedStandaloneError", "ManagedProcessError"}:
             report["lifecycle_error"] = str(error)  # these production errors are payload-free
-        if os.environ.get("OBLP_CI_DEBUG_TRACEBACK") == "1":
-            # Opt-in, stderr only: never written to the result artifact, so no
-            # payload can reach a stored report. Used to diagnose a failing stage.
+        if (os.environ.get("OBLP_CI_DEBUG_TRACEBACK") == "1"
+                or os.environ.get("RUNNER_DEBUG") == "1"
+                or os.environ.get("ACTIONS_STEP_DEBUG", "").strip().lower() == "true"):
+            # Opt-in, stderr only. It never enters the JSON report, but the
+            # worker's stderr is captured into the uploaded *.log, so treat an
+            # enabled run as publishing the traceback. Used to diagnose a stage.
+            # RUNNER_DEBUG is the one debug marker GitHub exports to step
+            # processes, so `gh run rerun <id> --debug` needs no repository
+            # setting; ACTIONS_STEP_DEBUG only raises the runner's own verbosity.
             import traceback
             traceback.print_exc()
     try:
@@ -506,6 +512,17 @@ def run_runtime(version, prepared, output, fresh_bridge=None, candidate=None):
         env = managed_helper().child_environment(Path(directory))
         env["OBLP_CI_WORKER_TOKEN"] = token
         env["OBLP_CI_WORKER_ROOT"] = str(Path(directory).resolve())
+        # Child processes are built from a strict allowlist, so the diagnosis
+        # switch has to be forwarded explicitly; otherwise the worker never sees
+        # it and the traceback stays suppressed. Report which markers exist, by
+        # name only, so a missing one is visible without another cycle.
+        markers = sorted(name for name in
+                         ("OBLP_CI_DEBUG_TRACEBACK", "RUNNER_DEBUG", "ACTIONS_STEP_DEBUG")
+                         if os.environ.get(name))
+        print("ci-debug-markers=" + (",".join(markers) if markers else "none"))
+        for name in ("OBLP_CI_DEBUG_TRACEBACK", "RUNNER_DEBUG", "ACTIONS_STEP_DEBUG"):
+            if os.environ.get(name):
+                env[name] = os.environ[name]
         if attestation is not None:
             env["OBLP_CI_FRESH_BRIDGE_SHA256"] = attestation["bridge_sha256"]
             env["OBLP_CI_FRESH_BRIDGE_SIZE"] = str(attestation["bridge_size"])
