@@ -363,6 +363,32 @@ class LuckPermsClient:
     async def demote(self, uuid: str, track: str, contexts: ContextSet) -> dict:
         return await self._move(uuid, track, contexts, "demote")
 
+    async def lookup_user(self, *, username: str | None = None,
+                          unique_id: str | None = None) -> dict | None:
+        """Official username/uniqueId mapping; None when the server has no answer.
+
+        The controller echoes the queried username back, so a hit only proves the
+        mapping exists. ``?uniqueId=`` answers 404 for a user whose username is
+        empty, which makes None a normal outcome rather than a failure.
+        """
+        if (username is None) == (unique_id is None):
+            raise ValueError("lookup requires exactly one of username or unique_id")
+        params = ({"username": _text(username, "username")} if username is not None
+                  else {"uniqueId": _uuid(unique_id)})
+        try:
+            data = await self._request("GET", "/user/lookup", params=params)
+        except BackendHTTPError as error:
+            if error.status == 404:
+                return None
+            raise
+        try:
+            _object(data)
+            _uuid(data["uniqueId"])
+            _text(data["username"], "username")
+        except (KeyError, TypeError, ValueError):
+            raise BackendProtocolError("Invalid LuckPerms user lookup response") from None
+        return data
+
     async def search_users(self, query: SearchQuery) -> list:
         """Official node search over stored user nodes; one request, no evaluation."""
         return _user_search_results(await self._request("GET", "/user/search", params=_search_params(query)))

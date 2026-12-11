@@ -153,6 +153,39 @@ Two rules that matter:
 - **Use `get_nodes()` only.** Never read `metadata` from `GET /user/{id}`: that field is inheritance-resolved, so a group-level meta node shows up on every member.
 - Older subjects have no identity nodes; `None` is a normal answer, not an error.
 
+### Reverse-lookup who holds a node
+
+`require()` only judges the person currently speaking. To ask who carries a node:
+
+```python
+from nonebot_plugin_onebot_luckperms import find_holders
+
+report = await find_holders("demo.ban")
+report.users      # uuid -> nodes stored directly on that subject
+report.groups     # group name -> groups holding the node directly
+report.members    # group name -> that group's direct members
+report.subjects   # direct holders plus those groups' members
+```
+
+It costs `2 + matching groups` requests, independent of how many subjects hold the node.
+
+**This is a storage scan, not an effective audience.** Multi-level inheritance (a group inside a group), wildcards (`demo.*`), and context-scoped grants are all absent: someone can answer `true` to `/lp check` and still never appear here. Never use it as a gate.
+
+For finer searches, compose them yourself:
+
+```python
+from nonebot_plugin_onebot_luckperms import search_users, search_groups, SearchQuery
+
+await search_users(SearchQuery(key="demo.use"))              # exact node key
+await search_groups(SearchQuery(key_starts_with="demo."))     # key prefix
+await search_users(SearchQuery(meta_key="userid"))            # meta key
+await search_users(SearchQuery(group="staff"))                # direct group members
+```
+
+**Exactly one** selector may be given (`key` / `key_starts_with` / `meta_key` / `node_type` / `group`): the official parser honours only the first non-empty one and silently ignores the rest, so a second one is refused here instead of quietly disappearing.
+
+These raise `BackendError` (with a `fault`) when the backend is not up; they never return an empty result that pretends nothing was found.
+
 ## About 0.2.4
 
 Upgrading from `0.2.3` or earlier? Two settings stop having any effect:

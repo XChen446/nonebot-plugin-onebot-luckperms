@@ -17,6 +17,9 @@ from .backend.models import ContextSet, PermissionNode, QueryOptions, Permission
 from .backend.runtime import get_backend, set_backend
 from .core.registry import register_node
 from .core.context_provider import register_context_provider, ContextProvider
+from .core.holders import HolderReport
+from .queries import (find_holders, lookup_user, read_subject_identity,
+                      search_groups, search_users)
 from .adapter import (set_resolver, require, require_any, require_all, get_context,
                       check_permission_result, get_check_result, identity_nodes,
                       read_identity, subject_for_user)
@@ -41,6 +44,8 @@ __all__ = [
     "set_resolver", "ContextSet", "PermissionNode", "QueryOptions",
     "PermissionDecision", "get_backend", "LPContext",
     "subject_for_user", "identity_nodes", "read_identity", "SearchQuery",
+    "find_holders", "search_users", "search_groups", "lookup_user",
+    "read_subject_identity", "HolderReport",
     "register_context_provider", "ContextProvider", "get_startup_result",
     "Fault", "CheckResult", "OperationResult", "format_fault", "report_fault",
 ]

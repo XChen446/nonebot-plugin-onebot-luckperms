@@ -65,6 +65,24 @@
 
 官方只认第一个非空选择器，剩下的静默丢弃。因此这里**要求恰好给一个**：多给一个选择器不是「取交集」，而是「另一个被无声忽略」，那会让调用方误以为过滤生效了。
 
+## 消费者查询方法
+
+`queries.py` 是这些读操作唯一的公开入口，全部从包根导出：
+
+| 函数 | 官方端点 | 语义 |
+| --- | --- | --- |
+| `find_holders(node_key)` | `/user/search` + `/group/search` | 直接持有者、直接持有组、这些组的直接成员；`2 + 组数` 次请求 |
+| `search_users(query)` | `/user/search` | 单个选择器的存储搜索 |
+| `search_groups(query)` | `/group/search` | 同上，返回组 |
+| `lookup_user(username=/unique_id=)` | `/user/lookup` | `{uniqueId, username}`，或 `None`（官方 404） |
+| `read_subject_identity(subject_id)` | `/user/{id}/nodes` | `(platform, user_id)`，或 `None` |
+
+必须遵守：
+
+1. 后端未初始化时**抛 `BackendError`**（`fault.category == "not_initialized"`），不返回空结果。空列表只表示「官方说没有」，这两种情况不能被同一个返回值糊在一起。
+2. 不缓存、不求值。每次调用都打官方；`find_holders` 内部串行，成本随匹配组数增长。
+3. `lookup_user` 的 `?username=` 命中也只证明映射存在（官方回显你传的串）；`?uniqueId=` 在目标 username 为空时返回 404，所以 `None` 是正常答案，不是故障。
+
 ## 验收
 
 真机验收在 `tests/test_official_integration.py`，需要 `OBLP_INTEGRATION_URL` / `OBLP_INTEGRATION_API_KEY` / `OBLP_INTEGRATION_ALLOW_WRITES=1`：

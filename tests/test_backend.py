@@ -202,6 +202,40 @@ async def test_search_rejects_unsafe_selector_before_any_request():
         assert calls == []
 
 
+async def test_lookup_maps_both_directions_and_treats_404_as_no_answer():
+    found = {"uniqueId": UUID, "username": "654321"}
+    async with scripted(found) as (client, calls):
+        assert await client.lookup_user(username="654321") == found
+        assert calls[0]["method"] == "GET" and calls[0]["path"] == "/api/user/lookup"
+        assert calls[0]["query"] == {"username": "654321"}
+    async with scripted(found) as (client, calls):
+        assert await client.lookup_user(unique_id=UUID) == found
+        assert calls[0]["query"] == {"uniqueId": UUID}
+    # The official endpoint answers 404 with an empty body both for a missing
+    # mapping and for a user whose username is empty; both are normal answers.
+    async with scripted("", 404, text=True) as (client, calls):
+        assert await client.lookup_user(unique_id=UUID) is None
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"username": "a", "unique_id": UUID},
+                                    {"username": ""}, {"unique_id": "not-a-uuid"},
+                                    {"username": "a\n"}])
+async def test_lookup_requires_exactly_one_valid_selector(kwargs):
+    async with scripted({"uniqueId": UUID, "username": "654321"}) as (client, calls):
+        with pytest.raises(ValueError):
+            await client.lookup_user(**kwargs)
+        assert calls == []
+
+
+@pytest.mark.parametrize("payload", [{"uniqueId": "bad", "username": "x"},
+                                     {"username": "x"}, {"uniqueId": UUID}, []])
+async def test_lookup_rejects_malformed_payload(payload):
+    async with scripted(payload) as (client, calls):
+        with pytest.raises(BackendProtocolError):
+            await client.lookup_user(unique_id=UUID)
+
+
 @pytest.mark.parametrize("kind,subject", [("user", UUID), ("group", "admin")])
 async def test_exact_nodes_wire(kind, subject):
     node = PermissionNode.from_payload(NODE)

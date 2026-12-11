@@ -157,6 +157,39 @@ identity = read_identity(subject, await get_backend().get_nodes("user", subject)
 - **只能用 `get_nodes()` 的结果。** 不要读 `GET /user/{id}` 里的 `metadata`——那个字段是继承展开的，组上挂的 meta 会出现在每个成员身上。
 - 早期用户没有身份节点，返回 `None` 是正常情况，不是错误。
 
+### 在插件里反查「谁有某个权限」
+
+`require()` 只判断当前说话的人。要问某个节点挂在谁身上：
+
+```python
+from nonebot_plugin_onebot_luckperms import find_holders
+
+report = await find_holders("demo.ban")
+report.users      # uuid -> 直接挂在身上的节点
+report.groups     # 组名 -> 直接挂着这个节点的组
+report.members    # 组名 -> 该组的直接成员
+report.subjects   # 直接持有者 + 这些组的成员
+```
+
+成本是 `2 + 匹配组数` 次官方请求，跟持有者数量无关。
+
+**它是存储扫描，不是「有效受众」。** 多级继承（组套组）、通配符（`demo.*`）、上下文限定都不在结果里——有人 `/lp check` 是 `true`，却永远不会出现在这里。别拿它当门禁。
+
+要自己组合更细的搜索：
+
+```python
+from nonebot_plugin_onebot_luckperms import search_users, search_groups, SearchQuery
+
+await search_users(SearchQuery(key="demo.use"))              # 节点 key 完全相等
+await search_groups(SearchQuery(key_starts_with="demo."))    # 前缀
+await search_users(SearchQuery(meta_key="userid"))           # meta 键
+await search_users(SearchQuery(group="staff"))               # 组内直接成员
+```
+
+五个选择器**只能给一个**（`key` / `key_starts_with` / `meta_key` / `node_type` / `group`）：官方只认第一个非空的，剩下的静默忽略，所以多给会被直接拒绝而不是悄悄少一个过滤条件。
+
+这些查询在后端没起来时抛 `BackendError`（带 `fault`），不会返回空结果冒充「查无此人」。
+
 ## 关于 0.2.4
 
 如果你从 `0.2.3` 或更早升级，先看下面两条。它们会让旧配置直接失效：
