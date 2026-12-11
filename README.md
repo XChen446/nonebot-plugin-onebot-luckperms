@@ -215,18 +215,6 @@ await read_actions(ActionQuery(page_size=10, page_number=1))        # 官方操�
 
 `read_effective_meta` 和 `read_subject_identity` 恰好相反：它是**继承展开后**的有效值（官方 `CachedMetaData`），所以能用来做展示，不能用它判断「这个人是谁」。
 
-## 关于 0.2.4
-
-如果你从 `0.2.3` 或更早升级，先看下面两条。它们会让旧配置直接失效：
-
-- `OBLP_STANDALONE_CACHE_DIR` 和 `OBLP_STANDALONE_DATA_DIR` 已删除。数据和缓存目录改由 `nonebot-plugin-localstore` 管理，用 `LOCALSTORE_DATA_DIR`、`LOCALSTORE_CACHE_DIR`，或者只改本插件的 `LOCALSTORE_PLUGIN_DATA_DIR`、`LOCALSTORE_PLUGIN_CACHE_DIR`。服务端的路径由插件自己管理，按 localstore 的规则解析。
-- `latest-compatible` 已删除。写 `latest` 才是你想要的，但它现在有明确含义：去上游发现真正的最新发布，不受已验证列表限制。
-
-其余变化不会打断启动，但行为不同：
-
-- 默认后端从 `external` 改成 `managed`。想继续连你自己部署的服务，显式写 `OBLP_BACKEND_MODE=external`。
-- 编辑桥不再因为版本对不上而拒绝加载。它会跑在缺残态，能用的接口照常用，不兼容的接口返回 `internal_version_incompatible`。桥整个拉不到时，后端照常启动，只有编辑器功能不可用。
-
 ## 关于 0.2
 
 `0.2` 是一次破坏性重构。以下内容已移除：memory / SQLite / Redis 本地权限后端、`get_store`、本地 `User/Group` 求值。旧数据不会被自动读取、删除或迁移。
@@ -235,4 +223,4 @@ await read_actions(ActionQuery(page_size=10, page_number=1))        # 官方操�
 
 **[完整文档 → Wiki](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki)**　·　[安装与配置](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/安装与配置) · [权限接入](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/权限接入) · [聊天管理](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/聊天管理)
 
-[English](README_EN.md) · [配置样例](.env.example) · [MIT License](LICENSE)
+[English](README_EN.md) · [版本变更](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/releases) · [配置样例](.env.example) · [MIT License](LICENSE)

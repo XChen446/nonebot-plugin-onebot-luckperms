@@ -202,18 +202,6 @@ await read_actions(ActionQuery(page_size=10, page_number=1))        # official a
 
 `read_effective_meta` is the exact opposite of `read_subject_identity`: it is **inheritance-resolved** (official `CachedMetaData`), so it is fine for display and wrong for deciding who somebody is.
 
-## About 0.2.4
-
-Upgrading from `0.2.3` or earlier? Two settings stop having any effect:
-
-- `OBLP_STANDALONE_CACHE_DIR` and `OBLP_STANDALONE_DATA_DIR` are gone. Storage is owned by `nonebot-plugin-localstore`; relocate it with `LOCALSTORE_DATA_DIR`, `LOCALSTORE_CACHE_DIR`, or the per-plugin `LOCALSTORE_PLUGIN_DATA_DIR` / `LOCALSTORE_PLUGIN_CACHE_DIR`.
-- `latest-compatible` is gone. `latest` is what you want, and it now means something specific: resolve the newest release the official registry publishes, outside the reviewed list.
-
-The rest starts normally but behaves differently:
-
-- The default backend moved from `external` to `managed`. To keep using the service you deployed yourself, set `OBLP_BACKEND_MODE=external` explicitly.
-- The editor bridge no longer refuses to load on a version mismatch. It runs degraded: the endpoints that work keep serving, and incompatible ones return `internal_version_incompatible`. If the bridge cannot be provisioned at all, the backend still starts and only the editor is unavailable.
-
 ## About 0.2
 
 `0.2` is a breaking rewrite. The memory / SQLite / Redis local permission backends, `get_store`, and local `User/Group` evaluation have all been removed, and old data is not read, deleted or migrated automatically.
@@ -222,4 +210,4 @@ Back up your old data first, then verify the original semantics in an isolated e
 
 **[Full documentation → Wiki](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/wiki/English-guide)**
 
-[中文](README.md) · [Configuration example](.env.example) · [MIT License](LICENSE)
+[中文](README.md) · [Releases](https://github.com/XChen446/nonebot-plugin-onebot-luckperms/releases) · [Configuration example](.env.example) · [MIT License](LICENSE)
