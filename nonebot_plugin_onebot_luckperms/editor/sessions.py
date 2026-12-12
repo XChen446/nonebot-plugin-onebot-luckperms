@@ -499,7 +499,7 @@ class EditorSessionManager:
             _finish("", result)
             return ("编辑器链接仅供本次发起者使用，请勿转发。本消息回显于当前聊天。\n"
                     + data["url"] + ("\n实时模式：请等待当前聊天的验证码提示。确认这是你打开的页面后，使用 /lp trusteditor xxxx-xxxx。连接后在网页保存，结果回显于当前聊天。"
-                                     if session.realtime else "\n完成编辑后使用 /lp applyedits <code>。仅支持现有用户和权限组，范围不能改。"))
+                                     if session.realtime else "\n完成编辑后使用 /lp applyedits <code>。"))
 
     async def _apply(self, bot, event, code: str, *, session_id: str | None = None,
                      force: bool = False) -> str:

@@ -140,6 +140,8 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     private static void require(Sender s,String permission) {if(!s.hasPermission(permission))throw new BridgeError(403,"permission_denied","Official permission denied: "+permission);}
     private <T>T await(CompletableFuture<T> f) {try{return f.get(30,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new BridgeError(503,"backend_unavailable","Official storage interrupted; outcome unconfirmed");}catch(ExecutionException|TimeoutException e){throw new BridgeError(503,"backend_unavailable","Official storage timeout or failure");}}
     private PermissionHolder load(PermissionHolderIdentifier id) {if(id.getType().equals("user"))return await(plugin.getStorage().loadUser(UUID.fromString(id.getName()),null));if(id.getType().equals("group"))return await(plugin.getStorage().loadGroup(id.getName())).orElseThrow(()->new BridgeError(409,"holder_missing","Existing holder disappeared"));throw BridgeError.bad("Unsupported holder type");}
+    /** Null when the holder does not exist yet: a proposal may create it. */
+    private PermissionHolder loadOrNull(PermissionHolderIdentifier id) {try{return load(id);}catch(BridgeError e){if("holder_missing".equals(e.code))return null;throw e;}}
     private Set<Node> nodes(PermissionHolder h) {return Set.copyOf(h.normalData().asSet());}
     private void argumentChecks(DelegatedSender s,PermissionHolder h,CommandPermission p) {if(ArgumentPermissions.checkModifyPerms(plugin,s,p,h)||ArgumentPermissions.checkGroup(plugin,s,h,ImmutableContextSet.empty()))throw new BridgeError(403,"argument_permission_denied","Official holder argument permission denied");}
     @Override public JsonObject create(JsonObject body) {
@@ -187,24 +189,25 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             var s=sender(owner,ctx);require(s,"luckperms.applyedits");
             var remote=plugin.getWebEditorStore().sessions().getSession(id);if(remote==null||remote.isCompleted())throw new BridgeError(409,"official_session_unavailable","Official session absent or completed");
             JsonObject proposal;try{proposal=publicCall(()->plugin.getBytebin().getJsonContent(code).getAsJsonObject());}catch(RuntimeException e){if(e instanceof BridgeError b)throw b;throw new BridgeError(503,"bytebin_unavailable","Unable to fetch official proposal");}
-            fields(proposal,"sessionId","changes","userDeletions","groupDeletions","trackDeletions");if(!id.equals(string(proposal,"sessionId")))throw new BridgeError(403,"proposal_session_mismatch","Proposal session mismatch");for(String k:List.of("userDeletions","groupDeletions","trackDeletions"))if(proposal.has(k)&&(!proposal.get(k).isJsonArray()||proposal.getAsJsonArray(k).size()!=0))throw new BridgeError(403,"structural_edit_forbidden","All holder/track deletions forbidden");
+            fields(proposal,"sessionId","changes","userDeletions","groupDeletions","trackDeletions");if(!id.equals(string(proposal,"sessionId")))throw new BridgeError(403,"proposal_session_mismatch","Proposal session mismatch");
             if(proposal.has("changes")&&!proposal.get("changes").isJsonArray())throw BridgeError.bad("Proposal changes array required");JsonArray changes=proposal.has("changes")?proposal.getAsJsonArray("changes"):new JsonArray();if(changes.size()>500)throw BridgeError.bad("Too many changes");
             Map<PermissionHolderIdentifier,Set<Node>> expected=new LinkedHashMap<>();Map<PermissionHolderIdentifier,PermissionHolder> current=new LinkedHashMap<>();int count=0;
-            // Full baseline comparison, including unchanged holders, before any official write.
-            for(var entry:session.baseline.entrySet()) {var h=load(entry.getKey());if(h==null||!nodes(h).equals(entry.getValue()))throw new BridgeError(409,"snapshot_conflict","Holder changed since session creation");current.put(entry.getKey(),h);}
-            for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Tracks/new holder types forbidden");var hi=new PermissionHolderIdentifier(type,name);if(!session.baseline.containsKey(hi)||expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Unknown or duplicate holder outside session scope");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
-                if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));if(session.rebased&&hi.equals(new PermissionHolderIdentifier("user",session.owner.toString()))){target=rebaseTarget(target,session.wireBaseline.get(hi),session.baseline.get(hi));c.add("nodes",NodeJsonSerializer.serializeNodes(target));}Set<Node> before=session.baseline.get(hi);argumentChecks(s,current.get(hi),CommandPermission.APPLY_EDITS);
-                for(Node n:before)if(!target.contains(n)){checkChangedNode(s,current.get(hi),n,false);count++;}for(Node n:target)if(!before.contains(n)){checkChangedNode(s,current.get(hi),n,true);count++;}expected.put(hi,target);
+            // Creation and deletion belong to the official apply. Only what the
+            // official command itself requires is re-checked here, so the page keeps
+            // supporting new holders exactly as the official editor does.
+            for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Unsupported holder type");var hi=new PermissionHolderIdentifier(type,name);if(expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Duplicate holder in proposal");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
+                if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));if(session.rebased&&hi.equals(new PermissionHolderIdentifier("user",session.owner.toString()))){target=rebaseTarget(target,session.wireBaseline.get(hi),session.baseline.get(hi));c.add("nodes",NodeJsonSerializer.serializeNodes(target));}
+                PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);if(holder==null)require(s,type.equals("group")?"luckperms.creategroup":"luckperms.createuser");else argumentChecks(s,holder,CommandPermission.APPLY_EDITS);
+                for(Node n:before)if(!target.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,false);count++;}for(Node n:target)if(!before.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,true);count++;}current.put(hi,holder);expected.put(hi,target);
             }
             session.status="applying";boolean invoked=false;
             try {
                 // Re-evaluate the official calculator immediately before committing the batch.
-                s.refresh();require(s,"luckperms.applyedits");for(var e:expected.entrySet()){argumentChecks(s,current.get(e.getKey()),CommandPermission.APPLY_EDITS);Set<Node> before=session.baseline.get(e.getKey());for(Node n:before)if(!e.getValue().contains(n))checkChangedNode(s,current.get(e.getKey()),n,false);for(Node n:e.getValue())if(!before.contains(n))checkChangedNode(s,current.get(e.getKey()),n,true);}
-                for(var entry:session.baseline.entrySet())if(!nodes(load(entry.getKey())).equals(entry.getValue()))throw new BridgeError(409,"snapshot_conflict","Holder changed immediately before apply");
+                s.refresh();require(s,"luckperms.applyedits");for(var e:expected.entrySet()){var holder=current.get(e.getKey());if(holder==null)continue;argumentChecks(s,holder,CommandPermission.APPLY_EDITS);Set<Node> before=nodes(holder);for(Node n:before)if(!e.getValue().contains(n))checkChangedNode(s,holder,n,false);for(Node n:e.getValue())if(!before.contains(n))checkChangedNode(s,holder,n,true);}
                 if(closed)throw new BridgeError(503,"engine_closed","Bridge closed before official write");
                 invoked=true;BridgeError.writing();new WebEditorResponse(code,proposal).apply(plugin,s,null,"lp",false);
                 BridgeError.verifying();
-                Verification confirmation=verifyStorageResult(expected,session.baseline,k->nodes(load(k)),k->{var h=load(k);if(!nodes(h).equals(expected.get(k)))throw new BridgeError(409,"snapshot_conflict","Holder changed before persistence confirmation");if(h instanceof User u)await(plugin.getStorage().saveUser(u));else if(h instanceof Group g)await(plugin.getStorage().saveGroup(g));else throw new BridgeError(503,"holder_missing","Cannot confirm holder persistence");},remote::isCompleted,count);
+                Verification confirmation=verifyStorageResult(expected,k->nodes(load(k)),k->{var h=load(k);if(!nodes(h).equals(expected.get(k)))throw new BridgeError(409,"snapshot_conflict","Holder changed before persistence confirmation");if(h instanceof User u)await(plugin.getStorage().saveUser(u));else if(h instanceof Group g)await(plugin.getStorage().saveGroup(g));else throw new BridgeError(503,"holder_missing","Cannot confirm holder persistence");},remote::isCompleted,count);
                 String status=confirmation.status();
                 session.status=status.equals("applied")||status.equals("no_changes")?"completed":status.equals("partial")?"failed":"unknown";
                 JsonObject result=outcome(id,status,count);if(confirmation.fault()!=null)result.add("fault",confirmation.fault());session.result=result;final int changesCount=count;
@@ -227,18 +230,17 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     static JsonArray contextJson(ImmutableContextSet contexts){JsonArray a=new JsonArray();for(var c:contexts){JsonObject o=new JsonObject();o.addProperty("key",c.getKey());o.addProperty("value",c.getValue());a.add(o);}return a;}
     /** Post-official-write confirmation only. Seams cannot bypass any apply authorization. */
     record Verification(String status,JsonObject fault) {}
-    static Verification verifyStorageResult(Map<PermissionHolderIdentifier,Set<Node>> expected,Map<PermissionHolderIdentifier,Set<Node>> baseline,
+    static Verification verifyStorageResult(Map<PermissionHolderIdentifier,Set<Node>> expected,
             java.util.function.Function<PermissionHolderIdentifier,Set<Node>> read,java.util.function.Consumer<PermissionHolderIdentifier> save,
             java.util.function.BooleanSupplier completed,int changes){
-        int matched=0;JsonObject fault=null;boolean unchanged=true;
+        int matched=0;JsonObject fault=null;
         for(var e:expected.entrySet())try{
             if(!read.apply(e.getKey()).equals(e.getValue())){if(fault==null)fault=BridgeError.fault("snapshot_conflict","verify");continue;}
             save.accept(e.getKey());if(read.apply(e.getKey()).equals(e.getValue()))matched++;
             else if(fault==null)fault=BridgeError.fault("snapshot_conflict","verify");
         }catch(RuntimeException|LinkageError failure){if(fault==null)fault=BridgeError.reason(failure,"verify");}
-        for(var e:baseline.entrySet())if(!expected.containsKey(e.getKey()))try{if(!read.apply(e.getKey()).equals(e.getValue())){unchanged=false;if(fault==null)fault=BridgeError.fault("snapshot_conflict","verify");}}catch(RuntimeException|LinkageError failure){if(fault==null)fault=BridgeError.reason(failure,"verify");}
         boolean officialCompleted=false;try{officialCompleted=completed.getAsBoolean();}catch(RuntimeException|LinkageError failure){if(fault==null)fault=BridgeError.reason(failure,"verify");}
-        if(fault==null&&matched==expected.size()&&unchanged&&officialCompleted)return new Verification(changes==0?"no_changes":"applied",null);
+        if(fault==null&&matched==expected.size()&&officialCompleted)return new Verification(changes==0?"no_changes":"applied",null);
         return new Verification(matched>0?"partial":"unknown",fault==null?BridgeError.fault("backend_unavailable","verify"):fault);
     }
     static void finishFollowup(JsonObject result,Runnable followup,Runnable failed){

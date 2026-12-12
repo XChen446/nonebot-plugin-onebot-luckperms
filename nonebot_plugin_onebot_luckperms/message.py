@@ -81,6 +81,7 @@ _DEFAULT_MESSAGES: Dict[str, str] = {
     "editor_partial": "编辑部分应用。请查询官方状态确认剩余部分。请勿重复提交。",
     "editor_unknown": "编辑应用结果未知，可能已部分或全部生效。请查询官方状态后再决定。请勿重复提交。",
     "editor_rejected": "编辑请求被拒。请检查会话、应用码、编辑范围。请联系管理员。",
+    "editor_scope_expansion": "提案里同一个主体出现了两次，已拒绝。请重新打开编辑器再保存。",
     "editor_failed": "编辑器启动失败。请联系管理员。",
     "editor_apply_ok": "编辑已应用。请查询官方状态确认。",
     "editor_apply_failed": "编辑应用失败，或结果未知。请查询官方状态确认。",
@@ -264,6 +265,8 @@ def format_fault(fault: Fault, result: OperationResult | None = None) -> str:
     if fault.category == "backend_auth":
         return "backend_auth_failed"
     if fault.category == "authorization":
+        if fault.source == "bridge" and fault.code == "scope_expansion":
+            return "editor_scope_expansion"
         return "editor_rejected" if fault.source == "bridge" else "permission_denied"
     if fault.category == "not_initialized":
         return "not_initialized"
