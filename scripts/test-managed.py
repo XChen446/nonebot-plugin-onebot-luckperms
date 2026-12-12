@@ -282,6 +282,10 @@ def child_environment(directory, *, bridge_env=None):
     # URLs, .env files, Java option injection, or per-plugin localstore maps.
     env = {key: value for key, value in os.environ.items() if key.upper() in {
         "PATH", "SYSTEMROOT", "WINDIR", "LANG", "LC_ALL", "JAVA_HOME", "GH_TOKEN",
+        # Artifact downloads honour an environment proxy, so a worker must see the
+        # same proxy selection the parent used. The upper-cased compare above makes
+        # each entry cover both spellings.
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
         "OBLP_MANAGED_INTEGRATION_ALLOW_WRITES", "OBLP_REQUIRE_REAL_TESTS",
         "OBLP_MANAGED_TEST_CACHE", "OBLP_MANAGED_TEST_LIBS", "OBLP_MANAGED_TEST_JAVA",
         "OBLP_PUBLIC_RUN_ROOT", "OBLP_PUBLIC_RUN_TOKEN", "OBLP_PUBLIC_RUN_STATE",

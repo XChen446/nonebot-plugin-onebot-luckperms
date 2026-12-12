@@ -368,7 +368,7 @@ async def _ensure(version, cache_dir, operation, local, credentials):
     tag, token, root = release_tag(), credentials[0], Path(cache_dir)
     import aiohttp
     from .cache import (_async_lock, _ProcessLock, _sync_directory, _validate_cache_directory)
-    async with aiohttp.ClientSession(auto_decompress=False, trust_env=False,
+    async with aiohttp.ClientSession(auto_decompress=False, trust_env=True,
             cookie_jar=aiohttp.DummyCookieJar(), timeout=aiohttp.ClientTimeout(
                 total=None, connect=None, sock_connect=None, sock_read=None)) as session:
         session._retry_connection = False

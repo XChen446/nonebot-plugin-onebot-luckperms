@@ -315,7 +315,7 @@ async def discover(*, mirror: str = "") -> VersionSpec:
 async def _discover(*, mirror: str = "") -> VersionSpec:
     budget = ReadRetryBudgetAsync(timeout=None)
     timeout = aiohttp.ClientTimeout(total=None, connect=None, sock_connect=None, sock_read=None)
-    async with aiohttp.ClientSession(auto_decompress=False, trust_env=False, timeout=timeout,
+    async with aiohttp.ClientSession(auto_decompress=False, trust_env=True, timeout=timeout,
                                      cookie_jar=aiohttp.DummyCookieJar()) as session:
         session._retry_connection = False
         metadata = _json_object(await _get(session, METADATA_URL, budget=budget))

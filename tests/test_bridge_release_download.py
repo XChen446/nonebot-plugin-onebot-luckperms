@@ -126,7 +126,9 @@ async def test_fixed_release_anonymous_and_fresh_cache(monkeypatch, tmp_path):
     assert sorted(p.suffix for p in tmp_path.iterdir()) == [".jar", ".lock"]
     assert budget.requests == 3 and session._retry_connection is False
     for option in options:
-        assert option["trust_env"] is False and option["auto_decompress"] is False
+        # Environment proxies are honoured by owner decision. Decompression,
+        # cookies and the absence of an elapsed-time cap stay constrained.
+        assert option["auto_decompress"] is False
         assert isinstance(option["cookie_jar"], aiohttp.DummyCookieJar)
         assert all(getattr(option["timeout"], field) is None
                    for field in ("total", "connect", "sock_connect", "sock_read"))
@@ -646,7 +648,7 @@ async def test_api_token_read_once_only_fixed_metadata_not_assets(monkeypatch, t
     assert [call[0] for call in session.calls] == [API_URL, API_URL, MIRROR_URL, "https://objects.githubusercontent.com/blob"]
     assert all(call[1]["headers"].get("Authorization") == "Bearer " + token for call in session.calls[:2])
     assert all("Authorization" not in call[1]["headers"] for call in session.calls[2:])
-    assert all(option["trust_env"] is False and isinstance(option["cookie_jar"], aiohttp.DummyCookieJar) for option in options)
+    assert all(isinstance(option["cookie_jar"], aiohttp.DummyCookieJar) for option in options)
     assert token not in str(budget.stats)
 
 

@@ -417,7 +417,7 @@ async def _download(pin, destination, budget, mirror: str = ""):
         jar = Path(jar_name)
         os.close(jar_fd)
         jar_fd = -1
-        async with aiohttp.ClientSession(auto_decompress=False, trust_env=False,
+        async with aiohttp.ClientSession(auto_decompress=False, trust_env=True,
                                          timeout=aiohttp.ClientTimeout(total=None, connect=None,
                                                                        sock_connect=None, sock_read=None)) as session:
             session._retry_connection = False

@@ -125,6 +125,9 @@ def parser():
 
 def child_environment(directory):
     allowed = {"PATH", "SYSTEMROOT", "WINDIR", "JAVA_HOME", "LANG", "LC_ALL", "GH_TOKEN",
+               # Same reason as test-managed.py: artifact downloads follow an
+               # environment proxy, so the worker needs the parent's selection.
+               "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                "OBLP_STRESS_ALLOW_WRITES", "OBLP_STRESS_CACHE", "OBLP_STRESS_LIBS", "OBLP_STRESS_JAVA"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     env.update(HOME=str(directory), USERPROFILE=str(directory), TEMP=str(directory), TMP=str(directory),

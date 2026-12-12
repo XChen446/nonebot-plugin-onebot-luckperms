@@ -408,6 +408,9 @@ class ManagedStandalone:
         # decision is time-based, not attempt-based.
         bridge_probe_window = 15.0
         bridge_probe_started = None
+        # Loopback probes keep trust_env=False even though artifact downloads
+        # honour an environment proxy: this target is the owned 127.0.0.1 port,
+        # so a remote proxy would answer for something we never started.
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=min(2.0, self.config.oblp_request_timeout)), trust_env=False) as session:
             while True:
                 if not self._process.alive:

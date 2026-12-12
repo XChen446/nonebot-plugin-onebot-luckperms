@@ -91,7 +91,9 @@ async def registry(monkeypatch, pin, index, manifest, layer, *, status=200, corr
 
     class LocalSession:
         def __init__(self, **kwargs):
-            assert kwargs["auto_decompress"] is False and kwargs["trust_env"] is False
+            # Artifact downloads follow an environment proxy by owner decision.
+            # Decompression stays disabled so digests read the transferred bytes.
+            assert kwargs["auto_decompress"] is False
             self.inner = original(**kwargs)
         async def __aenter__(self):
             await self.inner.__aenter__()
