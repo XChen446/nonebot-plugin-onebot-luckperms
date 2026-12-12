@@ -19,7 +19,16 @@ async def test_apply_routes_code(monkeypatch,command):
     monkeypatch.setattr(sessions,'get_editor_manager',lambda:manager)
     matcher=SimpleNamespace(send=AsyncMock())
     await admin._dispatch('bot','event',matcher,[command,'Code123'])
-    manager.apply.assert_awaited_once_with('bot','event','Code123')
+    manager.apply.assert_awaited_once_with('bot','event','Code123', force=False)
+
+
+@pytest.mark.parametrize('command',['apply','applyedits'])
+async def test_force_flag_is_forwarded(monkeypatch,command):
+    manager=SimpleNamespace(open=AsyncMock(),apply=AsyncMock(return_value='应用完成'))
+    monkeypatch.setattr(sessions,'get_editor_manager',lambda:manager)
+    matcher=SimpleNamespace(send=AsyncMock())
+    await admin._dispatch('bot','event',matcher,[command,'Code123','--force'])
+    manager.apply.assert_awaited_once_with('bot','event','Code123', force=True)
 
 async def test_missing_bridge_explains_configuration(monkeypatch):
     monkeypatch.setattr(sessions,'get_editor_manager',lambda:None)

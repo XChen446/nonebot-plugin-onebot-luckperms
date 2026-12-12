@@ -38,11 +38,12 @@ async def handle_editor(bot, event, matcher, manager: EditorSessionManager | Non
     await _send(matcher, result, manager)
 
 
-async def handle_apply(bot, event, matcher, manager: EditorSessionManager | None, code: str) -> None:
+async def handle_apply(bot, event, matcher, manager: EditorSessionManager | None, code: str,
+                       *, force: bool = False) -> None:
     if manager is None:
         await _send(matcher, "编辑器服务未启用，请联系管理员配置桥接。")
         return
-    result = await manager.apply(bot, event, code)
+    result = await manager.apply(bot, event, code, force=force)
     # Do not catch a chat transport failure and claim the write did not happen.
     await _send(matcher, result, manager)
 

@@ -178,8 +178,8 @@ class EditorSessionManager:
     async def trust(self, bot, event, nonce: str) -> str:
         return (await self._execute("trust", bot, event, nonce))[0]
 
-    async def apply(self, bot, event, code: str, *, session_id=None) -> str:
-        return (await self._execute("apply", bot, event, code, session_id=session_id))[0]
+    async def apply(self, bot, event, code: str, *, session_id=None, force: bool = False) -> str:
+        return (await self._execute("apply", bot, event, code, session_id=session_id, force=force))[0]
 
     async def _authorize(self, bot, event, permission: str):
         try:
@@ -501,7 +501,8 @@ class EditorSessionManager:
                     + data["url"] + ("\n实时模式：请等待当前聊天的验证码提示。确认这是你打开的页面后，使用 /lp trusteditor xxxx-xxxx。连接后在网页保存，结果回显于当前聊天。"
                                      if session.realtime else "\n完成编辑后使用 /lp applyedits <code>。仅支持现有用户和权限组，范围不能改。"))
 
-    async def _apply(self, bot, event, code: str, *, session_id: str | None = None) -> str:
+    async def _apply(self, bot, event, code: str, *, session_id: str | None = None,
+                     force: bool = False) -> str:
         binding = await self._authorize(bot, event, "luckperms.applyedits")
         if binding is None:
             result = _execution.get().result
@@ -531,10 +532,18 @@ class EditorSessionManager:
             if session.state == "applying":
                 return _finish("当前会话正在应用。请等这次结果返回后再操作。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_applying")))
             if session.state != "ready":
-                if session.result is not None:
+                # --force covers exactly one gap: this side closed the session on a
+                # browser event while the bridge still holds it ready, and no apply
+                # was ever attempted. Uncertain or already successful writes stay
+                # closed; replaying those is what the terminal states exist for.
+                if force and session.state == "failed" and session.result is None:
+                    session.state = "ready"
+                elif session.result is not None:
                     return _finish("这个会话已经结束。请查询官方状态，然后重新打开编辑器。", session.result)
-                return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
-            if session.expires_at <= time.time():
+                else:
+                    return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
+            if session.expires_at <= time.time() and not force:
+                # With --force the bridge owns the authoritative expiry decision.
                 session.state = "failed"
                 return _finish("编辑会话已过期，请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_expired")))
             session.state = "applying"

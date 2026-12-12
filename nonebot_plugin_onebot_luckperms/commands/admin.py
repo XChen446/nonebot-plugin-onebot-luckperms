@@ -171,7 +171,8 @@ HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里�
 
 编辑器（需要官方 Java 编辑扩展）
   /lp editor | /lp user <用户> editor | /lp group <组名> editor
-  /lp applyedits <应用码> | /lp trusteditor <确认码>
+  /lp applyedits <应用码> [--force] | /lp trusteditor <确认码>
+  --force 只放行「会话被关闭但从未应用过」的情况；结果不确定或已应用成功的会话仍拒绝。
 
 用户标识
   可以是裸平台 ID（默认 onebot_v11）、platform:<平台>:<id> 或 uuid:<UUID>。
@@ -378,8 +379,12 @@ async def _dispatch(bot, event, matcher, parts):
             _need(args, 1, 'trusteditor <信任确认码>', 1)
             await handle_trust(bot, event, matcher, manager, args[0])
         else:
-            _need(args, 1, 'applyedits <应用码>', 1)
-            await handle_apply(bot, event, matcher, manager, args[0])
+            tail = list(args)
+            force = bool(tail) and tail[-1].lower() in {"--force", "-f"}
+            if force:
+                tail.pop()
+            _need(tail, 1, 'applyedits <应用码> [--force]', 1)
+            await handle_apply(bot, event, matcher, manager, tail[0], force=force)
         return
     if cmd in {"rename", "clone", "bootstrap"}:
         await matcher.send("这个操作需要单独部署处理：官方 REST 没有对应的安全契约。用 /lp help 查看可用命令。")

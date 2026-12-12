@@ -12,6 +12,7 @@ from nonebot_plugin_onebot_luckperms.backend.models import ContextSet, QueryOpti
 from nonebot_plugin_onebot_luckperms.commands.editor import handle_apply, handle_editor
 from nonebot_plugin_onebot_luckperms.editor import sessions
 from nonebot_plugin_onebot_luckperms.editor.bridge import BridgeHTTPError
+from nonebot_plugin_onebot_luckperms.faults import OperationResult
 
 
 @pytest.fixture
@@ -503,5 +504,32 @@ async def test_manual_partial_never_reopened_by_queued_followup(harness):
         await asyncio.wait_for(next(iter(manager._listeners.values())), 1)
         bridge.events.assert_not_awaited()
         assert manager._sessions['abc123'].result.outcome == 'partial'
+    finally:
+        await manager.close()
+
+
+async def test_force_reopens_only_a_closed_session_that_never_applied(harness):
+    manager, bridge, gate, contexts, bot, event = harness
+    await opened(harness)
+    try:
+        session = manager._sessions['abc123']
+        # A browser close marks the session failed before any apply was attempted;
+        # the bridge may still hold it ready, so --force hands it over once.
+        session.state, session.result = 'failed', None
+        await manager.apply(bot, event, 'Code', force=True)
+        assert bridge.apply.await_count == 1
+
+        # Uncertain or already successful writes are never reopened.
+        for state, result in (('unknown', None), ('completed', OperationResult('completed', True))):
+            bridge.apply.reset_mock()
+            session.state, session.result = state, result
+            await manager.apply(bot, event, 'Code', force=True)
+            assert bridge.apply.await_count == 0, state
+
+        # Without --force the same closed session stays closed.
+        session.state, session.result = 'failed', None
+        await manager.apply(bot, event, 'Code')
+        assert bridge.apply.await_count == 0
+        assert reason(manager) == 'session_terminal'
     finally:
         await manager.close()
