@@ -171,8 +171,7 @@ HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里�
 
 编辑器（需要官方 Java 编辑扩展）
   /lp editor | /lp user <用户> editor | /lp group <组名> editor
-  /lp applyedits <应用码> [--force] | /lp trusteditor <确认码>
-  --force 只放行「会话被关闭但从未应用过」的情况；结果不确定或已应用成功的会话仍拒绝。
+  /lp applyedits <应用码> | /lp trusteditor <确认码>
 
 用户标识
   可以是裸平台 ID（默认 onebot_v11）、platform:<平台>:<id> 或 uuid:<UUID>。
