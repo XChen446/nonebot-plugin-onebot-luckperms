@@ -205,8 +205,12 @@ def _need(args, minimum, usage, maximum=None):
 def _name(value):
     if _reserved_group(value):
         return ENV_SUPERUSERS_GROUP
-    if not re.fullmatch(r"[a-z0-9]{1,36}", value):
-        raise CommandUsageError("聊天命令组/track名称须为1至36位小写英文字母或数字")
+    # Same rule the backend accepts. Official group names may contain underscores
+    # (this plugin's own reserved group does), so rejecting them here would block
+    # holders LuckPerms already stores.
+    if (not value or len(value) > 36 or any(character.isspace() for character in value)
+            or value in (".", "..") or "/" in value or "\\" in value):
+        raise CommandUsageError("组/track名称须为1至36位、不含空白或斜杠")
     return value
 
 

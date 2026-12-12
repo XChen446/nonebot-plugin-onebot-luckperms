@@ -295,10 +295,14 @@ async def test_weight_rejects_java_integer_overflow_before_delete(harness):
     client.add_nodes.assert_not_awaited()
 
 
-def test_command_names_reject_overlong_targets():
+def test_command_names_match_what_the_backend_accepts():
     assert admin._name('a' * 36) == 'a' * 36
-    with pytest.raises(admin.CommandUsageError):
-        admin._name('a' * 37)
+    # Official group names may contain underscores; the reserved group itself does,
+    # so a chat-layer rule narrower than the backend blocks real holders.
+    assert admin._name('cnkipfel_manage') == 'cnkipfel_manage'
+    for invalid in ('a' * 37, '', 'has space', 'a/b', 'a\\b', '.', '..'):
+        with pytest.raises(admin.CommandUsageError):
+            admin._name(invalid)
 
 
 def test_commands_have_no_old_semantics():
