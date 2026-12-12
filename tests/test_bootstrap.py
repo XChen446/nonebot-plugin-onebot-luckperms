@@ -20,7 +20,7 @@ def bootstrap(monkeypatch):
     set_editor_manager(None)
     set_backend(None)
     import nonebot_plugin_onebot_luckperms.bootstrap as env_bootstrap
-    monkeypatch.setattr(env_bootstrap, "rebuild_envsuperusers", AsyncMock())
+    monkeypatch.setattr(env_bootstrap, "sync_envsuperusers", AsyncMock())
     yield
     set_backend(None)
 

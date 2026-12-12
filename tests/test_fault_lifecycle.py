@@ -79,16 +79,18 @@ async def test_root_late_cleanup_error_visible_and_original_list_stable(lifecycl
 
 
 async def test_bootstrap_primary_identity_steps_and_no_replay():
-    from nonebot_plugin_onebot_luckperms.bootstrap import rebuild_envsuperusers
+    from nonebot_plugin_onebot_luckperms.bootstrap import sync_envsuperusers
     client = backend()
     primary = Hostile()
     client.add_nodes.side_effect = primary
     with pytest.raises(Hostile) as caught:
-        await rebuild_envsuperusers(client, {"42"})
+        await sync_envsuperusers(client, {"42"})
     assert caught.value is primary
     result = primary.operation_result
     assert result.fault.phase == "add" and result.fault.source == "bootstrap"
-    assert result.completed_steps == ("remove", "add")
+    # The group permission was already correct, so only the leaver step precedes
+    # the failing join write.
+    assert result.completed_steps == ("remove",)
     assert result.write_attempted and result.outcome == "unknown"
     assert client.add_nodes.await_count == 1
 

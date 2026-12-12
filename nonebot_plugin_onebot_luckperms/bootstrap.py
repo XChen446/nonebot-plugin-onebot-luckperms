@@ -1,4 +1,10 @@
-"""Rebuild the exclusively plugin-owned environment superusers group."""
+"""Keep the reserved superusers group in step with the environment list.
+
+The group carries one permission the plugin owns plus whatever other plugins have
+granted to it. This module therefore never deletes the group and never removes a
+node it did not declare: a delete-recreate cycle would silently drop those grants
+on every restart.
+"""
 from __future__ import annotations
 
 import asyncio
@@ -33,38 +39,25 @@ def configured_subjects(superusers: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted(subjects))
 
 
-async def _rebuild_envsuperusers(client: LuckPermsClient, superusers: Iterable[str], progress) -> None:
-    """Destructive reserved-group rebuild, including dangling user/group references.
+async def _sync_envsuperusers(client: LuckPermsClient, superusers: Iterable[str], progress) -> None:
+    """Converge the reserved group in place; never destroy grants owned by others.
 
-    No local grants, source tags or ledger. Any failed/unknown write aborts
-    startup. Multiple instances sharing this name must use the same list.
+    Owned here: the group's own permission, and which users inherit it. Everything
+    else in the group belongs to whoever put it there and is left untouched. Any
+    failed or unknown write aborts startup. Multiple instances sharing this name
+    must use the same SUPERUSERS list.
     """
     progress["phase"] = "validate"
-    subjects = configured_subjects(superusers)  # Validate before destructive work.
+    subjects = configured_subjects(superusers)  # Validate before any write.
     group = ENV_SUPERUSERS_GROUP
     inheritance = "group." + group
-    # Deleting a group does not reliably delete users' inheritance nodes.
-    # Query by group even if the group itself is missing after an interrupted run.
-    progress["phase"] = "read"
-    for match in await client.search_users(SearchQuery(group=group)):
-        subject = match["uniqueId"]
-        progress["phase"] = "read"
-        nodes = await client.get_nodes("user", subject)
-        old = [node for node in nodes if node.type == "inheritance" and node.key.lower() == inheritance]
-        progress["phase"] = "remove"
-        progress["write"] = True
-        await client.remove_nodes("user", subject, old)
-        progress["steps"].append("remove")
-    progress["phase"] = "verify"
-    if await client.search_users(SearchQuery(group=group)):
-        raise RuntimeError("Reserved group still has user references; aborting bootstrap")
-    # Other groups can retain the same dangling inheritance and grant every
-    # member management rights when the reserved name is recreated. Enumerate
-    # direct official nodes, without calculating inheritance locally.
+    # No other group may inherit the reserved name. The chat and editor layers
+    # refuse that edit, so an existing reference is stale or forged, and it would
+    # hand management rights to every member of that group the moment it resolves.
     progress["phase"] = "read"
     for name in await client.list_groups():
         if name.lower() == group:
-            continue  # The reserved group itself is deleted below.
+            continue  # The reserved group itself is synchronized below, not cleaned.
         progress["phase"] = "read"
         nodes = await client.get_nodes("group", name)
         old = [node for node in nodes if node.type == "inheritance" and node.key.lower() == inheritance]
@@ -77,49 +70,59 @@ async def _rebuild_envsuperusers(client: LuckPermsClient, superusers: Iterable[s
             stored = await client.get_nodes("group", name)
             if any(node.type == "inheritance" and node.key.lower() == inheritance for node in stored):
                 raise RuntimeError("Reserved group still has group references; aborting bootstrap")
+    progress["phase"] = "read"
     try:
-        progress["phase"] = "remove"
-        progress["write"] = True
-        await client.delete_group(group)
-        progress["steps"].append("remove")
+        await client.get_group(group)
     except BackendHTTPError as exc:
         if exc.status != 404:
             raise
-    progress["phase"] = "add"
-    progress["write"] = True
-    await client.create_group(group)
-    progress["steps"].append("add")
-    expected = PermissionNode(ENV_SUPERUSERS_PERMISSION)
-    progress["phase"] = "add"
-    progress["write"] = True
-    await client.add_nodes("group", group, [expected])
-    progress["steps"].append("add")
-    progress["phase"] = "verify"
-    stored = await client.get_nodes("group", group)
-    if len(stored) != 1 or stored[0].to_payload() != expected.to_payload():
-        raise RuntimeError("Reserved group permissions do not match bootstrap configuration")
-    for subject in subjects:
-        # Node endpoints load/save the official User; do not overwrite usernames
-        # with POST /user merely to initialize permission storage.
-        node = PermissionNode(inheritance)
         progress["phase"] = "add"
         progress["write"] = True
-        await client.add_nodes("user", subject, [node])
+        await client.create_group(group)
+        progress["steps"].append("add")
+    # Only the plugin's own permission is asserted; sibling nodes are not read as
+    # a whitelist, because other plugins may keep their own grants here.
+    expected = PermissionNode(ENV_SUPERUSERS_PERMISSION)
+    progress["phase"] = "read"
+    stored = await client.get_nodes("group", group)
+    if not any(node.to_payload() == expected.to_payload() for node in stored):
+        progress["phase"] = "add"
+        progress["write"] = True
+        await client.add_nodes("group", group, [expected])
         progress["steps"].append("add")
         progress["phase"] = "verify"
-        stored = await client.get_nodes("user", subject)
-        if not any(n.type == "inheritance" and n.to_payload() == node.to_payload() for n in stored):
-            raise RuntimeError("Reserved group membership was not confirmed")
+        stored = await client.get_nodes("group", group)
+        if not any(node.to_payload() == expected.to_payload() for node in stored):
+            raise RuntimeError("Reserved group permission was not applied; aborting bootstrap")
+    # Membership converges in both directions: joiners are added, leavers removed.
+    progress["phase"] = "read"
+    current = {match["uniqueId"] for match in await client.search_users(SearchQuery(group=group))}
+    for subject in sorted(current - set(subjects)):
+        progress["phase"] = "read"
+        nodes = await client.get_nodes("user", subject)
+        old = [node for node in nodes if node.type == "inheritance" and node.key.lower() == inheritance]
+        if old:
+            progress["phase"] = "remove"
+            progress["write"] = True
+            await client.remove_nodes("user", subject, old)
+            progress["steps"].append("remove")
+    for subject in sorted(set(subjects) - current):
+        # Node endpoints load/save the official User; do not overwrite usernames
+        # with POST /user merely to initialize permission storage.
+        progress["phase"] = "add"
+        progress["write"] = True
+        await client.add_nodes("user", subject, [PermissionNode(inheritance)])
+        progress["steps"].append("add")
     progress["phase"] = "verify"
     final = {match["uniqueId"] for match in await client.search_users(SearchQuery(group=group))}
     if final != set(subjects):
         raise RuntimeError("Reserved group membership differs from SUPERUSERS")
 
 
-async def rebuild_envsuperusers(client: LuckPermsClient, superusers: Iterable[str]) -> None:
+async def sync_envsuperusers(client: LuckPermsClient, superusers: Iterable[str]) -> None:
     progress = {"phase": "validate", "write": False, "steps": []}
     try:
-        await _rebuild_envsuperusers(client, superusers, progress)
+        await _sync_envsuperusers(client, superusers, progress)
     except asyncio.CancelledError:
         raise
     except Exception as error:

@@ -222,9 +222,9 @@ async def _init():
                 raise RuntimeError("Official LuckPerms backend is unhealthy")
             steps.append("health")
             phase = "initialize"
-            from .bootstrap import rebuild_envsuperusers
-            write_attempted = True  # Reserved-group rebuild is nontransactional.
-            await rebuild_envsuperusers(client, get_driver().config.superusers)
+            from .bootstrap import sync_envsuperusers
+            write_attempted = True  # Reserved-group sync is nontransactional.
+            await sync_envsuperusers(client, get_driver().config.superusers)
             steps.append("initialize")
             from .core.defaults import sync_default_nodes
             default_keys = await sync_default_nodes(client)

@@ -60,7 +60,7 @@ async def lifecycle(monkeypatch):
             raise TypeError("manager must be EditorSessionManager or None")
         sessions._manager = value
     monkeypatch.setattr(sessions, "set_editor_manager", publish_manager)
-    monkeypatch.setattr(bootstrap, "rebuild_envsuperusers", env)
+    monkeypatch.setattr(bootstrap, "sync_envsuperusers", env)
     monkeypatch.setattr(messages, "load_messages", load)
     monkeypatch.setattr(commands, "register_admin_commands", register)
     monkeypatch.setattr(identity, "get_resolver", lambda: None)

@@ -266,9 +266,9 @@ async def test_temporary_expiry_and_exact_revocation_have_no_python_stale_cache(
     await s.expect(sentinel.key, "true")
 
 
-async def test_envsuperusers_reserved_group_rebuild_revokes_removed_members(official):
+async def test_envsuperusers_reserved_group_sync_revokes_removed_members(official):
     configuration('OBLP_INTEGRATION_ALLOW_BUILTIN_RESET')
-    from nonebot_plugin_onebot_luckperms.bootstrap import ENV_SUPERUSERS_GROUP, rebuild_envsuperusers
+    from nonebot_plugin_onebot_luckperms.bootstrap import ENV_SUPERUSERS_GROUP, sync_envsuperusers
     from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user
     from tests.official.builtin import builtin_preflight, ExactBootstrapClient
     s = official
@@ -286,17 +286,17 @@ async def test_envsuperusers_reserved_group_rebuild_revokes_removed_members(offi
         s.ledger.track_user(subject)
     s.ledger.track_reserved_group(group)
     guarded = ExactBootstrapClient(s.client, set(s.ledger.users), set(s.ledger.groups), group)
-    async def rebuild(values):
-        # Recheck the exclusive DB allow-list immediately before each reset.
+    async def sync(values):
+        # Recheck the exclusive DB allow-list immediately before each sync.
         await builtin_preflight(s.client, users=s.ledger.users, groups=s.ledger.groups)
         guarded.groups = set(s.ledger.groups)
-        await rebuild_envsuperusers(guarded, values)
-    await rebuild({ids[0], 'onebot:' + ids[1]})
+        await sync_envsuperusers(guarded, values)
+    await sync({ids[0], 'onebot:' + ids[1]})
     for subject in subjects[:2]:
         await s.expect('luckperms.help', 'true', subject=subject)
     manual = PermissionNode('manual.keep')
     await s.client.add_nodes('user', subjects[0], [manual])
-    await rebuild({ids[1], ids[2]})
+    await sync({ids[1], ids[2]})
     await s.expect('luckperms.help', 'undefined', subject=subjects[0])
     await s.expect(manual.key, 'true', subject=subjects[0])
     for subject in subjects[1:]:
@@ -306,7 +306,7 @@ async def test_envsuperusers_reserved_group_rebuild_revokes_removed_members(offi
     await s.client.add_nodes('group', indirect, [PermissionNode('group.' + group)])
     await s.client.add_nodes('user', s.subject, [PermissionNode('group.' + indirect)])
     await s.expect('luckperms.help', 'true')
-    await rebuild(set())
+    await sync(set())
     await s.expect('luckperms.help', 'undefined')
     assert not any(n.key.lower() == 'group.' + group for n in await s.client.get_nodes('group', indirect))
     assert await s.client.search_users(SearchQuery(group=group)) == []

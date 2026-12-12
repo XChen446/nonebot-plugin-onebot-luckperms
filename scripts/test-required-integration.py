@@ -46,7 +46,7 @@ REST = ["tests/test_official_integration.py::" + n for n in (
     "test_wildcard_exact_deny_and_undefined",
     "test_weight_conflicts_follow_official_sibling_order_not_blanket_deny",
     "test_temporary_expiry_and_exact_revocation_have_no_python_stale_cache",
-    "test_envsuperusers_reserved_group_rebuild_revokes_removed_members",
+    "test_envsuperusers_reserved_group_sync_revokes_removed_members",
     "test_real_transport_disconnect_is_error_not_cached_allow",
     "test_declared_default_node_is_granted_in_the_default_group")]
 MANAGED = ["tests/test_managed_official_integration.py::" + n for n in (

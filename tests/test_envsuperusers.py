@@ -1,13 +1,15 @@
-"""Reserved group lifecycle tests, not a local permission evaluator."""
+"""Reserved group synchronization tests, not a local permission evaluator."""
 from unittest.mock import AsyncMock
 
 import pytest
 
 from nonebot_plugin_onebot_luckperms.bootstrap import (
-    ENV_SUPERUSERS_GROUP, configured_subjects, rebuild_envsuperusers,
+    ENV_SUPERUSERS_GROUP as GROUP, configured_subjects, sync_envsuperusers,
 )
 from nonebot_plugin_onebot_luckperms.adapter.identity import subject_for_user
-from nonebot_plugin_onebot_luckperms.backend import BackendHTTPError, ContextSet, PermissionNode
+from nonebot_plugin_onebot_luckperms.backend import BackendHTTPError, PermissionNode
+
+INHERITANCE = "group." + GROUP
 
 
 def test_multiple_accounts_and_onebot_prefix():
@@ -25,141 +27,156 @@ def test_invalid_onebot_entries(value):
 
 
 def backend():
+    """Mock used by fault tests: one leaver, then the final membership check."""
     client = AsyncMock()
     client.list_groups.return_value = []
     groupnode = PermissionNode('luckperms.*', type='permission')
-    parent = PermissionNode('group.' + ENV_SUPERUSERS_GROUP, type='inheritance')
+    parent = PermissionNode(INHERITANCE, type='inheritance')
+
     async def nodes(kind, subject):
         return [groupnode] if kind == 'group' else [parent]
+
     client.get_nodes.side_effect = nodes
-    client.search_users.side_effect = [[], [], [{'uniqueId': subject_for_user('42'), 'results': []}]]
+    client.search_users.side_effect = [[{'uniqueId': subject_for_user('41'), 'results': []}], []]
     return client
 
 
-async def test_rebuild_removes_old_reference_before_delete_then_grants_current():
-    client = backend()
-    old = PermissionNode('group.' + ENV_SUPERUSERS_GROUP, type='inheritance')
-    manual = PermissionNode('luckperms.*', type='permission')
-    client.search_users.side_effect = [
-        [{'uniqueId': subject_for_user('41'), 'results': []}], [],
-        [{'uniqueId': subject_for_user('42'), 'results': []}]]
-    async def nodes(kind, subject):
-        if kind == 'group':
-            return [manual]
-        return [old, manual]
-    client.get_nodes.side_effect = nodes
-    await rebuild_envsuperusers(client, {'42'})
-    client.remove_nodes.assert_awaited_once_with('user', subject_for_user('41'), [old])
-    client.delete_group.assert_awaited_once_with(ENV_SUPERUSERS_GROUP)
-    client.create_group.assert_awaited_once_with(ENV_SUPERUSERS_GROUP)
-    assert client.add_nodes.await_args_list[-1].args == (
-        'user', subject_for_user('42'), [PermissionNode('group.' + ENV_SUPERUSERS_GROUP)])
-    calls = [c[0] for c in client.mock_calls]
-    assert calls.index('remove_nodes') < calls.index('delete_group') < calls.index('create_group')
+class FakeBackend:
+    """Stateful official REST model. Deliberately has no delete_group: the group
+    must survive every sync, so an attempt to delete it fails loudly."""
+
+    def __init__(self, groups, holders):
+        self.groups = list(groups)
+        self.holders = {(kind, subject): list(nodes) for (kind, subject), nodes in holders.items()}
+        self.calls = []
+
+    async def list_groups(self):
+        self.calls.append('list_groups')
+        return list(self.groups)
+
+    async def get_group(self, name):
+        self.calls.append('get_group')
+        if name not in self.groups:
+            raise BackendHTTPError(404)
+        return {'name': name}
+
+    async def create_group(self, name):
+        self.calls.append('create_group')
+        self.groups.append(name)
+        return {'name': name}
+
+    async def get_nodes(self, kind, subject):
+        return list(self.holders.get((kind, subject), []))
+
+    async def add_nodes(self, kind, subject, nodes, *args, **kwargs):
+        self.calls.append('add_nodes')
+        holder = self.holders.setdefault((kind, subject), [])
+        for node in nodes:
+            # Official REST infers the node type from the key when none is supplied;
+            # without that, a group.<name> write would not read back as inheritance.
+            stored = node if node.type is not None else PermissionNode(
+                node.key, node.value, node.expiry, node.contexts,
+                'inheritance' if node.key.lower().startswith('group.') else 'permission')
+            if stored.to_payload() not in [existing.to_payload() for existing in holder]:
+                holder.append(stored)
+        return list(nodes)
+
+    async def remove_nodes(self, kind, subject, nodes):
+        self.calls.append('remove_nodes')
+        drop = [node.to_payload() for node in nodes]
+        holder = self.holders.get((kind, subject), [])
+        self.holders[(kind, subject)] = [node for node in holder if node.to_payload() not in drop]
+
+    async def search_users(self, query):
+        assert query.group == GROUP
+        return [{'uniqueId': subject, 'results': []}
+                for (kind, subject), nodes in sorted(self.holders.items())
+                if kind == 'user' and any(node.type == 'inheritance' and node.key.lower() == INHERITANCE
+                                          for node in nodes)]
+
+    def group_keys(self, name=GROUP):
+        return [node.key for node in self.holders.get(('group', name), [])]
 
 
-async def test_empty_list_still_rebuilds_but_does_not_grant_users():
-    client = backend()
-    client.search_users.side_effect = [[], [], []]
-    await rebuild_envsuperusers(client, set())
-    assert client.add_nodes.await_count == 1
-    assert client.add_nodes.await_args.args[0] == 'group'
+async def test_sync_adds_own_permission_and_joiner():
+    client = FakeBackend([GROUP], {('group', GROUP): []})
+    await sync_envsuperusers(client, {'42'})
+    assert client.group_keys() == ['luckperms.*']
+    assert INHERITANCE in [node.key for node in client.holders[('user', subject_for_user('42'))]]
+    assert 'create_group' not in client.calls
 
 
-async def test_absent_group_is_rebuilt():
-    client = backend()
-    client.delete_group.side_effect = BackendHTTPError(404)
-    await rebuild_envsuperusers(client, {'42'})
-    client.create_group.assert_awaited_once()
+async def test_foreign_nodes_in_the_reserved_group_survive_repeated_syncs():
+    """The whole point of not deleting the group: other plugins keep their grants."""
+    foreign = PermissionNode('other.plugin.grant')
+    client = FakeBackend([GROUP], {('group', GROUP): [foreign]})
+    await sync_envsuperusers(client, {'42'})
+    await sync_envsuperusers(client, {'43'})
+    assert sorted(client.group_keys()) == ['luckperms.*', 'other.plugin.grant']
 
 
-async def test_invalid_configuration_is_rejected_before_any_backend_mutation():
-    client = backend()
+async def test_existing_permission_is_not_rewritten():
+    client = FakeBackend([GROUP], {('group', GROUP): [PermissionNode('luckperms.*')]})
+    await sync_envsuperusers(client, {'42'})
+    # Only the membership write happens; the group permission is already correct.
+    assert client.calls.count('add_nodes') == 1
+
+
+async def test_absent_group_is_created():
+    client = FakeBackend([], {})
+    await sync_envsuperusers(client, {'42'})
+    assert client.groups == [GROUP]
+    assert client.group_keys() == ['luckperms.*']
+
+
+async def test_leaver_loses_membership_but_keeps_its_other_nodes():
+    leaver, keeper = subject_for_user('41'), subject_for_user('42')
+    manual = PermissionNode('manual.keep')
+    client = FakeBackend([GROUP], {
+        ('group', GROUP): [PermissionNode('luckperms.*')],
+        ('user', leaver): [PermissionNode(INHERITANCE, type='inheritance'), manual],
+        ('user', keeper): [PermissionNode(INHERITANCE, type='inheritance')],
+    })
+    await sync_envsuperusers(client, {'42'})
+    assert client.holders[('user', leaver)] == [manual]
+    assert INHERITANCE in [node.key for node in client.holders[('user', keeper)]]
+
+
+async def test_invalid_configuration_writes_nothing():
+    client = FakeBackend([GROUP], {('group', GROUP): []})
     with pytest.raises(ValueError):
-        await rebuild_envsuperusers(client, {'onebot:not-a-qq'})
-    assert not client.mock_calls
+        await sync_envsuperusers(client, {'onebot:not-a-qq'})
+    assert client.calls == []
 
 
-async def test_failed_reference_removal_aborts_before_group_recreation():
-    client = backend()
-    client.search_users.side_effect = [[{'uniqueId': subject_for_user('41'), 'results': []}]]
-    client.remove_nodes.side_effect = BackendHTTPError(500)
-    with pytest.raises(BackendHTTPError):
-        await rebuild_envsuperusers(client, {'42'})
-    client.delete_group.assert_not_awaited()
-    client.create_group.assert_not_awaited()
+async def test_foreign_group_inheritance_is_removed_and_kept_nodes_survive():
+    parent = PermissionNode(INHERITANCE, type='inheritance')
+    keep = PermissionNode('manual.keep')
+    client = FakeBackend(['admin', GROUP], {
+        ('group', 'admin'): [parent, keep],
+        ('group', GROUP): [PermissionNode('luckperms.*')],
+    })
+    await sync_envsuperusers(client, {'42'})
+    assert client.holders[('group', 'admin')] == [keep]
 
 
-async def test_group_delete_failure_is_not_treated_as_missing():
-    client = backend()
-    client.delete_group.side_effect = BackendHTTPError(403)
-    with pytest.raises(BackendHTTPError):
-        await rebuild_envsuperusers(client, {'42'})
-    client.create_group.assert_not_awaited()
-
-
-@pytest.mark.parametrize('reserved_exists', [False, True])
-async def test_rebuild_removes_indirect_group_references_exactly(reserved_exists):
-    client = backend()
-    group = ENV_SUPERUSERS_GROUP
-    old_user = subject_for_user('41')
-    current_user = subject_for_user('42')
-    parent = PermissionNode('group.' + group, type='inheritance')
-    contextual = PermissionNode('GROUP.' + group.upper(), value=False, expiry=123456,
-                               contexts=ContextSet.from_dict({'server': 'a'}), type='inheritance')
-    keep = PermissionNode('manual.keep', type='permission')
-    # Even a special-looking non-inheritance node must not be selected.
-    other_type = PermissionNode('group.' + group, type='permission')
-    state = {
-        ('user', old_user): [parent, keep],
-        ('user', current_user): [parent],
-        ('group', 'admin'): [parent, contextual, keep, other_type],
-        ('group', group): [PermissionNode('luckperms.*', type='permission')],
-    }
-    client.list_groups.return_value = ['admin', *([group] if reserved_exists else [])]
-    client.search_users.side_effect = [[{'uniqueId': old_user, 'results': []}], [],
-                                      [{'uniqueId': current_user, 'results': []}]]
-    async def get_nodes(kind, subject):
-        return list(state[(kind, subject)])
-    async def remove_nodes(kind, subject, selected):
-        state[(kind, subject)] = [n for n in state[(kind, subject)] if n not in selected]
-    client.get_nodes.side_effect = get_nodes
-    client.remove_nodes.side_effect = remove_nodes
-    if not reserved_exists:
-        client.delete_group.side_effect = BackendHTTPError(404)
-    await rebuild_envsuperusers(client, {'42'})
-    assert state[('user', old_user)] == [keep]
-    assert state[('group', 'admin')] == [keep, other_type]
-    assert client.remove_nodes.await_args_list[1].args == ('group', 'admin', [parent, contextual])
-    assert client.remove_nodes.await_args_list[1].args[2][1] is contextual
-    assert client.add_nodes.await_args_list[-1].args == ('user', current_user, [PermissionNode('group.' + group)])
-    calls = [c[0] for c in client.mock_calls]
-    assert max(i for i, call in enumerate(calls) if call == 'remove_nodes') < calls.index('delete_group')
-
-
-@pytest.mark.parametrize('operation', ['list_groups', 'get_nodes', 'remove_nodes'])
-async def test_group_reference_cleanup_errors_abort_rebuild(operation):
-    client = backend()
-    parent = PermissionNode('group.' + ENV_SUPERUSERS_GROUP, type='inheritance')
-    client.list_groups.return_value = ['admin']
-    client.get_nodes.side_effect = None
-    client.get_nodes.return_value = [parent]
-    getattr(client, operation).side_effect = BackendHTTPError(500)
-    with pytest.raises(BackendHTTPError):
-        await rebuild_envsuperusers(client, {'42'})
-    client.delete_group.assert_not_awaited()
-    client.create_group.assert_not_awaited()
-    client.add_nodes.assert_not_awaited()
-
-
-async def test_group_reference_not_removed_aborts_rebuild():
-    client = backend()
-    parent = PermissionNode('group.' + ENV_SUPERUSERS_GROUP, type='inheritance')
-    client.list_groups.return_value = ['admin']
-    client.get_nodes.side_effect = None
-    client.get_nodes.return_value = [parent]
+async def test_foreign_reference_that_survives_removal_aborts():
+    parent = PermissionNode(INHERITANCE, type='inheritance')
+    client = FakeBackend(['admin', GROUP], {
+        ('group', 'admin'): [parent],
+        ('group', GROUP): [PermissionNode('luckperms.*')],
+    })
+    client.remove_nodes = AsyncMock()  # Removal silently does nothing.
     with pytest.raises(RuntimeError, match='group references'):
-        await rebuild_envsuperusers(client, {'42'})
-    client.remove_nodes.assert_awaited_once_with('group', 'admin', [parent])
-    client.delete_group.assert_not_awaited()
-    client.create_group.assert_not_awaited()
+        await sync_envsuperusers(client, {'42'})
+
+
+@pytest.mark.parametrize('failure', ['list_groups', 'get_nodes', 'remove_nodes', 'add_nodes'])
+async def test_backend_errors_abort_without_claiming_success(failure):
+    client = FakeBackend(['admin', GROUP], {
+        ('group', 'admin'): [PermissionNode(INHERITANCE, type='inheritance')],
+        ('group', GROUP): [PermissionNode('luckperms.*')],
+    })
+    setattr(client, failure, AsyncMock(side_effect=BackendHTTPError(500)))
+    with pytest.raises(BackendHTTPError):
+        await sync_envsuperusers(client, {'42'})
