@@ -67,6 +67,14 @@ def _finish(text: str, result: OperationResult) -> str:
     return text
 
 
+def _drift_notice(data) -> str:
+    """Advisory only: name the holders that moved since the session opened."""
+    names = data.get("warnings") if isinstance(data, dict) else None
+    if not names:
+        return ""
+    return "\n注意：会话打开后这些主体被改动过，本次应用已覆盖对方修改：" + "、".join(names)
+
+
 def _failure(error: Exception, phase: str) -> OperationResult:
     result = getattr(error, "result", None)
     if isinstance(result, OperationResult):
@@ -585,9 +593,11 @@ class EditorSessionManager:
                                    or (msg(format_fault(result.fault, result)) if result.fault else msg('editor_rejected')), result)
                 if data.get("followupFailed") or any(f.phase == "followup" for f in result.secondary):
                     return _finish("变更已应用，但后续会话创建失败。请查询官方状态，然后重新打开编辑器。", result)
+                # Concurrency is reported, never refused: say which holders moved.
+                drift = _drift_notice(data)
                 if status == "no_changes":
-                    return _finish("没有需要应用的变更，会话已完成。", result)
-                return _finish(msg('editor_applied'), result)
+                    return _finish("没有需要应用的变更，会话已完成。" + drift, result)
+                return _finish(msg('editor_applied') + drift, result)
         except asyncio.CancelledError:
             if _execution.get().result.outcome == "not_started" and session.state == "applying":
                 session.state = "ready"

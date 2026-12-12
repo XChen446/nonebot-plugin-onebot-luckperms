@@ -379,6 +379,15 @@ def _wire_fault(value: object, *, route: str, status: int | None = None,
                  retry_after=retry_after)
 
 
+def _warnings_invalid(data: dict) -> bool:
+    """Concurrency notices are advisory text only; they never carry decisions."""
+    if "warnings" not in data:
+        return False
+    value = data["warnings"]
+    return (not isinstance(value, list) or len(value) > 16
+            or any(type(item) is not str or not 0 < len(item) <= 128 for item in value))
+
+
 def _secondary(value: object, route: str, *, followup: bool = False) -> tuple[Fault, ...]:
     if not isinstance(value, list) or len(value) > 8:
         raise ValueError
@@ -734,7 +743,8 @@ class EditorBridgeClient:
         payload.update(sessionId=session_id, nonce=nonce)
         data = await self._request("POST", "/v1/editor/trust", payload)
         try:
-            if (set(data) - {"sessionId", "status", "outcome", "writeAttempted", "fault", "secondary"}
+            if (set(data) - {"sessionId", "status", "outcome", "writeAttempted", "fault", "secondary", "warnings"}
+                    or _warnings_invalid(data)
                     or data.get("sessionId") != session_id or type(data.get("status")) is not str
                     or data["status"] not in {"trusted", "rejected", "partial", "unknown"}
                     or (data["status"] in {"partial", "unknown"} and "outcome" not in data)):
@@ -775,7 +785,8 @@ class EditorBridgeClient:
                         or not _CODE.fullmatch(data["sessionId"])
                         or data["sessionId"] != session_id):
                 raise ValueError
-            if (set(data) - {"sessionId", "status", "changes", "retryable", "newSessionId", "expiresAt", "followupFailed", "outcome", "writeAttempted", "fault", "secondary"}
+            if (set(data) - {"sessionId", "status", "changes", "retryable", "newSessionId", "expiresAt", "followupFailed", "outcome", "writeAttempted", "fault", "secondary", "warnings"}
+                    or _warnings_invalid(data)
                     or type(data.get("status")) is not str
                     or data["status"] not in ("applied", "no_changes", "partial", "unknown")
                     or ("changes" in data and (type(data["changes"]) is not int or not 0 <= data["changes"] <= 2147483647))
