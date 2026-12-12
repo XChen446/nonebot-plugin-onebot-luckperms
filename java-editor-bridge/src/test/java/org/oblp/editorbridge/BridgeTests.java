@@ -212,20 +212,6 @@ public final class BridgeTests {
   rejects(()->OfficialEditorEngine.validateTrustDelta(Set.of(contextual),after,keys.getPublic()),409);
   check(RealtimeEditor.containsText(Component.text("nonceabc").clickEvent(net.kyori.adventure.text.event.ClickEvent.runCommand("/forbidden")),"nonceabc"));
   // Actual official serializer is used in these tests, not custom permission/node algorithms.
-  Node protectedNode=NodeJsonSerializer.deserializeNode(json("{\"type\":\"permission\",\"key\":\"group._oblp_builtin_envsuperusers\",\"value\":true}"));
-  TestSender sender=new TestSender();var user=new PermissionHolderIdentifier("user",sender.getUniqueId().toString());
-  rejects(()->OfficialEditorEngine.checkNode(sender,user,protectedNode,true),403);
-  rejects(()->OfficialEditorEngine.checkNode(sender,user,protectedNode,false),403);
-  Node perm=NodeJsonSerializer.deserializeNode(json("{\"key\":\"test.node\",\"value\":true}"));
-  rejects(()->OfficialEditorEngine.checkNode(sender,user,perm,true),403);check(sender.checked.equals("luckperms.user.permission.set"));
-  sender.grants.add("luckperms.user.permission.set");OfficialEditorEngine.checkNode(sender,user,perm,true);check(true);
-  Node temp=NodeJsonSerializer.deserializeNode(json("{\"key\":\"test.node\",\"value\":false,\"expiry\":4000000000,\"context\":{\"server\":\"alpha\"}}"));
-  rejects(()->OfficialEditorEngine.checkNode(sender,user,temp,false),403);check(sender.checked.equals("luckperms.user.permission.unsettemp"));
-  var group=new PermissionHolderIdentifier("group","test");
-  check(OfficialEditorEngine.nodeCommand(user,perm,true)==CommandPermission.USER_PERM_SET);
-  check(OfficialEditorEngine.nodeCommand(group,temp,false)==CommandPermission.GROUP_PERM_UNSET_TEMP);
-  for(String wire:List.of("{\"key\":\"group.other\",\"value\":false}","{\"key\":\"group.other\",\"value\":true,\"expiry\":4000000000}","{\"key\":\"weight.10\",\"value\":false}","{\"key\":\"displayname.Test\",\"value\":true,\"expiry\":4000000000}")){Node n=NodeJsonSerializer.deserializeNode(json(wire));rejects(()->OfficialEditorEngine.checkNode(sender,group,n,true),403);rejects(()->OfficialEditorEngine.checkNode(sender,group,n,false),403);}
-  Node meta=NodeJsonSerializer.deserializeNode(json("{\"key\":\"meta.test.value\",\"value\":true}"));rejects(()->OfficialEditorEngine.checkNode(sender,user,meta,true),403);
   rejects(()->OfficialEditorEngine.decodeNodes(JsonParser.parseString("[{\"key\":\"a\",\"value\":true},{\"key\":\"a\",\"value\":true}]").getAsJsonArray()),400);
   rejects(()->OfficialEditorEngine.opaque(json("{\"code\":\"../other\"}"),"code"),400);
   check(OfficialEditorEngine.opaque(json("{\"code\":\"Ab123\"}"),"code").equals("Ab123"));

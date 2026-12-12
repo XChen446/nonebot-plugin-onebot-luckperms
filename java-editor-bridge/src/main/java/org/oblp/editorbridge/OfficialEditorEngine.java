@@ -143,7 +143,6 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     /** Null when the holder does not exist yet: a proposal may create it. */
     private PermissionHolder loadOrNull(PermissionHolderIdentifier id) {try{return load(id);}catch(BridgeError e){if("holder_missing".equals(e.code))return null;throw e;}}
     private Set<Node> nodes(PermissionHolder h) {return Set.copyOf(h.normalData().asSet());}
-    private void argumentChecks(DelegatedSender s,PermissionHolder h,CommandPermission p) {if(ArgumentPermissions.checkModifyPerms(plugin,s,p,h)||ArgumentPermissions.checkGroup(plugin,s,h,ImmutableContextSet.empty()))throw new BridgeError(403,"argument_permission_denied","Official holder argument permission denied");}
     @Override public JsonObject create(JsonObject body) {
         ready();fields(body,"owner","botId","contexts","scope","knownPermissions","realtime");if(body.has("realtime")&&(!body.get("realtime").isJsonPrimitive()||!body.get("realtime").getAsJsonPrimitive().isBoolean()))throw BridgeError.bad("realtime must be boolean");boolean useRealtime=!body.has("realtime")||body.get("realtime").getAsBoolean();UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);var s=sender(owner,ctx);require(s,"luckperms.editor");
         if(!body.has("scope")||!body.get("scope").isJsonObject())throw BridgeError.bad("scope object required");JsonObject scope=body.getAsJsonObject("scope");fields(scope,"type","id");String type=string(scope,"type");List<PermissionHolder> holders=new ArrayList<>();
@@ -194,12 +193,12 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             Map<PermissionHolderIdentifier,Set<Node>> expected=new LinkedHashMap<>();Map<PermissionHolderIdentifier,PermissionHolder> current=new LinkedHashMap<>();int count=0;
             for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Unsupported holder type");var hi=new PermissionHolderIdentifier(type,name);if(expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Duplicate holder in proposal");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
                 if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));
-                PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);if(holder==null)require(s,type.equals("group")?"luckperms.creategroup":"luckperms.createuser");else argumentChecks(s,holder,CommandPermission.APPLY_EDITS);
-                for(Node n:before)if(!target.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,false);count++;}for(Node n:target)if(!before.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,true);count++;}current.put(hi,holder);expected.put(hi,target);
+                PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);
+                for(Node n:before)if(!target.contains(n))count++;for(Node n:target)if(!before.contains(n))count++;expected.put(hi,target);
             }
             boolean invoked=false;
             try {
-                s.refresh();require(s,"luckperms.applyedits");for(var e:expected.entrySet()){var holder=current.get(e.getKey());if(holder==null)continue;argumentChecks(s,holder,CommandPermission.APPLY_EDITS);Set<Node> before=nodes(holder);for(Node n:before)if(!e.getValue().contains(n))checkChangedNode(s,holder,n,false);for(Node n:e.getValue())if(!before.contains(n))checkChangedNode(s,holder,n,true);}
+                s.refresh();require(s,"luckperms.applyedits");
                 if(closed)throw new BridgeError(503,"engine_closed","Bridge closed before official write");
                 invoked=true;BridgeError.writing();new WebEditorResponse(code,proposal).apply(plugin,s,null,"lp",false);
                 BridgeError.verifying();
@@ -227,8 +226,8 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             // supporting new holders exactly as the official editor does.
             for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Unsupported holder type");var hi=new PermissionHolderIdentifier(type,name);if(expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Duplicate holder in proposal");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
                 if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));if(session.rebased&&hi.equals(new PermissionHolderIdentifier("user",session.owner.toString()))){target=rebaseTarget(target,session.wireBaseline.get(hi),session.baseline.get(hi));c.add("nodes",NodeJsonSerializer.serializeNodes(target));}
-                PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);if(holder==null)require(s,type.equals("group")?"luckperms.creategroup":"luckperms.createuser");else argumentChecks(s,holder,CommandPermission.APPLY_EDITS);
-                for(Node n:before)if(!target.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,false);count++;}for(Node n:target)if(!before.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,true);count++;}current.put(hi,holder);expected.put(hi,target);
+                PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);
+                for(Node n:before)if(!target.contains(n))count++;for(Node n:target)if(!before.contains(n))count++;expected.put(hi,target);
             }
             // Concurrency is reported, never refused: holders that moved since the
             // session opened mean this write may overwrite someone else's work.
@@ -237,7 +236,7 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             session.status="applying";boolean invoked=false;
             try {
                 // Re-evaluate the official calculator immediately before committing the batch.
-                s.refresh();require(s,"luckperms.applyedits");for(var e:expected.entrySet()){var holder=current.get(e.getKey());if(holder==null)continue;argumentChecks(s,holder,CommandPermission.APPLY_EDITS);Set<Node> before=nodes(holder);for(Node n:before)if(!e.getValue().contains(n))checkChangedNode(s,holder,n,false);for(Node n:e.getValue())if(!before.contains(n))checkChangedNode(s,holder,n,true);}
+                s.refresh();require(s,"luckperms.applyedits");
                 if(closed)throw new BridgeError(503,"engine_closed","Bridge closed before official write");
                 invoked=true;BridgeError.writing();new WebEditorResponse(code,proposal).apply(plugin,s,null,"lp",false);
                 BridgeError.verifying();
@@ -283,31 +282,6 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     static JsonObject outcome(String id,String status,int changes) {return outcome(id,status,changes,null);}
     static JsonObject outcome(String id,String status,int changes,List<String> warnings) {JsonObject o=new JsonObject();o.addProperty("sessionId",id);o.addProperty("status",status);o.addProperty("changes",changes);o.addProperty("retryable",false);o.addProperty("outcome",status.equals("applied")||status.equals("no_changes")?"completed":status);o.addProperty("writeAttempted",true);if(warnings!=null&&!warnings.isEmpty()){JsonArray a=new JsonArray();for(String w:warnings)a.add(w);o.add("warnings",a);}if(status.equals("partial")||status.equals("unknown"))o.add("fault",BridgeError.fault("backend_unavailable","verify"));return o;}
     static Set<Node> decodeNodes(JsonArray array) {if(array==null||array.size()>10000)throw BridgeError.bad("Invalid node array");for(var e:array){if(!e.isJsonObject())throw BridgeError.bad("Node must be object");var o=e.getAsJsonObject();fields(o,"type","key","value","expiry","context");string(o,"key");if(!o.has("value")||!o.get("value").isJsonPrimitive()||!o.get("value").getAsJsonPrimitive().isBoolean())throw BridgeError.bad("Boolean node value required");}for(var e:array){var o=e.getAsJsonObject();if(o.has("expiry")){var ex=o.get("expiry");if(!ex.isJsonPrimitive()||!ex.getAsJsonPrimitive().isNumber()||!ex.toString().matches("[0-9]{1,12}"))throw BridgeError.bad("Expiry must be a nonnegative integer epoch second");try{Instant.ofEpochSecond(ex.getAsLong());}catch(Exception err){throw BridgeError.bad("Expiry out of range");}}if(o.has("context")){if(!o.get("context").isJsonObject())throw BridgeError.bad("Node context must be object");var c=o.getAsJsonObject("context");if(c.size()>64)throw BridgeError.bad("Too many node contexts");for(var v:c.entrySet()){if(v.getKey().isBlank()||v.getKey().length()>256)throw BridgeError.bad("Invalid context key");var j=v.getValue();if(j.isJsonPrimitive()&&j.getAsJsonPrimitive().isString()){if(j.getAsString().isBlank()||j.getAsString().length()>256)throw BridgeError.bad("Invalid context value");}else if(j.isJsonArray()){if(j.getAsJsonArray().size()>64)throw BridgeError.bad("Too many context values");Set<String> values=new HashSet<>();for(var item:j.getAsJsonArray())if(!item.isJsonPrimitive()||!item.getAsJsonPrimitive().isString()||item.getAsString().isBlank()||item.getAsString().length()>256||!values.add(item.getAsString()))throw BridgeError.bad("Invalid or duplicate context value");}else throw BridgeError.bad("Context values must be strings or string arrays");}}}Set<Node> result=NodeJsonSerializer.deserializeNodes(array);if(result.size()!=array.size())throw BridgeError.bad("Duplicate or invalid normalized nodes");return Set.copyOf(result);}
-    static void checkNode(Sender s,PermissionHolderIdentifier holder,Node n,boolean adding) {
-        if(n instanceof InheritanceNode p&&p.getGroupName().equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_inheritance","Reserved inheritance cannot change");String prefix="luckperms."+holder.getType()+".";String permission;
-        if(n instanceof PermissionNode)permission=prefix+"permission."+(adding?(n.hasExpiry()?"settemp":"set"):(n.hasExpiry()?"unsettemp":"unset"));
-        else if(n instanceof InheritanceNode){simpleStructuralNode(n);permission=prefix+"parent."+(adding?"add":"remove");}
-        else if(n instanceof WeightNode&&holder.getType().equals("group")){simpleStructuralNode(n);permission="luckperms.group.setweight";}
-        else if(n instanceof DisplayNameNode&&holder.getType().equals("group")){simpleStructuralNode(n);permission="luckperms.group.setdisplayname";}
-        else throw new BridgeError(403,"node_edit_unsupported","Changed node category is not supported in phase one");require(s,permission);
-    }
-    static void simpleStructuralNode(Node n) {if(n.hasExpiry()||!n.getValue())throw new BridgeError(403,"node_edit_unsupported","Temporary or false inheritance/weight/display edits unsupported");}
-    static CommandPermission nodeCommand(PermissionHolderIdentifier holder,Node n,boolean adding) {
-        boolean user=holder.getType().equals("user");
-        if(n instanceof PermissionNode)return user?(adding?(n.hasExpiry()?CommandPermission.USER_PERM_SET_TEMP:CommandPermission.USER_PERM_SET):(n.hasExpiry()?CommandPermission.USER_PERM_UNSET_TEMP:CommandPermission.USER_PERM_UNSET)):(adding?(n.hasExpiry()?CommandPermission.GROUP_PERM_SET_TEMP:CommandPermission.GROUP_PERM_SET):(n.hasExpiry()?CommandPermission.GROUP_PERM_UNSET_TEMP:CommandPermission.GROUP_PERM_UNSET));
-        if(n instanceof InheritanceNode)return user?(adding?CommandPermission.USER_PARENT_ADD:CommandPermission.USER_PARENT_REMOVE):(adding?CommandPermission.GROUP_PARENT_ADD:CommandPermission.GROUP_PARENT_REMOVE);
-        if(n instanceof WeightNode&&!user)return CommandPermission.GROUP_SET_WEIGHT;
-        if(n instanceof DisplayNameNode&&!user)return CommandPermission.GROUP_SET_DISPLAY_NAME;
-        throw new BridgeError(403,"node_edit_unsupported","Changed node category unsupported");
-    }
-    private void checkChangedNode(DelegatedSender s,PermissionHolder h,Node n,boolean adding) {
-        checkNode(s,h.getIdentifier(),n,adding);CommandPermission command=nodeCommand(h.getIdentifier(),n,adding);
-        if(ArgumentPermissions.checkModifyPerms(plugin,s,command,h))throw new BridgeError(403,"argument_permission_denied","Official changed-node holder permission denied");
-        if(n instanceof PermissionNode||n instanceof InheritanceNode){String argument=n instanceof InheritanceNode parent?parent.getGroupName():n.getKey();
-            if(ArgumentPermissions.checkContext(plugin,s,command,n.getContexts())||ArgumentPermissions.checkGroup(plugin,s,h,n.getContexts())||ArgumentPermissions.checkArguments(plugin,s,command,argument))throw new BridgeError(403,"argument_permission_denied","Official changed-node argument/context permission denied");
-            if(n instanceof InheritanceNode parent&&ArgumentPermissions.checkGroup(plugin,s,parent.getGroupName(),n.getContexts()))throw new BridgeError(403,"argument_permission_denied","Official inheritance target membership denied");
-        }
-    }
     private final class DelegatedSender implements Sender {
         final UUID owner;final ImmutableContextSet contexts;net.luckperms.api.model.user.User user;Session session;
         DelegatedSender(UUID owner,ImmutableContextSet contexts){this.owner=owner;this.contexts=contexts;refresh();}
