@@ -344,7 +344,10 @@ class EditorSessionManager:
                                 elif session.result is not None and session.result.outcome == "completed":
                                     messages.append("变更已应用，会话连接已关闭。请查询官方状态确认结果。")
                                 else:
-                                    messages.append("编辑器会话已关闭，或请求被拒。请重新打开编辑器。")
+                                    # "closed" is the bridge giving up, not the operator
+                                    # closing anything, so name the side that ended it.
+                                    messages.append("编辑器连接已断开，本次编辑未应用。请重新打开编辑器。"
+                                                    if kind == "closed" else "编辑请求被拒绝。请重新打开编辑器。")
                             elif kind == "followup_failed":
                                 terminal = True
                                 if session.result is None:
@@ -549,7 +552,7 @@ class EditorSessionManager:
                 elif session.result is not None:
                     return _finish("这个会话已经结束。请查询官方状态，然后重新打开编辑器。", session.result)
                 else:
-                    return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
+                    return _finish("会话已结束，本次编辑未应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
             if session.expires_at <= time.time() and not force:
                 # With --force the bridge owns the authoritative expiry decision.
                 session.state = "failed"
@@ -560,7 +563,7 @@ class EditorSessionManager:
                 async with self._lock:
                     if (self._closed or self._current.get((owner, bot_id)) != session.session_id
                             or session.state != "applying"):
-                        return _finish("此会话已结束，不能重复应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
+                        return _finish("会话已结束，本次编辑未应用；请重新打开编辑器。", OperationResult("not_started", False, fault=Fault("unavailable", _execution.get().phase, "command", reason="session_terminal")))
                 try:
                     _execution.get().result = OperationResult("unknown", True)
                     data = await self.bridge.apply(session.session_id, code, owner, bot_id, contexts)

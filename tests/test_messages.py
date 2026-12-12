@@ -183,7 +183,10 @@ def test_bridge_http_and_classifier_are_configuration_independent():
     assert message.msg(message.format_backend_error(BackendHTTPError(403))) == '自定义后端鉴权反馈'
     assert message.format_backend_error(BridgeHTTPError(401, code='unauthorized')) == 'backend_auth_failed'
     assert message.format_backend_error(BridgeHTTPError(403)) == 'editor_rejected'
-    assert message.format_backend_error(BridgeHTTPError(403, code='permission_denied')) == 'editor_rejected'
+    # A known reason code gets its own sentence instead of a generic rejection.
+    assert message.format_backend_error(BridgeHTTPError(403, code='permission_denied')) == 'editor_apply_permission'
+    assert message.format_backend_error(BridgeHTTPError(403, code='proposal_session_mismatch')) == 'editor_code_mismatch'
+    assert message.format_backend_error(BridgeHTTPError(403, code='protected_group')) == 'editor_reserved_group'
     assert message.format_backend_error(BridgeHTTPError(403), True) == 'editor_unknown'
     assert message.format_backend_error(BridgeHTTPError(500), True) == 'editor_unknown'
 

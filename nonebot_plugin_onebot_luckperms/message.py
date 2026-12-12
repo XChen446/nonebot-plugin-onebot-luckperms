@@ -82,6 +82,17 @@ _DEFAULT_MESSAGES: Dict[str, str] = {
     "editor_unknown": "编辑应用结果未知，可能已部分或全部生效。请查询官方状态后再决定。请勿重复提交。",
     "editor_rejected": "编辑请求被拒。请检查会话、应用码、编辑范围。请联系管理员。",
     "editor_scope_expansion": "提案里同一个主体出现了两次，已拒绝。请重新打开编辑器再保存。",
+    "editor_session_terminal": "会话已被取代或上次结果未定；请重新打开编辑器。",
+    "editor_session_official_gone": "官方编辑器会话已失效或已完成；请重新打开编辑器。",
+    "editor_code_mismatch": "应用码不属于当前会话；请重新打开编辑器后重新保存。",
+    "editor_session_unknown": "编辑器服务已不认识这个会话；请重新打开编辑器。",
+    "editor_session_expired": "编辑器会话已过期；请重新打开编辑器。",
+    "editor_holder_permission": "缺少修改这些主体的权限。",
+    "editor_apply_permission": "缺少应用编辑的权限（luckperms.applyedits）。",
+    "editor_reserved_group": "保留组不能通过编辑器修改。",
+    "editor_structural_edit": "不支持的主体类型或结构删除。",
+    "editor_unsupported_node": "编辑器暂不支持修改这类节点。",
+    "editor_reserved_inheritance": "保留组的继承关系不能修改。",
     "editor_failed": "编辑器启动失败。请联系管理员。",
     "editor_apply_ok": "编辑已应用。请查询官方状态确认。",
     "editor_apply_failed": "编辑应用失败，或结果未知。请查询官方状态确认。",
@@ -249,6 +260,24 @@ def _write_yaml(p: Path, data: dict):
         )
 
 
+# One advisory sentence per bridge reason. Falling back to "check the session, the
+# code and the scope" told the operator nothing they could act on.
+_BRIDGE_REJECT_KEYS = {
+    "session_not_ready": "editor_session_terminal",
+    "official_session_unavailable": "editor_session_official_gone",
+    "proposal_session_mismatch": "editor_code_mismatch",
+    "unknown_session": "editor_session_unknown",
+    "session_expired": "editor_session_expired",
+    "argument_permission_denied": "editor_holder_permission",
+    "permission_denied": "editor_apply_permission",
+    "protected_group": "editor_reserved_group",
+    "protected_inheritance": "editor_reserved_inheritance",
+    "scope_expansion": "editor_scope_expansion",
+    "structural_edit_forbidden": "editor_structural_edit",
+    "node_edit_unsupported": "editor_unsupported_node",
+}
+
+
 def format_fault(fault: Fault, result: OperationResult | None = None) -> str:
     """Map controlled facts; result evidence outranks the failure category."""
     if not isinstance(fault, Fault) or (result is not None and not isinstance(result, OperationResult)):
@@ -265,9 +294,9 @@ def format_fault(fault: Fault, result: OperationResult | None = None) -> str:
     if fault.category == "backend_auth":
         return "backend_auth_failed"
     if fault.category == "authorization":
-        if fault.source == "bridge" and fault.code == "scope_expansion":
-            return "editor_scope_expansion"
-        return "editor_rejected" if fault.source == "bridge" else "permission_denied"
+        if fault.source == "bridge":
+            return _BRIDGE_REJECT_KEYS.get(fault.code, "editor_rejected")
+        return "permission_denied"
     if fault.category == "not_initialized":
         return "not_initialized"
     if fault.category == "arguments":
