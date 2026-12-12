@@ -30,14 +30,20 @@ class Provider:
         return self.output
 
 
-def test_registry_is_metadata_and_rejects_default_even_duplicate():
-    register_node("plugin.x", "description")
-    with pytest.raises(ValueError, match="official default group"):
-        register_node("plugin.x", default=True)
-    assert NodeRegistry.get_default("plugin.x") is False
+def test_registry_declares_defaults_without_authorizing():
+    register_node("plugin.x", "description", default=True)
+    assert NodeRegistry.get_default("plugin.x") is True
+    assert [info["key"] for info in NodeRegistry.declared_defaults()] == ["plugin.x"]
     info = NodeRegistry.get("plugin.x")
-    info["default"] = True
-    assert NodeRegistry.get("plugin.x")["default"] is False
+    info["default"] = False
+    assert NodeRegistry.get("plugin.x")["default"] is True
+
+
+def test_conflicting_default_declaration_is_rejected():
+    register_node("plugin.y", default=True)
+    with pytest.raises(ValueError, match="already registered with default=True"):
+        register_node("plugin.y", default=False)
+    assert NodeRegistry.get_default("plugin.y") is True
 
 
 @pytest.mark.parametrize("keys", [None, set(), ["tenant"], {"Role"}, {" role"}, {""}])

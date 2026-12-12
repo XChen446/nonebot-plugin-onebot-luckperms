@@ -246,8 +246,8 @@ def test_unknown_write_and_cooldown_error_remain_hard(monkeypatch, failure):
 def test_final_warning_selection_and_exit_policy(status):
     result = warning_result(status=status)
     assert gate.is_public_warning_result(result)
-    assert len(result["expected_nodes"]) == 28 and len(result["unverified"]) == 1
-    assert len(result["passed"]) == 9 and len(result["not_run"]) == 18
+    assert len(result["expected_nodes"]) == 29 and len(result["unverified"]) == 1
+    assert len(result["passed"]) == 10 and len(result["not_run"]) == 18
     assert gate.integration_exit_code(result) == 0 and gate.integration_exit_code(result, True) == 1
     assert gate.integration_exit_code({"status": "PASS"}) == 0
     assert gate.integration_exit_code({"status": "PASS"}, True) == 1
@@ -353,7 +353,7 @@ def test_early_hard_failure_also_records_actual_directory_cleanup(monkeypatch, t
     monkeypatch.setattr(gate, "phase", phase)
     result = asyncio.run(gate.execute("local", 0))
     assert result["status"] == "FAIL" and result["private_directory_cleanup"] == "PASS"
-    assert result["unverified"] == [] and len(result["not_run"]) == 8
+    assert result["unverified"] == [] and len(result["not_run"]) == 9
 
 
 @pytest.mark.parametrize("require_complete,as_error", [(False, False), (True, False), (False, True)])

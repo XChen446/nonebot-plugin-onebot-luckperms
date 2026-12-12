@@ -13,9 +13,9 @@ SPEC.loader.exec_module(gate)
 
 def test_exact_scope_and_reviewed_public_reservations():
     local, cost = gate.plan("local", 0)
-    assert sum(len(nodes) for _, nodes in local) == 9 and cost == 0
+    assert sum(len(nodes) for _, nodes in local) == 10 and cost == 0
     full, cost = gate.plan("full")
-    assert sum(len(nodes) for _, nodes in full) == 28 and cost == 38
+    assert sum(len(nodes) for _, nodes in full) == 29 and cost == 38
     assert gate.plan("editor-core")[1] == 12
     assert gate.plan("editor-safety")[1] == 21
     assert gate.plan("editor-security")[1] == 5
@@ -93,7 +93,7 @@ def test_private_cwd_is_restored_and_call_evidence_retained(monkeypatch, tmp_pat
     monkeypatch.setattr(gate, "phase", phase)
     try:
         report = asyncio.run(gate.execute("local", 0))
-        assert report["status"] == "PASS" and len(report["passed"]) == 9
+        assert report["status"] == "PASS" and len(report["passed"]) == 10
         assert Path.cwd() == previous
     finally:
         os.environ.clear()
@@ -117,7 +117,7 @@ def test_directory_cleanup_failure_preserves_passed_calls(monkeypatch, tmp_path)
     monkeypatch.setattr(tempfile.TemporaryDirectory, "cleanup", denied)
     report = asyncio.run(gate.execute("local", 0))
     assert report["status"] == "INFRA_FAILURE"
-    assert len(report["passed"]) == 9
+    assert len(report["passed"]) == 10
     assert report["private_directory_cleanup"] == "UNCONFIRMED"
     assert dict(__import__("os").environ) == previous_env
 

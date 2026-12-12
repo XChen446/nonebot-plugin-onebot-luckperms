@@ -1,10 +1,10 @@
 """Owned integration gate: hard errors fail; typed public availability is WARN.
 
 WARN is incomplete verification, never a pytest PASS. Formal release uses
---require-complete to require all 28 actual passed calls and owned cleanup.
-LOCAL_E2E is nine tests, not full-project verification.
+--require-complete to require all 29 actual passed calls and owned cleanup.
+LOCAL_E2E is ten tests, not full-project verification.
 
-FULL_EDITOR_E2E covers all 28 original tests; realtime coverage is session creation
+FULL_EDITOR_E2E covers all 29 original tests; realtime coverage is session creation
 and typed denials, NOT browser trust/signature/socket E2E. Public uploads are a
 reviewed conservative reservation (including JVM snapshots), not JVM telemetry.
 No external server attachment, production configuration, or automatic retry.
@@ -47,7 +47,8 @@ REST = ["tests/test_official_integration.py::" + n for n in (
     "test_weight_conflicts_follow_official_sibling_order_not_blanket_deny",
     "test_temporary_expiry_and_exact_revocation_have_no_python_stale_cache",
     "test_envsuperusers_reserved_group_rebuild_revokes_removed_members",
-    "test_real_transport_disconnect_is_error_not_cached_allow")]
+    "test_real_transport_disconnect_is_error_not_cached_allow",
+    "test_declared_default_node_is_granted_in_the_default_group")]
 MANAGED = ["tests/test_managed_official_integration.py::" + n for n in (
     "test_unknown_version_fails_before_download_or_java",
     "test_real_managed_root_lifecycle_permissions_and_repeated_cycles",
@@ -804,7 +805,7 @@ def main():
     parser.add_argument("--report", type=Path, default=Path("required-integration-report.json"))
     parser.add_argument("--collect-only", action="store_true")
     parser.add_argument("--require-complete", action="store_true",
-                        help="Release policy: require all 28 actual passed calls, not WARN or partial selection")
+                        help="Release policy: require all 29 actual passed calls, not WARN or partial selection")
     parser.add_argument("--bridge-build", type=Path, help="Explicit checked source bridge-build.json; never package or production loader config")
     parser.add_argument("--pytest-worker", help=argparse.SUPPRESS)
     parser.add_argument("--worker", choices=("unknown", "lifecycle", "editor"), help=argparse.SUPPRESS)

@@ -226,6 +226,11 @@ async def _init():
             write_attempted = True  # Reserved-group rebuild is nontransactional.
             await rebuild_envsuperusers(client, get_driver().config.superusers)
             steps.append("initialize")
+            from .core.defaults import sync_default_nodes
+            default_keys = await sync_default_nodes(client)
+            if default_keys:
+                # "add" is the established completed-step token for backend writes.
+                steps.append("add")
             phase = "message_load"
             await load_messages(PLUGIN_MESSAGE_FILE)
             steps.append("message_load")

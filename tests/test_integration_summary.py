@@ -12,7 +12,7 @@ spec.loader.exec_module(summary)
 
 
 def report(tmp_path, **updates):
-    nodes = [f'test{i}' for i in range(9)]
+    nodes = [f'test{i}' for i in range(10)]
     value = {'status': 'PASS', 'scope': 'LOCAL_E2E', 'passed': nodes, 'collection_only': False,
              'phases': [{'status': 'PASS', 'collected': nodes, 'passed': nodes, 'owned_cleanup': 'PASS', 'failures': []}]}
     value.update(updates)
@@ -23,7 +23,7 @@ def report(tmp_path, **updates):
 
 def test_local_complete_is_not_full_project(tmp_path):
     value = summary.summarize(report(tmp_path))
-    assert value['verified_complete'] and value['expected'] == 9
+    assert value['verified_complete'] and value['expected'] == 10
     assert value['scope'] != 'FULL_EDITOR_E2E'
 
 
@@ -32,7 +32,7 @@ def test_full_429_is_partial_not_green(tmp_path):
                   passed=[f'test{i}' for i in range(24)], phases=[{'owned_cleanup': 'PASS',
                   'passed': [f'test{i}' for i in range(24)], 'failures': [{'nodeid': 'rate_limit'}]}])
     value = summary.summarize(path)
-    assert (value['passed'], value['failed'], value['not_run_or_unconfirmed']) == (24, 1, 3)
+    assert (value['passed'], value['failed'], value['not_run_or_unconfirmed']) == (24, 1, 4)
     assert not value['verified_complete']
     assert summary.main(['--report', str(path), '--markdown', str(tmp_path / 'summary.md')]) == 1
 
@@ -111,14 +111,14 @@ def test_warn_cli_default_is_zero_but_formal_release_requires_complete(tmp_path,
     assert summary.main(argv + (['--require-complete'] if strict else [])) == expected
     text = markdown.read_text()
     assert '| warnings | unverified | not run |' in text
-    assert '| FULL_EDITOR_E2E | WARN | 28 | 9 | 0 | 1 | 1 | 18 | False |' in text
+    assert '| FULL_EDITOR_E2E | WARN | 29 | 10 | 0 | 1 | 1 | 18 | False |' in text
     assert 'warnings/unverified calls are not passed' in text
     assert 'cannot authorize formal release' in text
     assert 'test_official' not in text and gh.read_text() == '\n' + text
     assert json.loads(capsys.readouterr().out)['verified_complete'] is False
 
 
-@pytest.mark.parametrize('scope,count', [('LOCAL_E2E', 9), ('FULL_EDITOR_E2E', 28)])
+@pytest.mark.parametrize('scope,count', [('LOCAL_E2E', 10), ('FULL_EDITOR_E2E', 29)])
 def test_exact_complete_pass_preserved_but_formal_requires_full_scope(tmp_path, scope, count):
     actual = [f'test{i}' for i in range(count)]
     path = report(tmp_path, scope=scope, passed=actual, expected_nodes=actual,

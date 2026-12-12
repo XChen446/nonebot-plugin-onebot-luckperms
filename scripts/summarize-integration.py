@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 import re
 
-SCOPES = {'LOCAL_E2E': 9, 'FULL_EDITOR_E2E': 28,
+SCOPES = {'LOCAL_E2E': 10, 'FULL_EDITOR_E2E': 29,
           'EDITOR-CORE': 7, 'EDITOR-SAFETY': 11, 'EDITOR-SECURITY': 1}
 STATUSES = {'PASS', 'WARN', 'FAIL', 'INFRA_FAILURE', 'COLLECTION_VERIFIED', 'NOT_RUN'}
 WARNING_STATUSES = {'PUBLIC_RATE_LIMIT_429': {429},
@@ -230,7 +230,7 @@ def main(argv=None):
     parser.add_argument('--markdown', type=Path, required=True)
     parser.add_argument('--github-step-summary', type=Path)
     parser.add_argument('--require-complete', action='store_true',
-                        help='Require FULL_EDITOR_E2E: all 28 actual calls and cleanup passed (formal releases)')
+                        help='Require FULL_EDITOR_E2E: all 29 actual calls and cleanup passed (formal releases)')
     args = parser.parse_args(argv)
     try:
         result = summarize(args.report)

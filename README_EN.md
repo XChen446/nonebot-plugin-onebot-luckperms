@@ -133,6 +133,18 @@ demo = on_command("demo", permission=require("demo.use"))
 
 Replace `654321` with the target QQ ID.
 
+When a node should apply to everyone by default, pass `default=True`:
+
+```python
+register_node("demo.use", "Use the demonstration feature", default=True)
+```
+
+Startup writes those nodes into the official `default` group — every user inherits it automatically, which makes it the only place that can express a default grant. Three behaviours to know:
+
+- Synchronisation happens once, at startup; changing a declaration needs a restart.
+- It only adds, never removes. After dropping a declaration you delete the node in LuckPerms yourself: official nodes carry no owner field, so the plugin cannot tell its own grant from one you added by hand, and deleting would hit yours.
+- If you explicitly store that node as `false` in LuckPerms, the plugin leaves your decision alone.
+
 ### Mapping subjects and QQ IDs
 
 A subject UUID is `uuid5(namespace, [platform, account])`, so "QQ ID to UUID" needs no lookup at all:

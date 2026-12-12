@@ -52,6 +52,8 @@ from nonebot_plugin_onebot_luckperms.adapter.identity import (
     IDENTITY_META_KEYS, identity_nodes, read_identity, subject_for_user,
 )
 from nonebot_plugin_onebot_luckperms.core.holders import find_node_holders
+from nonebot_plugin_onebot_luckperms.core.defaults import sync_default_nodes
+from nonebot_plugin_onebot_luckperms.core.registry import NodeRegistry, register_node
 
 
 @dataclass
@@ -398,3 +400,41 @@ async def test_real_transport_disconnect_is_error_not_cached_allow(official):
         finally:
             await disconnected.close()
     await s.expect(node.key, "true")
+
+
+async def test_declared_default_node_is_granted_in_the_default_group(official):
+    """A default=True declaration becomes a real grant, not only metadata.
+
+    The registry records intent; sync_default_nodes mirrors it into the official
+    default group, which every user inherits automatically. The control node
+    proves the sync grants what was declared, not whatever it happens to see.
+    """
+    s = official
+    probe = "test.official.default." + uuid4().hex
+    control = "test.official.control." + uuid4().hex
+    granted, denied = PermissionNode(probe), PermissionNode(control)
+    registry = dict(NodeRegistry._nodes)
+    try:
+        register_node(probe, "default grant probe", default=True)
+        register_node(control, "non-default control", default=False)
+        assert probe in await sync_default_nodes(s.client)
+        stored = await s.client.get_nodes("group", "default")
+        assert any(node.to_payload() == granted.to_payload() for node in stored)
+        assert not any(node.key == control for node in stored)
+
+        # A user created afterwards inherits it with no individual node of its own.
+        inherit = str(uuid4())
+        s.ledger.track_user(inherit)
+        created = await s.client.create_user(inherit, "ob" + uuid4().hex[:14])
+        assert "CLEAN_INSERT" in created["outcomes"]
+        assert (await s.client.check(inherit, probe, QueryOptions())).result == "true"
+        assert (await s.client.check(inherit, control, QueryOptions())).result == "undefined"
+    finally:
+        # Restore both sides: the shared registry and the shared default group.
+        NodeRegistry._nodes.clear()
+        NodeRegistry._nodes.update(registry)
+        stored = await s.client.get_nodes("group", "default")
+        exact = [node for node in stored
+                 if node.to_payload() in (granted.to_payload(), denied.to_payload())]
+        if exact:
+            await s.client.remove_nodes("group", "default", exact)
