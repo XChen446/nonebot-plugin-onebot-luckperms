@@ -89,6 +89,7 @@ _DEFAULT_MESSAGES: Dict[str, str] = {
     "editor_session_expired": "编辑器会话已过期；请重新打开编辑器。",
     "editor_holder_permission": "缺少修改这些主体的权限。",
     "editor_apply_permission": "缺少应用编辑的权限（luckperms.applyedits）。",
+    "editor_force_permission": "缺少强制应用权限（luckperms.applyedits.force）。",
     "editor_reserved_group": "保留组不能通过编辑器修改。",
     "editor_structural_edit": "不支持的主体类型或结构删除。",
     "editor_unsupported_node": "编辑器暂不支持修改这类节点。",

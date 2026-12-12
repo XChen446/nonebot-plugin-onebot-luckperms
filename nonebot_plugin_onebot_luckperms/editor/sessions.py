@@ -518,6 +518,14 @@ class EditorSessionManager:
         if binding is None:
             result = _execution.get().result
             return msg(format_fault(result.fault)) if result.fault else msg('permission_denied')
+        if force:
+            try:
+                allowed = await permission_adapter.check_permission(bot, event, "luckperms.applyedits.force")
+            except Exception:
+                allowed = False
+            if not allowed:
+                return _finish(msg("editor_force_permission"),
+                               OperationResult("rejected", False, fault=Fault("authorization", _execution.get().phase, "command")))
         if not isinstance(code, str) or not _CODE.fullmatch(code):
             return _finish("编辑代码须为1至128位英文字母或数字；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command", reason="argument_invalid")))
         owner, bot_id, contexts = binding
