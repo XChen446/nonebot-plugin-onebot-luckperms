@@ -529,6 +529,10 @@ class EditorSessionManager:
         if not isinstance(code, str) or not _CODE.fullmatch(code):
             return _finish("编辑代码须为1至128位英文字母或数字；不要提交链接。", OperationResult("not_started", False, fault=Fault("arguments", _execution.get().phase, "command", reason="argument_invalid")))
         owner, bot_id, contexts = binding
+        if force:
+            # Escape hatch: the code is self-contained, so no local session is read
+            # at all. Everything about the session (existence, age, state) is skipped.
+            return await self._force_apply(bot, event, code, (owner, bot_id, contexts))
         async with self._lock:
             if self._closed:
                 return _finish("编辑器服务未启用。", OperationResult("not_started", False, fault=Fault("not_initialized", _execution.get().phase, "command", reason="service_unavailable")))
@@ -613,6 +617,34 @@ class EditorSessionManager:
             if _execution.get().result.outcome == "not_started" and session.state == "applying":
                 session.state = "ready"
             raise
+
+    async def _force_apply(self, bot, event, code: str, binding) -> str:
+        """Apply a self-contained code without consulting any local session.
+
+        The session may be closed, replaced, or gone entirely after a bridge
+        restart. The bridge still enforces the apply permission, per-holder
+        argument permissions, the reserved group and the read-back confirmation.
+        """
+        owner, bot_id, contexts = binding
+        try:
+            data = await self.bridge.apply(None, code, owner, bot_id, contexts, force=True)
+            result = bridge_operation_result(data, "apply")
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            result = _failure(error, "apply")
+            return _finish(_rate_limited_notice(result)
+                           or (msg(format_fault(result.fault, result)) if result.fault else msg("editor_rejected")), result)
+        if result.outcome == "unknown":
+            return _finish(_rate_limited_notice(result) or msg("editor_unknown"), result)
+        if result.outcome == "partial":
+            return _finish(_rate_limited_notice(result) or msg("editor_partial"), result)
+        if result.outcome != "completed":
+            return _finish(_rate_limited_notice(result)
+                           or (msg(format_fault(result.fault, result)) if result.fault else msg("editor_rejected")), result)
+        if data.get("status") == "no_changes":
+            return _finish("没有需要应用的变更。", result)
+        return _finish(msg("editor_applied"), result)
 
     async def close(self) -> None:
         """Stop accepting sessions and release the injected bridge transport."""

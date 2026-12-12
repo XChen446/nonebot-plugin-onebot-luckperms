@@ -508,26 +508,25 @@ async def test_manual_partial_never_reopened_by_queued_followup(harness):
         await manager.close()
 
 
-async def test_force_reopens_only_a_closed_session_that_never_applied(harness):
+async def test_force_applies_without_consulting_any_session(harness):
     manager, bridge, gate, contexts, bot, event = harness
     await opened(harness)
     try:
         session = manager._sessions['abc123']
-        # A browser close marks the session failed before any apply was attempted;
-        # the bridge may still hold it ready, so --force hands it over once.
-        session.state, session.result = 'failed', None
-        await manager.apply(bot, event, 'Code', force=True)
-        assert bridge.apply.await_count == 1
-
-        # Uncertain or already successful writes are never reopened.
-        for state, result in (('unknown', None), ('completed', OperationResult('completed', True))):
+        # --force never reads the session: closed, uncertain and completed alike.
+        # Repeating a write is the operator's risk, not this layer's decision.
+        for state, result in (('failed', None), ('unknown', None),
+                              ('completed', OperationResult('completed', True))):
             bridge.apply.reset_mock()
             session.state, session.result = state, result
             await manager.apply(bot, event, 'Code', force=True)
-            assert bridge.apply.await_count == 0, state
+            assert bridge.apply.await_count == 1, state
+            called = bridge.apply.await_args
+            assert called.args[0] is None and called.kwargs == {"force": True}, state
 
         # Without --force the same closed session stays closed.
         session.state, session.result = 'failed', None
+        bridge.apply.reset_mock()
         await manager.apply(bot, event, 'Code')
         assert bridge.apply.await_count == 0
         assert reason(manager) == 'session_terminal'

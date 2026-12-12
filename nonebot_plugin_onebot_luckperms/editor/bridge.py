@@ -13,7 +13,7 @@ import re
 import time
 import unicodedata
 from email.utils import parsedate_to_datetime
-from typing import Literal, TypedDict
+from typing import Literal, Optional, TypedDict
 from collections.abc import Iterable, Mapping
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
@@ -768,14 +768,20 @@ class EditorBridgeClient:
                     self._note_retry_after(_retry_after_wire(fault["retryAfterSeconds"]) if "retryAfterSeconds" in fault else None)
         return data
 
-    async def apply(self, session_id: str, code: str, owner: str,
-                    bot_id: str, contexts: ContextSet) -> dict:
+    async def apply(self, session_id: Optional[str], code: str, owner: str,
+                    bot_id: str, contexts: ContextSet, *, force: bool = False) -> dict:
         payload = self._binding(owner, bot_id, contexts)
-        _text(session_id, "session id", limit=128)
         _text(code, "editor apply code", limit=128)
-        if not _CODE.fullmatch(session_id) or not _CODE.fullmatch(code):
-            raise ValueError("Invalid editor session id or apply code")
-        payload.update(sessionId=session_id, code=code)
+        if not _CODE.fullmatch(code):
+            raise ValueError("Invalid editor apply code")
+        if force:
+            # Escape hatch: the code is self-contained, so no session id is sent.
+            payload.update(code=code, force=True)
+        else:
+            _text(session_id, "session id", limit=128)
+            if not _CODE.fullmatch(session_id):
+                raise ValueError("Invalid editor session id or apply code")
+            payload.update(sessionId=session_id, code=code)
         data = await self._request("POST", "/v1/editor/apply", payload)
         try:
             new = bool(set(data) & {"outcome", "writeAttempted", "fault", "secondary"})
@@ -783,14 +789,14 @@ class EditorBridgeClient:
             # with a strict ID bound to this request, before projecting outcomes.
             if new and (type(data.get("sessionId")) is not str
                         or not _CODE.fullmatch(data["sessionId"])
-                        or data["sessionId"] != session_id):
+                        or (not force and data["sessionId"] != session_id)):
                 raise ValueError
             if (set(data) - {"sessionId", "status", "changes", "retryable", "newSessionId", "expiresAt", "followupFailed", "outcome", "writeAttempted", "fault", "secondary", "warnings"}
                     or _warnings_invalid(data)
                     or type(data.get("status")) is not str
                     or data["status"] not in ("applied", "no_changes", "partial", "unknown")
                     or ("changes" in data and (type(data["changes"]) is not int or not 0 <= data["changes"] <= 2147483647))
-                    or ("sessionId" in data and data["sessionId"] != session_id)
+                    or (not force and "sessionId" in data and data["sessionId"] != session_id)
                     or ("retryable" in data and data["retryable"] is not False)
                     or (("newSessionId" in data) != ("expiresAt" in data))):
                 raise ValueError

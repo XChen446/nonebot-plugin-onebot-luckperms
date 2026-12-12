@@ -182,8 +182,38 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             JsonObject out=new JsonObject();out.addProperty("sessionId",code);out.addProperty("url","https://luckperms.net/editor/"+code);out.addProperty("expiresAt",session.expires);out.addProperty("realtime",useRealtime);out.add("scope",scope.deepCopy());JsonObject snapshot=new JsonObject();JsonArray hs=new JsonArray();baseline.forEach((id,n)->{JsonObject h=new JsonObject();h.addProperty("type",id.getType());h.addProperty("id",id.getName());h.add("nodes",NodeJsonSerializer.serializeNodes(n));hs.add(h);});snapshot.add("holders",hs);snapshot.add("tracks",new JsonArray());out.add("snapshot",snapshot);out.addProperty("outcome","completed");out.addProperty("writeAttempted",true);return out;
         }
     }
+    /** Escape hatch: the proposal code is self-contained, so no bridge session is required. */
+    private JsonObject forceApply(JsonObject body) {
+        fields(body,"code","owner","botId","contexts");String code=opaque(body,"code");UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);
+        var s=sender(owner,ctx);require(s,"luckperms.applyedits");
+        synchronized(applyLock) {
+            if(closed)throw new BridgeError(503,"engine_closed","Bridge closed before official write");
+            JsonObject proposal;try{proposal=publicCall(()->plugin.getBytebin().getJsonContent(code).getAsJsonObject());}catch(RuntimeException e){if(e instanceof BridgeError b)throw b;throw new BridgeError(503,"bytebin_unavailable","Unable to fetch official proposal");}
+            fields(proposal,"sessionId","changes");String id=string(proposal,"sessionId");
+            if(proposal.has("changes")&&!proposal.get("changes").isJsonArray())throw BridgeError.bad("Proposal changes array required");JsonArray changes=proposal.has("changes")?proposal.getAsJsonArray("changes"):new JsonArray();if(changes.size()>500)throw BridgeError.bad("Too many changes");
+            Map<PermissionHolderIdentifier,Set<Node>> expected=new LinkedHashMap<>();Map<PermissionHolderIdentifier,PermissionHolder> current=new LinkedHashMap<>();int count=0;
+            for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Unsupported holder type");var hi=new PermissionHolderIdentifier(type,name);if(expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Duplicate holder in proposal");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
+                if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));
+                PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);if(holder==null)require(s,type.equals("group")?"luckperms.creategroup":"luckperms.createuser");else argumentChecks(s,holder,CommandPermission.APPLY_EDITS);
+                for(Node n:before)if(!target.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,false);count++;}for(Node n:target)if(!before.contains(n)){if(holder!=null)checkChangedNode(s,holder,n,true);count++;}current.put(hi,holder);expected.put(hi,target);
+            }
+            boolean invoked=false;
+            try {
+                s.refresh();require(s,"luckperms.applyedits");for(var e:expected.entrySet()){var holder=current.get(e.getKey());if(holder==null)continue;argumentChecks(s,holder,CommandPermission.APPLY_EDITS);Set<Node> before=nodes(holder);for(Node n:before)if(!e.getValue().contains(n))checkChangedNode(s,holder,n,false);for(Node n:e.getValue())if(!before.contains(n))checkChangedNode(s,holder,n,true);}
+                if(closed)throw new BridgeError(503,"engine_closed","Bridge closed before official write");
+                invoked=true;BridgeError.writing();new WebEditorResponse(code,proposal).apply(plugin,s,null,"lp",false);
+                BridgeError.verifying();
+                Verification confirmation=verifyStorageResult(expected,k->nodes(load(k)),k->{var h=load(k);if(!nodes(h).equals(expected.get(k)))throw new BridgeError(409,"snapshot_conflict","Holder changed before persistence confirmation");if(h instanceof User u)await(plugin.getStorage().saveUser(u));else if(h instanceof Group g)await(plugin.getStorage().saveGroup(g));else throw new BridgeError(503,"holder_missing","Cannot confirm holder persistence");},()->true,count);
+                String status=confirmation.status();JsonObject result=outcome(id,status,count);if(confirmation.fault()!=null)result.add("fault",confirmation.fault());return result;
+            } catch(RuntimeException|LinkageError e) {
+                if(invoked){JsonObject result=outcome(id,"unknown",count);result.add("fault",BridgeError.reason(e,"verify"));return result;}
+                throw e;
+            }
+        }
+    }
+    private static boolean forceRequested(JsonObject body) {if(!body.has("force"))return false;var f=body.get("force");if(!f.isJsonPrimitive()||!f.getAsJsonPrimitive().isBoolean())throw BridgeError.bad("force must be boolean");return f.getAsJsonPrimitive().getAsBoolean();}
     @Override public JsonObject apply(JsonObject body) {
-        ready();fields(body,"sessionId","code","owner","botId","contexts");String id=opaque(body,"sessionId"),code=opaque(body,"code");UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);Session session=sessions.get(id);if(session==null)throw new BridgeError(404,"unknown_session","Unknown bridge session");
+        ready();if(forceRequested(body))return forceApply(body);fields(body,"sessionId","code","owner","botId","contexts");String id=opaque(body,"sessionId"),code=opaque(body,"code");UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);Session session=sessions.get(id);if(session==null)throw new BridgeError(404,"unknown_session","Unknown bridge session");
         synchronized(applyLock) {synchronized(session) {
             if(!session.owner.equals(owner)||!session.bot.equals(bot))throw new BridgeError(403,"session_identity_mismatch","Session identity/context mismatch");if(Instant.now().getEpochSecond()>session.expires)throw new BridgeError(410,"session_expired","Session expired");if(!valid(session))throw new BridgeError(409,"session_not_ready","Replay, stale generation or uncertain outcome; no automatic retry");
             var s=sender(owner,ctx);require(s,"luckperms.applyedits");
