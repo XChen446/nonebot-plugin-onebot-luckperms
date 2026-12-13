@@ -121,7 +121,7 @@ def test_typed_warning_then_teardown_failure_retains_both_evidence():
     assert checker.passed == set()
 
 
-def test_real_pytest_worker_stops_after_failed_typed_call(monkeypatch, tmp_path, capsys):
+def test_real_pytest_worker_runs_every_case_and_reports_all(monkeypatch, tmp_path, capsys):
     h = gate.helper()
     monkeypatch.setattr(h, "bootstrap", lambda directory: None)
     monkeypatch.setattr(gate, "helper", lambda: h)
@@ -134,14 +134,33 @@ def test_real_pytest_worker_stops_after_failed_typed_call(monkeypatch, tmp_path,
                      "def test_official_editor_manual_apply_and_replay():\n    raise PublicServiceBlocked(429)\n")
     later_node = "tests/test_realtime_official_integration.py::test_realtime_official_session_create"
     later = tmp_path / later_node.split("::")[0]
-    later.write_text("def test_realtime_official_session_create():\n    raise AssertionError('MUST_NOT_EXECUTE')\n")
+    later.write_text("def test_realtime_official_session_create():\n"
+                     "    assert True  # only runs if fail-fast is gone\n")
     assert gate.pytest_worker([PUBLIC_NODE, later_node]) == 0
     output = capsys.readouterr().out
     result = json.loads(next(line[len(gate.PREFIX):] for line in output.splitlines() if line.startswith(gate.PREFIX)))
-    assert "1 failed" in output and "MUST_NOT_EXECUTE" not in output
-    assert result["status"] == "WARN" and result["passed"] == []
-    assert result["unverified"] == [PUBLIC_NODE] and result["not_run"] == [later_node]
+    # No fail-fast: the case after the blocked one still runs, so a blocked public
+    # call cannot hide the verdict of everything queued behind it.
+    assert result["passed"] == [later_node] and result["not_run"] == []
+    assert result["status"] == "WARN" and result["unverified"] == [PUBLIC_NODE]
     assert result["failures"] == [] and result["owned_cleanup"] == "UNCONFIRMED"
+
+
+def test_progress_filter_forwards_verdicts_but_never_assertion_text():
+    # Real pytest -v lines, including the trailing percentage column.
+    forward = [
+        "tests/test_editor_official_safety.py::test_x PASSED                  [ 12%]",
+        ".tmpfmt/test_fmt.py::test_no FAILED                                  [100%]",
+        "E:\\proj\\tests\\test_a.py::test_y[add-temp] FAILED",
+    ]
+    drop = [
+        "FAILED tests/test_x.py::test_y - Failed: DID NOT RAISE CooldownStop",
+        "FAILED tests/test_x.py::test_y - AssertionError: token=SECRET",
+        'OBLP_REQUIRED_RESULT={"status":"PASS"}',
+        "========================= 1 failed, 1 passed in 0.01s =========================",
+    ]
+    assert all(gate._PROGRESS_RE.search(line) for line in forward)
+    assert not any(gate._PROGRESS_RE.search(line) for line in drop)
 
 
 @pytest.mark.parametrize("status", [429, 502, 503, 504])

@@ -206,7 +206,7 @@ jobs:
         run: |
           echo '### Required owned integration' >> "$GITHUB_STEP_SUMMARY"
           echo 'Default reusable gate: LOCAL_E2E, REST7 + owned managed unknown/lifecycle2. Zero public editor uploads; not full-project verification.' >> "$GITHUB_STEP_SUMMARY"
-          echo 'Explicit/weekly FULL_EDITOR_E2E: original28 selected tests, reservation upper bound38/cap48, sequential >=1s test-only snapshot/proposal pacing, first failure stops with no retries. Typed public 429/502/503/504 availability may be WARN only after all owned/private cleanup PASS; blocked calls stay unverified, never passed. Formal releases require complete PASS. Realtime tests create sessions and exercise typed denials, not signed browser/socket trust E2E. Missing environment, skipped or uncollected cases fail.' >> "$GITHUB_STEP_SUMMARY"
+          echo 'Explicit/weekly FULL_EDITOR_E2E: original28 selected tests, reservation upper bound38/cap48, sequential >=1s test-only snapshot/proposal pacing, every selected case runs so one failure never hides the rest. Typed public 429/502/503/504 availability may be WARN only after all owned/private cleanup PASS; blocked calls stay unverified, never passed. Formal releases require complete PASS. Realtime tests create sessions and exercise typed denials, not signed browser/socket trust E2E. Missing environment, skipped or uncollected cases fail.' >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always()
         with:

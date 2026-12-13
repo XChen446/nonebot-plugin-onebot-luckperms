@@ -20,6 +20,7 @@ from contextlib import ExitStack
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -38,6 +39,10 @@ class PublicIntegrationWarning(RuntimeWarning):
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
 PREFIX = "OBLP_REQUIRED_RESULT="
+# Only a test node id and its verdict are forwarded live. Assertion bodies and
+# HTTP details stay inside the worker so no secret reaches the job log.
+_PROGRESS_RE = re.compile(
+    r"\S*\.py::\S+\s+(?:PASSED|FAILED|ERROR|SKIPPED|XFAIL|XPASS)\b")
 VERSION = "5.5.93"
 MAX_PUBLIC_BUDGET = 48
 REST = ["tests/test_official_integration.py::" + n for n in (
@@ -405,7 +410,7 @@ class ExactGate:
             if entry is not None:
                 self.typedblock_call[item.nodeid] = entry
                 report.user_properties.append(("public_service_warning", error.evidence))
-        # The actual pytest outcome is deliberately still FAILED (-x stops).
+        # The actual pytest outcome stays FAILED; the parent gates final WARN.
 
     def owned_cleanup(self, collect=False):
         if collect:
@@ -519,7 +524,7 @@ def pytest_worker(nodes, collect=False):
     observed = install_public_pacing()
     gate = ExactGate(nodes)
     arguments = ["--noconftest", "-p", "pytest_asyncio.plugin", "-p", "no:cacheprovider",
-                 "--rootdir", str(ROOT), "-o", "asyncio_mode=auto", "-x", "-q", "--tb=no"]
+                 "--rootdir", str(ROOT), "-o", "asyncio_mode=auto", "-v", "--tb=no"]
     if collect:
         arguments += ["--collect-only"]
         # Collection still must exactly match; call evidence is not expected here.
@@ -541,7 +546,7 @@ def pytest_worker(nodes, collect=False):
                "managed_results": gate.managed_results,
                "owned_cleanup": gate.owned_cleanup(collect)}
     print(PREFIX + json.dumps(result))
-    # Pytest remains FAILED and stopped at -x. Parent cleanup gates final WARN.
+    # Every selected case runs: one failure must not hide the rest from the report.
     return 0 if warning_only else int(code)
 
 
@@ -616,7 +621,32 @@ async def phase(directory, kind, nodes, collect=False):
         # Never cancel/kill the worker while it may own a JVM. Cancellation stops
         # new public admission, retains the observer and waits for original
         # owned worker cleanup before closing service/removing private roots.
-        observer = asyncio.create_task(process.communicate())
+        async def collect_output():
+            """Drain both pipes, forwarding only node verdicts as they arrive."""
+            # A transport without line-readable pipes is still observable.
+            stdout_pipe = getattr(process, "stdout", None)
+            stderr_pipe = getattr(process, "stderr", None)
+            if stdout_pipe is None or getattr(stdout_pipe, "readline", None) is None:
+                return await process.communicate()
+            out, err = [], []
+
+            async def pump(stream, keep, forward):
+                while True:
+                    line = await stream.readline()
+                    if not line:
+                        return
+                    keep.append(line)
+                    if forward:
+                        text = line.decode("utf-8", "replace").rstrip()
+                        if _PROGRESS_RE.search(text):
+                            print("OBLP " + text, flush=True)
+
+            await asyncio.gather(pump(stdout_pipe, out, True),
+                                 pump(stderr_pipe, err, False))
+            await process.wait()
+            return b"".join(out), b"".join(err)
+
+        observer = asyncio.create_task(collect_output())
         try:
             stdout, stderr = await asyncio.shield(observer)
         except asyncio.CancelledError:
