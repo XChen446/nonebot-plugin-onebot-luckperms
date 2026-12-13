@@ -334,7 +334,7 @@ class PublicCooldown:
                 elif state["used"] >= state["budget"]:
                     reason = "PUBLIC_BUDGET_EXHAUSTED"
                 elif (cooldown_delay > MAX_WAIT
-                        or int(uncharged_cooldown + state["wait_seconds"]) > int(MAX_WAIT)
+                        or uncharged_cooldown + state["wait_seconds"] > MAX_WAIT
                         or delay >= remaining):
                     reason = "PUBLIC_WAIT_EXCEEDS_BOUND"
                 if reason:
@@ -384,8 +384,10 @@ class PublicCooldown:
             # A single header longer than the whole wait budget stops on its own
             # facts. Deriving the stop from charged accounting alone let a 661s
             # cooldown through whenever the increment looked already charged.
+            # Compare the real accumulated value: truncating 660.999 to 660 let a
+            # cooldown through that had actually exceeded the budget.
             exceeded = (delay > MAX_WAIT
-                        or int(increment + state["wait_seconds"]) > int(MAX_WAIT)
+                        or increment + state["wait_seconds"] > MAX_WAIT
                         or cooldown_delay >= min(state["deadline_wall"] - now, state["deadline_mono"] - mono))
             if exceeded and not final:
                 state["last_stop_reason"] = "PUBLIC_WAIT_EXCEEDS_BOUND"
