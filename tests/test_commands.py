@@ -468,3 +468,104 @@ async def test_temp_prefix_carries_priority_text_and_expiry(harness):
     written = client.add_nodes.await_args.args[2][0]
     assert written.key == 'prefix.9.VIP' and written.type == 'prefix'
     assert written.expiry is not None
+
+
+async def test_lazy_registration_writes_identity_only_once_per_subject(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+    client, gate, matcher, bot, event = harness
+    admin._registered_subjects.clear()
+
+    class Resolver:
+        async def resolve(self, bot, event):
+            return Identity(user_id='654321', platform='onebot_v11')
+
+    set_resolver(Resolver())
+    me = SimpleNamespace(sender=SimpleNamespace(nickname='小明'))
+    try:
+        client.get_nodes.return_value = []
+        await admin._handler(bot, me, matcher, _Arg('listusers'))
+        # First use registers the account and the nickname behind it.
+        client.add_nodes.assert_awaited_once()
+        assert client.create_user.await_args.args[1] == '小明'
+        # The process remembers it, so a second command writes nothing.
+        client.add_nodes.reset_mock()
+        client.create_user.reset_mock()
+        await admin._handler(bot, me, matcher, _Arg('listusers'))
+        client.add_nodes.assert_not_awaited()
+        client.create_user.assert_not_awaited()
+    finally:
+        set_resolver(None)
+        admin._registered_subjects.clear()
+
+
+async def test_lazy_registration_does_not_cache_a_failed_attempt(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+    client, gate, matcher, bot, event = harness
+    admin._registered_subjects.clear()
+
+    class Resolver:
+        async def resolve(self, bot, event):
+            return Identity(user_id='654321', platform='onebot_v11')
+
+    set_resolver(Resolver())
+    try:
+        client.create_user.side_effect = BackendError('storage down')
+        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
+        # A failed attempt must not claim the subject, otherwise it never retries.
+        assert subject_for_user('654321') not in admin._registered_subjects
+        client.create_user.side_effect = None
+        client.create_user.return_value = {'outcomes': ['CLEAN_INSERT']}
+        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
+        assert subject_for_user('654321') in admin._registered_subjects
+    finally:
+        set_resolver(None)
+        admin._registered_subjects.clear()
+
+async def test_lazy_registration_never_fails_the_command(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+    client, gate, matcher, bot, event = harness
+    admin._registered_subjects.clear()
+
+    class Resolver:
+        async def resolve(self, bot, event):
+            return Identity(user_id='654321', platform='onebot_v11')
+
+    set_resolver(Resolver())
+    try:
+        client.get_nodes.side_effect = BackendError('storage down')
+        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
+        assert matcher.messages  # the command itself still answered
+    finally:
+        set_resolver(None)
+        admin._registered_subjects.clear()
+
+class _Arg:
+    """Minimal CommandArg stand-in: _handler only reads plain text from it."""
+
+    def __init__(self, text):
+        self._text = text
+
+    def extract_plain_text(self):
+        return self._text
+
+async def test_lazy_registration_treats_a_missing_user_as_new_not_as_failure(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+    from nonebot_plugin_onebot_luckperms.backend.models import BackendHTTPError
+    client, gate, matcher, bot, event = harness
+    admin._registered_subjects.clear()
+
+    class Resolver:
+        async def resolve(self, bot, event):
+            return Identity(user_id='654321', platform='onebot_v11')
+
+    set_resolver(Resolver())
+    try:
+        client.get_nodes.side_effect = BackendHTTPError(404)
+        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
+        # 404 means "never stored", which is the case registration exists for.
+        client.create_user.assert_awaited_once_with(subject_for_user('654321'), '654321')
+        client.add_nodes.assert_awaited_once()
+        assert subject_for_user('654321') in admin._registered_subjects
+    finally:
+        set_resolver(None)
+        admin._registered_subjects.clear()
