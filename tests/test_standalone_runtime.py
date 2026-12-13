@@ -858,3 +858,47 @@ async def test_download_credentials_are_not_inherited_by_java(rig, health_http, 
     rig.java.assert_awaited_once_with(rig.config.oblp_java_command)
     assert "GH_TOKEN" not in rig.owners[0].env and "GITHUB_TOKEN" not in rig.owners[0].env
     await rig.owner.close()
+
+def test_ready_instance_prints_its_endpoint_and_ephemeral_keys(monkeypatch):
+    """Whoever runs this owns the loopback instance, so the address and the
+    per-process key are printed rather than hidden: they die with the run."""
+    messages = []
+
+    class _Logger:
+        def info(self, text, *args):
+            messages.append(text)
+
+    monkeypatch.setattr(runtime, "logger", _Logger())
+    service = runtime.ManagedStandalone.__new__(runtime.ManagedStandalone)
+    service._rest_url = "http://127.0.0.1:19001"
+    service._bridge_url = "http://127.0.0.1:19002"
+    service._rest_key = "rest-key-fixture"
+    service._bridge_key = "bridge-key-fixture"
+    service.bridge_installed = True
+    service._announce_endpoint()
+    printed = "\n".join(messages)
+    assert "19001" in printed and "rest-key-fixture" in printed
+    assert "19002" in printed and "bridge-key-fixture" in printed
+    # The text must say why this is safe to print, or someone will treat it as a leak.
+    assert "仅本进程有效" in printed and "127.0.0.1" in printed
+
+
+def test_missing_extension_does_not_advertise_a_bridge_key(monkeypatch):
+    messages = []
+
+    class _Logger:
+        def info(self, text, *args):
+            messages.append(text)
+
+    monkeypatch.setattr(runtime, "logger", _Logger())
+    service = runtime.ManagedStandalone.__new__(runtime.ManagedStandalone)
+    service._rest_url = "http://127.0.0.1:19001"
+    service._bridge_url = "http://127.0.0.1:19002"
+    service._rest_key = "rest-key-fixture"
+    service._bridge_key = "bridge-key-fixture"
+    service.bridge_installed = False
+    service._announce_endpoint()
+    printed = "\n".join(messages)
+    assert "rest-key-fixture" in printed
+    assert "bridge-key-fixture" not in printed
+    assert "未安装编辑扩展" in printed

@@ -15,6 +15,8 @@ import tempfile
 
 import aiohttp
 
+from nonebot.log import logger
+
 from .cache import ensure_cached_artifact
 from .loader import ensure_bridge_resource
 from .process import ManagedJavaProcess, check_java_version
@@ -377,7 +379,26 @@ class ManagedStandalone:
             self._phase = "health"
             await self._wait_ready(spec.version)
             self.completed_steps += ("health",)
+            self._announce_endpoint()
         await asyncio.wait_for(launch(), self.config.oblp_standalone_startup_timeout)
+
+    def _announce_endpoint(self):
+        """Print where this owned instance listens, so it can be reached by hand.
+
+        The keys are generated per process, never stored, and only accepted on the
+        loopback address this instance owns, so they die with it: logging them
+        exposes nothing that outlives the run or reaches off-host. The bridge line
+        is omitted when no extension was installed, because that port serves
+        nothing in that case.
+        """
+        bridge = (f"  bridge  {self._bridge_url}  OBLP_EDITOR_BRIDGE_KEY={self._bridge_key}"
+                  if self.bridge_installed
+                  else f"  bridge  {self._bridge_url}  (未安装编辑扩展，此端口不提供服务)")
+        logger.info(
+            "OBLP managed 已就绪。以下凭据仅本进程有效、仅 127.0.0.1 可用，重启后失效，无需保密存储：\n"
+            f"  REST    {self._rest_url}  LUCKPERMS_REST_AUTH_KEYS={self._rest_key}\n"
+            + bridge
+        )
 
     async def _health(self, session, url, key):
         async with session.get(url + "/health", headers={"Authorization": "Bearer " + key}, allow_redirects=False) as response:
