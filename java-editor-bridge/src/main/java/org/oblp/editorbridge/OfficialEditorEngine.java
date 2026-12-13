@@ -139,6 +139,11 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     private DelegatedSender sender(UUID id,ImmutableContextSet contexts) {return new DelegatedSender(id,contexts);}
     private static void require(Sender s,String permission) {if(!s.hasPermission(permission))throw new BridgeError(403,"permission_denied","Official permission denied: "+permission);}
     private <T>T await(CompletableFuture<T> f) {try{return f.get(30,TimeUnit.SECONDS);}catch(InterruptedException e){Thread.currentThread().interrupt();throw new BridgeError(503,"backend_unavailable","Official storage interrupted; outcome unconfirmed");}catch(ExecutionException|TimeoutException e){throw new BridgeError(503,"backend_unavailable","Official storage timeout or failure");}}
+    /** Reserved inheritance may be neither added nor removed; leaving it untouched is fine. */
+    static boolean reservedInheritanceChanged(Set<Node> before,Set<Node> target) {
+        return target.stream().anyMatch(n->n instanceof InheritanceNode inh&&inh.getGroupName().equalsIgnoreCase(RESERVED)&&!before.contains(n))
+            || before.stream().anyMatch(n->n instanceof InheritanceNode inh&&inh.getGroupName().equalsIgnoreCase(RESERVED)&&!target.contains(n));
+    }
     private PermissionHolder load(PermissionHolderIdentifier id) {if(id.getType().equals("user"))return await(plugin.getStorage().loadUser(UUID.fromString(id.getName()),null));if(id.getType().equals("group"))return await(plugin.getStorage().loadGroup(id.getName())).orElseThrow(()->new BridgeError(409,"holder_missing","Existing holder disappeared"));throw BridgeError.bad("Unsupported holder type");}
     /** Null when the holder does not exist yet: a proposal may create it. */
     private PermissionHolder loadOrNull(PermissionHolderIdentifier id) {try{return load(id);}catch(BridgeError e){if("holder_missing".equals(e.code))return null;throw e;}}
@@ -193,8 +198,8 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             Map<PermissionHolderIdentifier,Set<Node>> expected=new LinkedHashMap<>();Map<PermissionHolderIdentifier,PermissionHolder> current=new LinkedHashMap<>();int count=0;
             for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Unsupported holder type");var hi=new PermissionHolderIdentifier(type,name);if(expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Duplicate holder in proposal");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
                 if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));
-                if(target.stream().anyMatch(n->n instanceof InheritanceNode inh&&inh.getGroupName().equalsIgnoreCase(RESERVED)))throw new BridgeError(403,"protected_inheritance","Reserved inheritance cannot change");
                 PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);
+                if(reservedInheritanceChanged(before,target))throw new BridgeError(403,"protected_inheritance","Reserved inheritance cannot change");
                 for(Node n:before)if(!target.contains(n))count++;for(Node n:target)if(!before.contains(n))count++;expected.put(hi,target);
             }
             boolean invoked=false;
@@ -226,8 +231,9 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             // official command itself requires is re-checked here, so the page keeps
             // supporting new holders exactly as the official editor does.
             for(var e:changes) {if(!e.isJsonObject())throw BridgeError.bad("Change must be object");JsonObject c=e.getAsJsonObject();fields(c,"type","id","nodes");String type=string(c,"type"),name=string(c,"id");if(!type.equals("user")&&!type.equals("group"))throw new BridgeError(403,"structural_edit_forbidden","Unsupported holder type");var hi=new PermissionHolderIdentifier(type,name);if(expected.containsKey(hi))throw new BridgeError(403,"scope_expansion","Duplicate holder in proposal");if(type.equals("group")&&name.equalsIgnoreCase(RESERVED))throw new BridgeError(403,"protected_group","Reserved group forbidden");
-                if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));if(target.stream().anyMatch(n->n instanceof InheritanceNode inh&&inh.getGroupName().equalsIgnoreCase(RESERVED)))throw new BridgeError(403,"protected_inheritance","Reserved inheritance cannot change");if(session.rebased&&hi.equals(new PermissionHolderIdentifier("user",session.owner.toString()))){target=rebaseTarget(target,session.wireBaseline.get(hi),session.baseline.get(hi));c.add("nodes",NodeJsonSerializer.serializeNodes(target));}
+                if(!c.has("nodes")||!c.get("nodes").isJsonArray())throw BridgeError.bad("nodes array required");Set<Node> target=decodeNodes(c.getAsJsonArray("nodes"));if(session.rebased&&hi.equals(new PermissionHolderIdentifier("user",session.owner.toString()))){target=rebaseTarget(target,session.wireBaseline.get(hi),session.baseline.get(hi));c.add("nodes",NodeJsonSerializer.serializeNodes(target));}
                 PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);
+                if(reservedInheritanceChanged(before,target))throw new BridgeError(403,"protected_inheritance","Reserved inheritance cannot change");
                 for(Node n:before)if(!target.contains(n))count++;for(Node n:target)if(!before.contains(n))count++;expected.put(hi,target);
             }
             // Concurrency is reported, never refused. Every baseline holder is checked:
