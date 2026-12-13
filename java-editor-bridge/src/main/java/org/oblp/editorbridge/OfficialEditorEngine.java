@@ -124,15 +124,37 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
 
     private synchronized void ready() {if(closed)throw new BridgeError(503,"engine_closed","Bridge closed");if(plugin!=null)return;var group=await(api.getGroupManager().loadGroup("default")).orElseThrow(()->new BridgeError(503,"backend_not_ready","Official initial storage is not ready; existing default group required"));plugin=me.lucko.luckperms.common.api.implementation.ApiGroup.cast(group).getPlugin();registerContextCalculator();}
     private boolean contextCalculatorRegistered;
+    /** Key to values the caller reported; offered as picker candidates. */
+    private final Map<String,Set<String>> contextHints=new java.util.concurrent.ConcurrentHashMap<>();
+    void contextHints(com.google.gson.JsonElement value) {
+        if(!value.isJsonObject())throw BridgeError.bad("contextHints must be an object");
+        Map<String,Set<String>> parsed=new LinkedHashMap<>();
+        int total=0;
+        for(var entry:value.getAsJsonObject().entrySet()){
+            String key=entry.getKey();
+            if(!key.matches("[A-Za-z0-9_-]{1,32}"))throw BridgeError.bad("Invalid context hint key");
+            if(!entry.getValue().isJsonArray())throw BridgeError.bad("context hint values must be arrays");
+            Set<String> values=new LinkedHashSet<>();
+            for(var item:entry.getValue().getAsJsonArray()){
+                if(!item.isJsonPrimitive()||!item.getAsJsonPrimitive().isString())throw BridgeError.bad("context hint values must be strings");
+                String text=item.getAsString();
+                if(text.isEmpty()||text.length()>128||text.chars().anyMatch(c->c<32||c==127))throw BridgeError.bad("Invalid context hint value");
+                if(++total>500)throw BridgeError.bad("Too many context hints");
+                values.add(text);
+            }
+            if(!values.isEmpty())parsed.put(key,values);
+        }
+        contextHints.clear();contextHints.putAll(parsed);
+    }
     /**
      * Teach the official ContextManager the keys this bridge supplies.
      *
      * The page's context picker is built from {@code getPotentialContexts()}, which
      * only knows calculators the platform registered. Ours are resolved in Python,
-     * so without this the picker is empty and every context has to be typed by
-     * hand. Only keys whose values are static belong here: user_id and group_id
-     * differ per session, and publishing them globally would leak one member's
-     * account or room into everybody's editor.
+     * so without this the picker is empty and every context has to be typed from
+     * memory. Every key the bridge sends is offered here: whoever can open the
+     * editor can already read every group, user and node through it, so naming a
+     * room or account in the picker reveals nothing they could not already see.
      */
     @SuppressWarnings({"unchecked","rawtypes"})
     void registerContextCalculator() {
@@ -141,7 +163,7 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
             var calculator=new net.luckperms.api.context.ContextCalculator<Object>(){
                 @Override public void calculate(Object subject,net.luckperms.api.context.ContextConsumer consumer){
                     // No contribution: these keys arrive with each request, and
-                    // estimating them here would invent context for a subject.
+                    // estimating a value here would invent context for a subject.
                 }
                 @Override public net.luckperms.api.context.ContextSet estimatePotentialContexts(){
                     var builder=net.luckperms.api.context.ImmutableContextSet.builder();
@@ -149,6 +171,9 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
                     builder.add("role","member");
                     builder.add("role","admin");
                     builder.add("role","owner");
+                    for(var entry:contextHints.entrySet()){
+                        for(String value:entry.getValue())builder.add(entry.getKey(),value);
+                    }
                     return builder.build();
                 }
             };
@@ -183,7 +208,7 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     private PermissionHolder loadOrNull(PermissionHolderIdentifier id) {try{return load(id);}catch(BridgeError e){if("holder_missing".equals(e.code))return null;throw e;}}
     private Set<Node> nodes(PermissionHolder h) {return Set.copyOf(h.normalData().asSet());}
     @Override public JsonObject create(JsonObject body) {
-        ready();fields(body,"owner","botId","contexts","scope","knownPermissions","realtime");if(body.has("realtime")&&(!body.get("realtime").isJsonPrimitive()||!body.get("realtime").getAsJsonPrimitive().isBoolean()))throw BridgeError.bad("realtime must be boolean");boolean useRealtime=!body.has("realtime")||body.get("realtime").getAsBoolean();UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);var s=sender(owner,ctx);require(s,"luckperms.editor");
+        ready();fields(body,"owner","botId","contexts","scope","knownPermissions","realtime","contextHints");if(body.has("contextHints"))contextHints(body.get("contextHints"));if(body.has("realtime")&&(!body.get("realtime").isJsonPrimitive()||!body.get("realtime").getAsJsonPrimitive().isBoolean()))throw BridgeError.bad("realtime must be boolean");boolean useRealtime=!body.has("realtime")||body.get("realtime").getAsBoolean();UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);var s=sender(owner,ctx);require(s,"luckperms.editor");
         if(!body.has("scope")||!body.get("scope").isJsonObject())throw BridgeError.bad("scope object required");JsonObject scope=body.getAsJsonObject("scope");fields(scope,"type","id");String type=string(scope,"type");List<PermissionHolder> holders=new ArrayList<>();
         if(type.equals("global")) {
             if(scope.has("id"))throw BridgeError.bad("Global scope has no id");await(plugin.getStorage().loadAllGroups());

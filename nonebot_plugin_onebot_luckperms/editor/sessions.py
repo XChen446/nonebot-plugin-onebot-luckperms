@@ -18,7 +18,7 @@ from uuid import UUID
 
 from ..adapter import context as context_adapter
 from ..adapter import permission as permission_adapter
-from ..adapter.identity import subject_uuid
+from ..adapter.identity import canonical_platform, subject_uuid
 from ..backend.models import ContextSet
 from ..core.registry import NodeRegistry
 from ..message import msg, format_fault, report_fault
@@ -90,7 +90,8 @@ def _failure(error: Exception, phase: str) -> OperationResult:
 
 class EditorBridge(Protocol):
     async def create_session(self, owner: str, bot_id: str, contexts: ContextSet,
-                             scope: Mapping, known_permissions=()) -> dict: ...
+                             scope: Mapping, known_permissions=(), *,
+                             context_hints=None) -> dict: ...
     async def apply(self, session_id: str, code: str, owner: str,
                     bot_id: str, contexts: ContextSet) -> dict: ...
     async def trust(self, session_id: str, nonce: str, owner: str,
@@ -440,6 +441,42 @@ class EditorSessionManager:
                                or (msg(format_fault(result.fault)) if result.fault else "编辑器信任请求被拒。请确认当前页面和验证码。"), result)
             return _finish("官方已确认编辑器信任。请等待页面连接后保存。", result)
 
+    async def _context_hints(self, bot, event, bot_id: str, owner: str) -> dict:
+        """Candidate values for the page's context picker.
+
+        Everyone who may open the editor already holds ``luckperms.editor`` and can
+        read every group, user and node through it, so offering the ids this bot
+        actually serves reveals nothing new. A picker that knows them is simply
+        usable; an empty one forces every operator to recall ids by hand.
+        """
+        hints: dict[str, set[str]] = {"bot_id": {str(bot_id)}}
+        identity = None
+        try:
+            from ..adapter.identity import get_resolver
+            resolver = get_resolver()
+            if resolver is not None:
+                identity = await resolver.resolve(bot, event)
+        except Exception:
+            identity = None
+        if identity is not None:
+            hints.setdefault("platform", set()).add(canonical_platform(identity.platform))
+            hints.setdefault("user_id", set()).add(identity.user_id)
+            hints.setdefault("role", set()).add(identity.role)
+            if identity.group_id:
+                hints.setdefault("group_id", set()).add(identity.group_id)
+        # Every room this bot serves, so a context can be picked rather than typed.
+        try:
+            groups = await bot.get_group_list()
+            for entry in groups if isinstance(groups, list) else []:
+                group_id = entry.get("group_id") if isinstance(entry, dict) else None
+                if isinstance(group_id, int) and not isinstance(group_id, bool):
+                    hints.setdefault("group_id", set()).add(str(group_id))
+        except Exception:
+            # A transport that cannot list rooms still opens the editor; the
+            # picker just falls back to the ids known from this request.
+            pass
+        return {key: sorted(values) for key, values in hints.items() if values}
+
     async def _open(self, bot, event, scope: Mapping) -> str:
         binding = await self._authorize(bot, event, "luckperms.editor")
         if binding is None:
@@ -475,7 +512,8 @@ class EditorSessionManager:
                 _execution.get().result = OperationResult("unknown", True)
                 data = await self.bridge.create_session(
                     owner, bot_id, contexts, scope,
-                    known_permissions=tuple(info["key"] for info in NodeRegistry.list_all()))
+                    known_permissions=tuple(info["key"] for info in NodeRegistry.list_all()),
+                    context_hints=await self._context_hints(bot, event, bot_id, owner))
                 session_id = data["sessionId"]
                 expiry = data["expiresAt"]
                 if (not isinstance(session_id, str) or not _CODE.fullmatch(session_id)

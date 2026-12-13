@@ -695,7 +695,8 @@ class EditorBridgeClient:
 
     async def create_session(self, owner: str, bot_id: str, contexts: ContextSet,
                              scope: Mapping, known_permissions: Iterable[str] = (), *,
-                             realtime: bool | None = None) -> dict:
+                             realtime: bool | None = None,
+                             context_hints: Mapping[str, Iterable[str]] | None = None) -> dict:
         """Create a session; None preserves the server's default mode."""
         if realtime is not None and type(realtime) is not bool:
             raise ValueError("realtime must be bool or None")
@@ -705,6 +706,20 @@ class EditorBridgeClient:
             raise ValueError("known_permissions must be a collection of strings")
         permissions = [_text(permission, "known permission") for permission in known_permissions]
         payload.update(scope=expected_scope, knownPermissions=permissions)
+        if context_hints:
+            # Candidates for the page's context picker. Hints only: the bridge
+            # validates them and the official payload stays authoritative.
+            if isinstance(context_hints, (str, bytes)) or not isinstance(context_hints, Mapping):
+                raise ValueError("context_hints must map keys to value collections")
+            hints = {}
+            for key, values in context_hints.items():
+                if isinstance(values, (str, bytes, Mapping)):
+                    raise ValueError("context hint values must be a collection of strings")
+                cleaned = [_text(value, "context hint value", limit=128) for value in values]
+                if cleaned:
+                    hints[_text(key, "context hint key", limit=32)] = cleaned
+            if hints:
+                payload["contextHints"] = hints
         if realtime is not None:
             payload["realtime"] = realtime
         data = await self._request("POST", "/v1/editor/sessions", payload, statuses=(200, 201))

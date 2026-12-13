@@ -61,7 +61,12 @@ async def test_open_exact_fresh_binding_and_known_registry(harness, monkeypatch)
     await opened(harness)
     gate.assert_awaited_once_with(bot, event, "luckperms.editor")
     ctx = contexts[0]
-    bridge.create_session.assert_awaited_once_with(ctx.subject_id, "bot42", ctx.query_options.contexts, {"type": "global"}, known_permissions=("example.node",))
+    called = bridge.create_session.await_args
+    # The hint payload is derived from the transport, so assert the contract
+    # arguments exactly and only that hints travel at all.
+    assert called.args == (ctx.subject_id, "bot42", ctx.query_options.contexts, {"type": "global"})
+    assert called.kwargs["known_permissions"] == ("example.node",)
+    assert isinstance(called.kwargs["context_hints"], dict)
     message = await manager.open(bot, event, {"type": "global"})
     # Same server ID cannot overwrite a stored binding.
     assert fault_category(manager) == "protocol"
