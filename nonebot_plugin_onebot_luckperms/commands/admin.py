@@ -163,6 +163,7 @@ HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里�
   /lp createuser|deleteuser|creategroup|deletegroup|createtrack|deletetrack <名字>
   /lp listusers|listgroups|listtracks
   /lp user <用户> promote|demote <轨道> [上下文 ...]
+  /lp user <用户> identity info|set [昵称]  查看或补写平台账号；昵称可省略，默认写账号本身
   /lp group <组名> setweight <整数> | setdisplayname <加引号的名称> | listmembers
   /lp track <轨道> set|append|remove|clear ...
   /lp tree <user|group> <名字>    只看官方直接节点，不展开继承
@@ -212,6 +213,21 @@ def _name(value):
             or value in (".", "..") or "/" in value or "\\" in value):
         raise CommandUsageError("组/track名称须为1至36位、不含空白或斜杠")
     return value
+
+
+def _username(value):
+    """Official username: at most 16 characters, no control characters.
+
+    A nickname is free text chosen by the person being managed, so it is cleaned
+    rather than trusted: control characters would corrupt every line it appears
+    on, and surrounding whitespace is not part of a name.
+    """
+    if not isinstance(value, str):
+        raise CommandUsageError("昵称必须是字符串")
+    cleaned = "".join(c for c in value if ord(c) >= 32 and ord(c) != 127).strip()
+    if not cleaned:
+        raise CommandUsageError("昵称清洗后为空，无法写入 username")
+    return cleaned[:16]
 
 
 def _subject(value):
@@ -442,7 +458,7 @@ async def _dispatch(bot, event, matcher, parts):
         else:
             supported |= {"permission", "parent", "check"}
             if cmd == "user":
-                supported |= {"promote", "demote"}
+                supported |= {"promote", "demote", "identity"}
             else:
                 supported |= {"setweight", "setdisplayname", "listmembers"}
         if action not in supported:
@@ -472,7 +488,8 @@ async def _dispatch(bot, event, matcher, parts):
         if cmd == "track":
             await _cmd_track(matcher, client, entity_id, [action, *tail])
         else:
-            await _cmd_entity(matcher, client, cmd, entity_id, action, tail, args[0])
+            await _cmd_entity(matcher, client, cmd, entity_id, action, tail, args[0],
+                              nickname=await _self_nickname(bot, event, entity_id))
         return
     list_kinds = {"listusers": "user", "listgroups": "group", "listtracks": "track"}
     if cmd in list_kinds:
@@ -521,7 +538,28 @@ async def _dispatch(bot, event, matcher, parts):
         await _cmd_log(matcher, client, args)
 
 
-async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=None):
+async def _self_nickname(bot, event, entity_id):
+    """The sender's own nickname, and only when the target is that sender.
+
+    A nickname belongs to the account that chose it. Writing the operator's
+    nickname onto somebody else's subject would label a real person with a name
+    they never used, so a mismatched target yields None and the deterministic
+    placeholder stands.
+    """
+    try:
+        from ..adapter.identity import get_resolver, subject_uuid
+        resolver = get_resolver()
+        if resolver is None:
+            return None
+        if subject_uuid(await resolver.resolve(bot, event)) != entity_id:
+            return None
+        nickname = getattr(getattr(event, "sender", None), "nickname", None)
+        return nickname if isinstance(nickname, str) and nickname.strip() else None
+    except Exception:
+        return None
+
+
+async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=None, nickname=None):
     if action not in {'info', 'check', 'listmembers', 'permission', 'parent'}:
         _guard_group(kind, entity_id)
     if kind == 'user' and action in {'delete', 'promote', 'demote'}:
@@ -534,6 +572,8 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=N
     if action == "check":
         _need(args, 1, "check <node> [context ...]")
         return await _cmd_check(matcher, client, entity_id, args[0], args[1:], kind=kind)
+    if action == "identity":
+        return await _cmd_identity(matcher, client, entity_id, selector, args, nickname)
     if action in {"create", "delete", "info"}:
         _need(args, 0, f"{action}", 0)
         if action == "create":
@@ -541,7 +581,12 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=N
                 # Validate the identity before the first write: a rejected
                 # identity must not leave behind a user nobody can name again.
                 identity = _identity_nodes_for(selector)
-                result = await _run(matcher, "write", client.create_user, entity_id, subject_username(entity_id), write=True)
+                # The platform account is the one label we can prove; a nickname
+                # only when the operator is that person.
+                label = (_identity_nodes_for(selector)[1].key.split(".")[2]
+                         if identity else None) or nickname
+                result = await _run(matcher, "write", client.create_user, entity_id,
+                                    _username(label) if label else subject_username(entity_id), write=True)
                 if identity:
                     await _run(matcher, "add", client.add_nodes, "user", entity_id, identity, "none", write=True)
             else:
@@ -705,6 +750,59 @@ async def _cmd_check(matcher, client, entity_id, node_key, ctx_args, *, kind="us
     options = QueryOptions(contexts=_parse_context(ctx_args))
     decision = await _run(matcher, "permission_check", client.check, entity_id, node_key, options, kind=kind)
     await matcher.send(f"官方结果: {decision.result}\n命中节点: " + _dump(decision.node.to_payload() if decision.node else None))
+
+
+async def _cmd_identity(matcher, client, entity_id, selector, args, nickname=None):
+    """Read or repair the account meta behind a subject.
+
+    ``create`` is the only other writer, so a user created straight in LuckPerms
+    has no readable account anywhere. Re-pointing a subject at another account
+    removes the old pair first: ``read_identity`` rejects conflicting duplicates
+    instead of picking one, so leaving both would make the subject unnamed.
+    """
+    sub = args[0].lower() if args else ""
+    if sub not in {"set", "info"}:
+        raise CommandUsageError("用法：/lp user <标识> identity set [昵称]|info")
+    current = await _run(matcher, "read", client.get_nodes, "user", entity_id)
+    before = read_identity(entity_id, current)
+    if sub == "info":
+        if before is None:
+            await matcher.send("这个主体没有记录平台账号。用 /lp user <QQ号> identity set 补写。")
+            return
+        await matcher.send(f"平台：{before[0]}\n账号：{before[1]}")
+        return
+    nodes = _identity_nodes_for(selector)
+    if nodes is None:
+        raise CommandUsageError("标识里没有平台账号可写入。用 QQ 号或 platform:<平台>:<账号> 指定。")
+    expected = (nodes[0].key.split(".")[2], nodes[1].key.split(".")[2])
+    stale = [node for node in current if node.type == "meta"
+             and len(parts := node.key.split(".")) == 3 and parts[0] == "meta"
+             and parts[1] in IDENTITY_META_KEYS]
+    if stale:
+        await _run(matcher, "remove", client.remove_nodes, "user", entity_id, stale, write=True)
+    await _run(matcher, "add", client.add_nodes, "user", entity_id, nodes, "none", write=True)
+    after = read_identity(entity_id, await _run(matcher, "read", client.get_nodes, "user", entity_id))
+    if after != expected:
+        await matcher.send("身份节点已提交，但读回结果与预期不一致。请检查官方存储，不要重复写入。")
+        return
+    notice = ""
+    # An explicit argument lets an operator label somebody else; otherwise only
+    # the sender's own nickname is trustworthy enough to use.
+    label = args[1] if len(args) > 1 else nickname
+    if label is not None:
+        # The official username is a display label capped at 16 characters; the
+        # authoritative identity stays in the two meta nodes written above.
+        username = _username(label)
+    else:
+        # Unprovable sender: label the subject with its platform account instead.
+        # Stable, unique and verifiable, unlike a placeholder or an unverified name.
+        username = _username(after[1])
+    outcome = await _run(matcher, "write", client.create_user, entity_id, username, write=True)
+    if "OTHER_UNIQUE_IDS_PRESENT_FOR_USERNAME" in (outcome.get("outcomes") or []):
+        notice = f"\n昵称 {username} 已被其他主体占用，用户名未写入。"
+    else:
+        notice = f"\n用户名已更新为 {username}。"
+    await matcher.send(f"身份已写入并读回确认：平台 {after[0]}，账号 {after[1]}。{notice}")
 
 
 def _identity_nodes_for(selector):

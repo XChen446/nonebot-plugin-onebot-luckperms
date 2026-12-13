@@ -78,6 +78,7 @@ def _register_builtin_nodes():
         "luckperms.user.info", "luckperms.user.permission",
         "luckperms.user.parent", "luckperms.user.promote", "luckperms.user.demote",
         "luckperms.user.clear", "luckperms.user.create", "luckperms.user.delete",
+        "luckperms.user.identity",
         "luckperms.user.list", "luckperms.group.info", "luckperms.group.permission",
         "luckperms.group.parent", "luckperms.group.setweight",
         "luckperms.group.setdisplayname", "luckperms.group.clear",

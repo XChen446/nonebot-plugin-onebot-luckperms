@@ -210,14 +210,19 @@ async def test_track_promotion_is_official_not_local_membership(harness, action)
     client.add_nodes.assert_not_awaited()
 
 
-async def test_create_uses_canonical_identity_and_safe_username(harness):
+async def test_create_uses_canonical_identity_and_platform_username(harness):
     client, *_ = harness
     await dispatch(harness, 'createuser platform:onebot_v11_private:42')
     target = subject_for_user('42')
-    client.create_user.assert_awaited_once_with(target, subject_username(target))
+    # The platform account is provable; the QQ number labels the user, and the
+    # opaque subject_username stays only for UUID-only selectors.
+    client.create_user.assert_awaited_once_with(target, '42')
     explicit = '11111111-2222-3333-4444-555555555555'
     assert admin._subject('uuid:' + explicit) == str(UUID(explicit))
     assert admin._subject(explicit) != explicit
+    await dispatch(harness, 'createuser ' + 'uuid:' + explicit)
+    # A bare subject carries no platform account, so the opaque placeholder stays.
+    client.create_user.assert_awaited_with(explicit, subject_username(explicit))
 
 
 @pytest.mark.parametrize('text', ['group admin rename new', 'user 42 clone 43', 'user 42 parent switchprimarygroup admin', 'track staff editor', 'bootstrap'])
@@ -310,3 +315,70 @@ def test_commands_have_no_old_semantics():
     source = inspect.getsource(admin)
     for forbidden in ('PermissionEngine', 'PermissionCache', 'get_store', 'webeditor', 'get_effective_nodes', 'SUPERUSER('):
         assert forbidden not in source
+
+
+def test_username_is_cleaned_and_capped_at_the_official_limit():
+    # A nickname is free text the managed person chose, so control characters are
+    # dropped and the 16-character official limit is enforced, not negotiated.
+    assert admin._username('  Alice  ') == 'Alice'
+    assert admin._username('a' * 40) == 'a' * 16
+    assert admin._username('bad\x00name\x07') == 'badname'
+    for invalid in ('', '   ', '\x01\x02', None, 7):
+        with pytest.raises(admin.CommandUsageError):
+            admin._username(invalid)
+
+
+async def test_identity_set_rewrites_stale_meta_and_confirms_by_readback(harness):
+    client, gate, matcher, bot, event = harness
+    stale = [node('meta.platform.onebot_v11', type='meta'), node('meta.userid.111', type='meta')]
+    client.get_nodes.side_effect = [stale, list(admin.identity_nodes('654321'))]
+    await dispatch(harness, 'user 654321 identity set')
+    # The old pair is removed first: read_identity rejects conflicting duplicates.
+    client.remove_nodes.assert_awaited_once()
+    client.add_nodes.assert_awaited_once()
+    assert '已写入并读回确认' in ' '.join(matcher.messages)
+
+
+async def test_identity_set_falls_back_to_the_platform_account(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.side_effect = [list(admin.identity_nodes('654321'))] * 2
+    # No resolver in this fixture, so the sender cannot be proven: the username
+    # falls back to the account rather than to a name we could not verify.
+    await dispatch(harness, 'user 654321 identity set')
+    client.create_user.assert_awaited_once_with(subject_for_user('654321'), '654321')
+
+
+async def test_identity_info_reports_when_no_account_is_recorded(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.return_value = []
+    await dispatch(harness, 'user 654321 identity info')
+    assert '没有记录平台账号' in ' '.join(matcher.messages)
+    client.add_nodes.assert_not_awaited()
+
+
+async def test_identity_set_uses_the_nickname_only_for_the_sender_itself(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+    client, gate, matcher, bot, event = harness
+
+    class Self:
+        async def resolve(self, bot, event):
+            return Identity(user_id='654321', platform='onebot_v11')
+
+    set_resolver(Self())
+    me = SimpleNamespace(sender=SimpleNamespace(nickname='  小  明\n '))
+    try:
+        client.get_nodes.side_effect = [list(admin.identity_nodes('654321'))] * 2
+        await admin._dispatch(bot, me, matcher, ['user', '654321', 'identity', 'set'])
+        # Control characters and stray whitespace never reach the official name.
+        client.create_user.assert_awaited_once_with(subject_for_user('654321'), '小  明')
+    finally:
+        set_resolver(None)
+
+async def test_identity_set_accepts_an_explicit_username_for_others(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.side_effect = [list(admin.identity_nodes('654321'))] * 2
+    # An operator may label somebody else on purpose; the argument is used as-is
+    # after cleaning, so no nickname lookup can override it.
+    await dispatch(harness, 'user 654321 identity set "  值班 管理员  "')
+    client.create_user.assert_awaited_once()
+    assert client.create_user.await_args.args[1] == '值班 管理员'
