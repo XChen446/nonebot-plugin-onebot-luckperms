@@ -159,6 +159,16 @@ HELP = """官方 LuckPerms 管理命令。权限由官方服务计算，这里�
   /lp user <用户> parent add|remove <组名> [上下文 ...]
   /lp user <用户> parent info|clear [上下文 ...]
 
+元数据：与官方 meta 命令一一对应，prefix/suffix 的键里带优先级
+  /lp user <用户> meta info | clear
+  /lp user <用户> meta set|unset <键> [值] [上下文 ...]
+  /lp user <用户> meta settemp <键> <值> <时长> [上下文 ...]
+  /lp user <用户> meta unsettemp <键> [上下文 ...]
+  /lp user <用户> meta addprefix|addsuffix <文本> [上下文 ...]
+  /lp user <用户> meta setprefix|setsuffix <优先级> <文本> [上下文 ...]
+  /lp user <用户> meta removeprefix|removesuffix <优先级> [上下文 ...]
+  以及对应的 addtemp|settemp|removetemp prefix|suffix
+
 其它
   /lp createuser|deleteuser|creategroup|deletegroup|createtrack|deletetrack <名字>
   /lp listusers|listgroups|listtracks
@@ -230,6 +240,31 @@ def _username(value):
     return cleaned[:16]
 
 
+def _meta_segment(value, label, limit=64):
+    """One dot-free segment: meta keys and values are joined by dots in the node key."""
+    if not isinstance(value, str) or not value or "." in value:
+        raise CommandUsageError(f"{label}须为非空且不含点号的字符串")
+    if any(ord(c) < 32 or ord(c) == 127 for c in value) or len(value) > limit:
+        raise CommandUsageError(f"{label}含控制字符或超过 {limit} 字符")
+    return value
+
+
+def _meta_text(value, limit=256):
+    """Prefix/suffix text: free text, but never a line break or a control character."""
+    if not isinstance(value, str) or not value.strip():
+        raise CommandUsageError("文本不能为空")
+    cleaned = "".join(c for c in value if ord(c) >= 32 and ord(c) != 127)
+    if len(cleaned) > limit:
+        raise CommandUsageError(f"文本不能超过 {limit} 字符")
+    return cleaned
+
+
+def _meta_priority(value):
+    if not isinstance(value, str) or not value.isdigit() or int(value) > 2147483647:
+        raise CommandUsageError("优先级须为 0 到 2147483647 的整数")
+    return int(value)
+
+
 def _subject(value):
     if value.startswith("uuid:"):
         try:
@@ -270,9 +305,10 @@ def _parse_duration(value):
 
 
 def _permission_key(key):
-    # Official special-node parsers use case-insensitive markers. This is an
-    # authorization boundary, not a permission evaluator: conservatively reject
-    # all reserved categories even when their remainder is malformed.
+    # Official special-node parsers use case-insensitive markers. Weight,
+    # displayname, inheritance and meta have their own commands now, so routing
+    # them through permission set would create a node the official evaluator
+    # never treats as a permission.
     reserved = ("group.", "weight.", "displayname.", "meta.", "prefix.", "suffix.")
     if key.lower().startswith(reserved):
         raise CommandUsageError("permission操作不能管理继承/weight/display/meta/prefix/suffix节点；使用对应授权命令")
@@ -456,7 +492,7 @@ async def _dispatch(bot, event, matcher, parts):
         if cmd == "track":
             supported |= {"set", "append", "remove", "clear"}
         else:
-            supported |= {"permission", "parent", "check"}
+            supported |= {"permission", "parent", "check", "meta"}
             if cmd == "user":
                 supported |= {"promote", "demote", "identity"}
             else:
@@ -465,10 +501,12 @@ async def _dispatch(bot, event, matcher, parts):
             await matcher.send("这个操作需要单独部署处理：官方 REST 没有对应的安全契约。用 /lp help 查看可用命令。")
             return
         suffix = action
-        if action in {"permission", "parent"}:
+        if action in {"permission", "parent", "meta"}:
             _need(tail, 1, "这里还需要一个子操作（如 info、set）。用 /lp help 查看用法")
             sub = tail[0].lower()
             valid = {"info", "set", "unset", "settemp", "unsettemp", "check"} if action == "permission" else {"info", "add", "remove", "set", "clear"}
+            if action == "meta":
+                valid = set(META_ACTIONS)
             if sub not in valid:
                 await matcher.send("不支持这个子操作。用 /lp help 查看用法。")
                 return
@@ -574,6 +612,8 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=N
         return await _cmd_check(matcher, client, entity_id, args[0], args[1:], kind=kind)
     if action == "identity":
         return await _cmd_identity(matcher, client, entity_id, selector, args, nickname)
+    if action == "meta":
+        return await _cmd_meta(matcher, client, entity_id, kind == "user", args)
     if action in {"create", "delete", "info"}:
         _need(args, 0, f"{action}", 0)
         if action == "create":
@@ -640,6 +680,111 @@ async def _cmd_entity(matcher, client, kind, entity_id, action, args, selector=N
         nodes = await _run(matcher, "preread", client.get_nodes, kind, entity_id, entity=True)
         old = [n for n in nodes if n.type == ("weight" if action == "setweight" else "display_name") and n.key.lower().startswith(prefix) and n.expiry is None and _context_key(n.contexts) == _context_key(context)]
         await _replace_selected(matcher, client, kind, entity_id, old, PermissionNode(key=prefix + value, contexts=context))
+
+
+META_ACTIONS = ("info", "set", "unset", "settemp", "unsettemp", "clear",
+                "addprefix", "setprefix", "removeprefix",
+                "addsuffix", "setsuffix", "removesuffix",
+                "addtempprefix", "settempprefix", "removetempprefix",
+                "addtempsuffix", "settempsuffix", "removetempsuffix")
+
+
+def _meta_parts(action):
+    """Split one meta sub-action into (kind, operation, temporary).
+
+    Names are fixed by META_ACTIONS, so the split is literal rather than a search:
+    "unsettemp" must not be read as an unset of a key called "temp".
+    """
+    for node_type in ("prefix", "suffix"):
+        if action.endswith(node_type):
+            stem = action[: -len(node_type)]
+            temporary = stem.endswith("temp")
+            return node_type, stem[: -4] if temporary else stem, temporary
+    temporary = action.endswith("temp")
+    return "meta", action[: -4] if temporary else action, temporary
+
+
+def _meta_slice(action, tail):
+    """Context offset, duration offset and whether a duration is expected."""
+    _, operation, temporary = _meta_parts(action)
+    node_type, _, _ = _meta_parts(action)
+    if node_type != "meta":
+        if operation == "remove":
+            return len(tail), None, None
+        if operation == "add":
+            return (2 if temporary else 1), (1 if temporary else None), temporary
+        return (3 if temporary else 2), (2 if temporary else None), temporary
+    if operation == "unset":
+        return len(tail), None, None
+    return (3 if temporary else 2), (2 if temporary else None), temporary
+
+
+async def _cmd_meta(matcher, client, entity_id, is_user, args):
+    kind = "user" if is_user else "group"
+    _need(args, 1, "meta info|set|unset|settemp|unsettemp|clear|add|set|remove prefix|suffix ...")
+    action = args[0].lower()
+    tail = args[1:]
+    if action not in META_ACTIONS:
+        raise CommandUsageError("不支持这个 meta 操作。用 /lp help 查看用法。")
+    node_type, operation, temporary = _meta_parts(action)
+    nodes = await _run(matcher, "preread", client.get_nodes, kind, entity_id, entity=True)
+
+    if node_type == "meta" and operation in {"info", "clear"}:
+        _need(tail, 0, f"meta {operation}", 0)
+        existing = [n for n in nodes if n.type in {"meta", "prefix", "suffix"}]
+        if operation == "info":
+            await matcher.send(_dump([n.to_payload() for n in existing]))
+            return
+        return await _remove_selected(matcher, client, kind, entity_id, existing)
+
+    context_at, duration_at, needs_duration = _meta_slice(action, tail)
+    if needs_duration:
+        _need(tail, context_at, f"meta {action} 还需要一个时长")
+    context = _parse_context(tail[context_at:])
+
+    if node_type == "meta":
+        _need(tail, 1, f"meta {action} <键> [值]")
+        key = _meta_segment(tail[0], "键")
+        selected = [n for n in nodes if n.type == "meta"
+                    and len(p := n.key.split(".")) == 3 and p[0] == "meta" and p[1] == key
+                    and (n.expiry is not None) == temporary
+                    and _context_key(n.contexts) == _context_key(context)]
+        if operation == "unset":
+            return await _remove_selected(matcher, client, kind, entity_id, selected)
+        _need(tail, context_at, f"meta {action} <键> <值>")
+        node = PermissionNode(
+            key=f"meta.{key}.{_meta_text(tail[1])}",
+            expiry=int(time.time()) + _parse_duration(tail[duration_at]) if needs_duration else None,
+            contexts=context, type="meta")
+        return await _replace_selected(matcher, client, kind, entity_id, selected, node)
+
+    # Prefix/suffix: the priority lives inside the key, so "set" replaces that
+    # priority, "add" appends above everything already stored, "remove" drops it.
+    if operation == "remove":
+        _need(tail, 1, f"meta {action} <优先级>")
+        priority = str(_meta_priority(tail[0]))
+        chosen = [n for n in nodes if n.type == node_type and n.key.split(".")[1] == priority
+                  and (n.expiry is not None) == temporary
+                  and _context_key(n.contexts) == _context_key(context)]
+        return await _remove_selected(matcher, client, kind, entity_id, chosen)
+    if operation == "add":
+        _need(tail, 1, f"meta {action} <文本>")
+        text = _meta_text(tail[0])
+        peers = [n for n in nodes if n.type == node_type
+                 and _context_key(n.contexts) == _context_key(context)]
+        priority = str(max([int(n.key.split(".")[1]) for n in peers], default=0) + 1)
+        selected = []
+    else:
+        _need(tail, 2, f"meta {action} <优先级> <文本>")
+        priority, text = str(_meta_priority(tail[0])), _meta_text(tail[1])
+        selected = [n for n in nodes if n.type == node_type and n.key.split(".")[1] == priority
+                    and (n.expiry is not None) == temporary
+                    and _context_key(n.contexts) == _context_key(context)]
+    node = PermissionNode(
+        key=f"{node_type}.{priority}.{text}",
+        expiry=int(time.time()) + _parse_duration(tail[duration_at]) if needs_duration else None,
+        contexts=context, type=node_type)
+    return await _replace_selected(matcher, client, kind, entity_id, selected, node)
 
 
 async def _remove_selected(matcher, client, kind, entity_id, selected):

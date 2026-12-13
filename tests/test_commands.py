@@ -382,3 +382,89 @@ async def test_identity_set_accepts_an_explicit_username_for_others(harness):
     await dispatch(harness, 'user 654321 identity set "  值班 管理员  "')
     client.create_user.assert_awaited_once()
     assert client.create_user.await_args.args[1] == '值班 管理员'
+
+async def test_meta_set_writes_the_key_into_the_node_and_replaces_same_key(harness):
+    client, gate, matcher, bot, event = harness
+    stale = node('meta.title.Old', type='meta')
+    client.get_nodes.return_value = [stale]
+    await dispatch(harness, 'user 654321 meta set title New')
+    # Same key must not coexist: the old value is removed before the new node.
+    client.remove_nodes.assert_awaited_once_with('user', subject_for_user('654321'), [stale])
+    written = client.add_nodes.await_args.args[2][0]
+    assert written.key == 'meta.title.New' and written.type == 'meta'
+
+
+async def test_meta_set_requests_its_own_sub_permission(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.return_value = []
+    await dispatch(harness, 'user 654321 meta set title New')
+    gate.assert_awaited_with(bot, event, 'luckperms.user.meta.set')
+
+
+async def test_meta_unset_removes_only_that_key(harness):
+    client, gate, matcher, bot, event = harness
+    keep = node('meta.other.value', type='meta')
+    drop = node('meta.title.Old', type='meta')
+    client.get_nodes.return_value = [keep, drop]
+    await dispatch(harness, 'user 654321 meta unset title')
+    client.remove_nodes.assert_awaited_once_with('user', subject_for_user('654321'), [drop])
+
+
+async def test_meta_settemp_carries_an_expiry(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.return_value = []
+    await dispatch(harness, 'user 654321 meta settemp title New 1h')
+    written = client.add_nodes.await_args.args[2][0]
+    assert written.key == 'meta.title.New' and written.expiry is not None
+
+
+async def test_meta_prefix_is_an_independent_node_type_with_priority_in_the_key(harness):
+    client, gate, matcher, bot, event = harness
+    same_priority = node('prefix.5.Old', type='prefix')
+    client.get_nodes.return_value = [same_priority]
+    await dispatch(harness, 'user 654321 meta setprefix 5 New')
+    written = client.add_nodes.await_args.args[2][0]
+    assert written.key == 'prefix.5.New' and written.type == 'prefix'
+    client.remove_nodes.assert_awaited_once_with('user', subject_for_user('654321'), [same_priority])
+
+
+async def test_meta_addprefix_puts_the_new_text_last(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.return_value = [node('prefix.7.Existing', type='prefix')]
+    await dispatch(harness, 'user 654321 meta addprefix Added')
+    written = client.add_nodes.await_args.args[2][0]
+    # "add" appends, so the priority must sit above what is already stored.
+    assert written.key == 'prefix.8.Added'
+
+
+async def test_meta_removeprefix_and_clear_touch_only_their_own_nodes(harness):
+    client, gate, matcher, bot, event = harness
+    prefix = node('prefix.5.Old', type='prefix')
+    kept = node('meta.title.keep', type='meta')
+    client.get_nodes.return_value = [prefix, kept]
+    await dispatch(harness, 'user 654321 meta removeprefix 5')
+    client.remove_nodes.assert_awaited_once_with('user', subject_for_user('654321'), [prefix])
+
+
+async def test_meta_rejects_a_key_that_would_break_the_node_split(harness):
+    client, gate, matcher, bot, event = harness
+    with pytest.raises(admin.CommandUsageError):
+        await dispatch(harness, 'user 654321 meta set "a.b" value')
+    client.add_nodes.assert_not_awaited()
+
+async def test_group_meta_uses_the_group_permission_family(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.return_value = []
+    await dispatch(harness, 'group staff meta set title New')
+    gate.assert_awaited_with(bot, event, 'luckperms.group.meta.set')
+    written = client.add_nodes.await_args.args[2][0]
+    assert written.key == 'meta.title.New' and written.type == 'meta'
+
+
+async def test_temp_prefix_carries_priority_text_and_expiry(harness):
+    client, gate, matcher, bot, event = harness
+    client.get_nodes.return_value = []
+    await dispatch(harness, 'user 654321 meta settempprefix 9 VIP 1d')
+    written = client.add_nodes.await_args.args[2][0]
+    assert written.key == 'prefix.9.VIP' and written.type == 'prefix'
+    assert written.expiry is not None
