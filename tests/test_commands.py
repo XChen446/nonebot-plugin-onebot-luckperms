@@ -470,102 +470,88 @@ async def test_temp_prefix_carries_priority_text_and_expiry(harness):
     assert written.expiry is not None
 
 
-async def test_lazy_registration_writes_identity_only_once_per_subject(harness):
-    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+async def test_register_subject_writes_identity_and_username_once(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity
     client, gate, matcher, bot, event = harness
     admin._registered_subjects.clear()
-
-    class Resolver:
-        async def resolve(self, bot, event):
-            return Identity(user_id='654321', platform='onebot_v11')
-
-    set_resolver(Resolver())
+    identity = Identity(user_id='654321', platform='onebot_v11')
+    subject = subject_for_user('654321')
     me = SimpleNamespace(sender=SimpleNamespace(nickname='小明'))
-    try:
-        client.get_nodes.return_value = []
-        await admin._handler(bot, me, matcher, _Arg('listusers'))
-        # First use registers the account and the nickname behind it.
-        client.add_nodes.assert_awaited_once()
-        assert client.create_user.await_args.args[1] == '小明'
-        # The process remembers it, so a second command writes nothing.
-        client.add_nodes.reset_mock()
-        client.create_user.reset_mock()
-        await admin._handler(bot, me, matcher, _Arg('listusers'))
-        client.add_nodes.assert_not_awaited()
-        client.create_user.assert_not_awaited()
-    finally:
-        set_resolver(None)
-        admin._registered_subjects.clear()
+    await admin._register_subject(identity, subject, me)
+    client.create_user.assert_awaited_once_with(subject, '小明')
+    client.add_nodes.assert_awaited_once()
+    # A second lookup in the same process writes nothing at all.
+    client.create_user.reset_mock()
+    client.add_nodes.reset_mock()
+    await admin._register_subject(identity, subject, me)
+    client.create_user.assert_not_awaited()
+    client.add_nodes.assert_not_awaited()
+    admin._registered_subjects.clear()
 
 
-async def test_lazy_registration_does_not_cache_a_failed_attempt(harness):
-    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
+async def test_register_subject_falls_back_to_the_account_without_a_nickname(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity
     client, gate, matcher, bot, event = harness
     admin._registered_subjects.clear()
+    await admin._register_subject(Identity(user_id='654321', platform='onebot_v11'),
+                                  subject_for_user('654321'), SimpleNamespace(sender=None))
+    assert client.create_user.await_args.args[1] == '654321'
+    admin._registered_subjects.clear()
+
+
+async def test_register_subject_failure_is_not_cached_so_it_retries(harness):
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity
+    client, gate, matcher, bot, event = harness
+    admin._registered_subjects.clear()
+    identity = Identity(user_id='654321', platform='onebot_v11')
+    subject = subject_for_user('654321')
+    client.create_user.side_effect = BackendError('storage down')
+    await admin._register_subject(identity, subject, SimpleNamespace(sender=None))
+    assert subject not in admin._registered_subjects
+    client.create_user.side_effect = None
+    client.create_user.return_value = {'outcomes': ['CLEAN_INSERT']}
+    await admin._register_subject(identity, subject, SimpleNamespace(sender=None))
+    assert subject in admin._registered_subjects
+    admin._registered_subjects.clear()
+
+
+async def test_the_hook_is_installed_on_the_authorization_path():
+    from nonebot_plugin_onebot_luckperms.adapter import permission as permission_adapter
+    admin.register_admin_commands()
+    # Every command, permission object and the editor resolve a subject here, so
+    # installation must happen with command registration rather than on a matcher.
+    assert permission_adapter._subject_observer is admin._register_subject
+
+
+
+
+
+async def test_a_subject_lookup_reaches_registration_through_check_permission(harness, monkeypatch):
+    from nonebot_plugin_onebot_luckperms.adapter import permission as permission_adapter
+    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity
+    from nonebot_plugin_onebot_luckperms.backend.models import PermissionDecision
+    client, gate, matcher, bot, event = harness
+    seen = []
+
+    async def observer(identity, subject_id, event):
+        seen.append(subject_id)
 
     class Resolver:
         async def resolve(self, bot, event):
             return Identity(user_id='654321', platform='onebot_v11')
 
-    set_resolver(Resolver())
-    try:
-        client.create_user.side_effect = BackendError('storage down')
-        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
-        # A failed attempt must not claim the subject, otherwise it never retries.
-        assert subject_for_user('654321') not in admin._registered_subjects
-        client.create_user.side_effect = None
-        client.create_user.return_value = {'outcomes': ['CLEAN_INSERT']}
-        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
-        assert subject_for_user('654321') in admin._registered_subjects
-    finally:
-        set_resolver(None)
-        admin._registered_subjects.clear()
+    async def contexts(bot, event, base, extra, timeout):
+        return base
 
-async def test_lazy_registration_never_fails_the_command(harness):
-    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
-    client, gate, matcher, bot, event = harness
-    admin._registered_subjects.clear()
-
-    class Resolver:
-        async def resolve(self, bot, event):
-            return Identity(user_id='654321', platform='onebot_v11')
-
-    set_resolver(Resolver())
-    try:
-        client.get_nodes.side_effect = BackendError('storage down')
-        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
-        assert matcher.messages  # the command itself still answered
-    finally:
-        set_resolver(None)
-        admin._registered_subjects.clear()
-
-class _Arg:
-    """Minimal CommandArg stand-in: _handler only reads plain text from it."""
-
-    def __init__(self, text):
-        self._text = text
-
-    def extract_plain_text(self):
-        return self._text
-
-async def test_lazy_registration_treats_a_missing_user_as_new_not_as_failure(harness):
-    from nonebot_plugin_onebot_luckperms.adapter.identity import Identity, set_resolver
-    from nonebot_plugin_onebot_luckperms.backend.models import BackendHTTPError
-    client, gate, matcher, bot, event = harness
-    admin._registered_subjects.clear()
-
-    class Resolver:
-        async def resolve(self, bot, event):
-            return Identity(user_id='654321', platform='onebot_v11')
-
-    set_resolver(Resolver())
-    try:
-        client.get_nodes.side_effect = BackendHTTPError(404)
-        await admin._handler(bot, SimpleNamespace(sender=None), matcher, _Arg('listusers'))
-        # 404 means "never stored", which is the case registration exists for.
-        client.create_user.assert_awaited_once_with(subject_for_user('654321'), '654321')
-        client.add_nodes.assert_awaited_once()
-        assert subject_for_user('654321') in admin._registered_subjects
-    finally:
-        set_resolver(None)
-        admin._registered_subjects.clear()
+    # The harness replaces check_permission itself, so drive the core that holds
+    # prepare(), substituting only the transport, resolver and context collector.
+    monkeypatch.setattr(permission_adapter, 'get_backend', lambda: client)
+    monkeypatch.setattr(permission_adapter, 'get_resolver', lambda: Resolver())
+    monkeypatch.setattr(permission_adapter, 'collect_contexts', contexts)
+    monkeypatch.setattr(permission_adapter, '_subject_observer', observer)
+    client.check.return_value = PermissionDecision('true')
+    looked_up = SimpleNamespace(self_id='900')
+    result = await permission_adapter._check_result_core(looked_up, event, ('plugin.x',), 'single', None)
+    assert result.allowed
+    # Registration sees precisely the subject the authorization resolved.
+    assert seen == [subject_for_user('654321')]

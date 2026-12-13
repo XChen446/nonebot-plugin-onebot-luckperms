@@ -350,6 +350,9 @@ async def _check_lp(bot, event, matcher, node_key):
 
 def register_admin_commands():
     global CLP
+    # Every authorization resolves a subject through the permission adapter, so
+    # registering there also covers people who never run a command themselves.
+    permission_adapter.set_subject_observer(_register_subject)
     if CLP is None:
         CLP = on_command("lp", aliases={"luckperms"}, block=True)
         CLP.handle()(_handler)
@@ -358,42 +361,31 @@ def register_admin_commands():
 _registered_subjects: set[str] = set()
 
 
-async def _register_sender(bot, event):
-    """Record the sender's account the first time they actually use the plugin.
+async def _register_subject(identity, subject_id, event=None):
+    """Record a subject the first time the plugin has to look one up.
 
-    Registration is lazy on purpose: a message hook would write a user for every
-    passer-by, while a user who runs a command has already shown they exist here.
-    One process keeps the set, so a restart costs at most one read per active user.
+    Hooked onto the permission check rather than the command entry point: any
+    authorization, from any source, resolves a subject here, so this covers
+    people who never type a command at all. One process keeps the set.
     """
     client = get_backend()
-    if client is None:
-        return
-    try:
-        from ..adapter.identity import get_resolver, subject_uuid
-        resolver = get_resolver()
-        if resolver is None:
-            return
-        identity = await resolver.resolve(bot, event)
-        subject = subject_uuid(identity)
-    except Exception:
-        return
-    if subject in _registered_subjects:
+    if client is None or subject_id in _registered_subjects:
         return
     try:
         # No read: both writes are idempotent (create-or-update, set semantics), so
         # registering costs one write pair per subject per process and never
-        # disturbs the command's own read path.
+        # disturbs the caller's own read path.
         nickname = getattr(getattr(event, "sender", None), "nickname", None)
         label = _username(nickname) if isinstance(nickname, str) and nickname.strip() else _username(identity.user_id)
-        await client.create_user(subject, label)
-        await client.add_nodes("user", subject,
+        await client.create_user(subject_id, label)
+        await client.add_nodes("user", subject_id,
                                list(identity_nodes(identity.user_id, identity.platform)))
-    except Exception as exc:
-        # A best-effort bookkeeping write must never fail the command that caused
-        # it; the fault is still recorded so it is not silent.
+    except Exception:
+        # A best-effort bookkeeping write must never fail the check that caused
+        # it; the fault is recorded so it is not silent.
         report_fault(Fault("unavailable", "identity", "command"), OperationResult("unknown", True))
         return
-    _registered_subjects.add(subject)
+    _registered_subjects.add(subject_id)
 
 
 async def _handler(bot: Bot, event: Event, matcher: Matcher, arg=CommandArg()):
@@ -401,8 +393,6 @@ async def _handler(bot: Bot, event: Event, matcher: Matcher, arg=CommandArg()):
     tracker = feedback.tracker
     try:
         parts = shlex.split(arg.extract_plain_text().strip()) or ["help"]
-        if parts[0].lower() not in {"help", "?"}:
-            await _register_sender(bot, event)
         await _dispatch(bot, event, feedback, parts)
     except asyncio.CancelledError:
         raise

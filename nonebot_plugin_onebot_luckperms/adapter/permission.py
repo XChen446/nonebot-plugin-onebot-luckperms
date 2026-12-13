@@ -21,6 +21,20 @@ from .context import (LPContext, set_context, _CheckBox, _check_box, _lp_context
 from .identity import Identity, canonical_platform, get_resolver, subject_uuid
 
 
+_subject_observer = None
+
+
+def set_subject_observer(observer) -> None:
+    """Install a hook that sees every subject the plugin resolves for a check.
+
+    Every authorization path - chat commands, the editor, NoneBot Permission
+    objects - passes through ``prepare()`` below, so this is the one place where
+    "the plugin just had to look somebody up" is observable.
+    """
+    global _subject_observer
+    _subject_observer = observer
+
+
 def _node_keys(node_keys: tuple[str, ...]) -> tuple[str, ...]:
     if not node_keys or any(not isinstance(k, str) or not k or k != k.strip() for k in node_keys):
         raise ValueError("at least one nonempty permission key is required")
@@ -71,6 +85,16 @@ async def _check_result_core(bot: Bot, event: Event, node_keys: tuple[str, ...],
             return identity, subject_id, QueryOptions(mode="contextual", contexts=ctx)
 
         identity, subject_id, options = await asyncio.wait_for(prepare(), timeout=timeout)
+        observer = _subject_observer
+        if observer is not None:
+            try:
+                await observer(identity, subject_id, event)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                # Recording who was looked up is auxiliary: it must never decide
+                # the authorization result or replace the real fault.
+                pass
         phase, category = "permission_check", "internal"
         # No short-circuit: a transport/protocol failure in any requested check
         # denies the entire facade, even if another permission returned true.
