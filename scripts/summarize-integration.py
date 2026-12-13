@@ -26,7 +26,7 @@ PUBLIC_SELECTORS = {
         r'tests/test_editor_official_safety\.py::test_official_safety_changed_unsupported_inheritance_first_stage\[(?:add|remove)-(?:temporary|false)\]',
     ),
     'security': (
-        r'tests/test_editor_official_security\.py::test_enabled_argument_and_group_membership_preflight',
+        r'tests/test_editor_official_security\.py::test_enabled_group_membership_preflight',
     ),
 }
 

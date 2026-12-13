@@ -70,7 +70,7 @@ SAFETY = {"tests/test_editor_official_safety.py::" + n: cost for n, cost in (
     *[("test_official_safety_changed_unsupported_inheritance_first_stage[" + op + "-" + v + "]", 2)
       for op in ("add", "remove") for v in ("temporary", "false")],
     ("test_official_safety_unknown_session", 0))}
-SECURITY = {"tests/test_editor_official_security.py::test_enabled_argument_and_group_membership_preflight": 5}
+SECURITY = {"tests/test_editor_official_security.py::test_enabled_group_membership_preflight": 5}
 COSTS = {**dict.fromkeys(REST + MANAGED[:2], 0), MANAGED[2]: 2, **CORE, **SAFETY, **SECURITY}
 FLAGS = ("OBLP_INTEGRATION_ALLOW_WRITES", "OBLP_INTEGRATION_ALLOW_BUILTIN_RESET",
          "OBLP_EDITOR_INTEGRATION_ALLOW_WRITES", "OBLP_EDITOR_CHAT_ALLOW_WRITES",
