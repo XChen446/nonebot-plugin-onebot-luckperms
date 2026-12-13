@@ -696,7 +696,8 @@ class EditorBridgeClient:
     async def create_session(self, owner: str, bot_id: str, contexts: ContextSet,
                              scope: Mapping, known_permissions: Iterable[str] = (), *,
                              realtime: bool | None = None,
-                             context_hints: Mapping[str, Iterable[str]] | None = None) -> dict:
+                             context_hints: Mapping[str, Iterable[str]] | None = None,
+                             members: Iterable[Mapping] = ()) -> dict:
         """Create a session; None preserves the server's default mode."""
         if realtime is not None and type(realtime) is not bool:
             raise ValueError("realtime must be bool or None")
@@ -720,6 +721,18 @@ class EditorBridgeClient:
                     hints[_text(key, "context hint key", limit=32)] = cleaned
             if hints:
                 payload["contextHints"] = hints
+        if members:
+            # Display entries only. The bridge loads each one with the name as a
+            # hint, so a member who was never registered still shows a readable
+            # label instead of a bare subject UUID, and nothing is written.
+            entries = []
+            for member in members:
+                if not isinstance(member, Mapping):
+                    raise ValueError("members must be mappings")
+                entries.append({"id": _text(member["id"], "member id", limit=64),
+                                "name": _text(member["name"], "member name", limit=16)})
+            if entries:
+                payload["members"] = entries
         if realtime is not None:
             payload["realtime"] = realtime
         data = await self._request("POST", "/v1/editor/sessions", payload, statuses=(200, 201))

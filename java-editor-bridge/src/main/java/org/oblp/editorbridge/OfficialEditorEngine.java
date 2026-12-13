@@ -207,8 +207,34 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     /** Null when the holder does not exist yet: a proposal may create it. */
     private PermissionHolder loadOrNull(PermissionHolderIdentifier id) {try{return load(id);}catch(BridgeError e){if("holder_missing".equals(e.code))return null;throw e;}}
     private Set<Node> nodes(PermissionHolder h) {return Set.copyOf(h.normalData().asSet());}
+    /**
+     * Append members reported by the caller so the page can show them.
+     *
+     * These are display entries, not registrations: the username is passed to the
+     * storage loader as a hint, which sets it on the in-memory holder without
+     * writing anything. A member who already exists keeps its stored name, and an
+     * id already present is skipped, so nothing is duplicated or overwritten.
+     */
+    private void appendMembers(JsonObject body,List<PermissionHolder> holders) {
+        if(!body.has("members"))return;
+        var array=body.get("members");
+        if(!array.isJsonArray())throw BridgeError.bad("members must be an array");
+        Set<String> present=new LinkedHashSet<>();
+        for(var holder:holders)present.add(holder.getIdentifier().getType()+":"+holder.getIdentifier().getName());
+        for(var item:array.getAsJsonArray()){
+            if(!item.isJsonObject())throw BridgeError.bad("member must be an object");
+            var entry=item.getAsJsonObject();fields(entry,"id","name");
+            String id=string(entry,"id");UUID uuid;
+            try{uuid=UUID.fromString(id);}catch(Exception invalid){throw BridgeError.bad("Invalid member id");}
+            String name=string(entry,"name");
+            if(name.isEmpty()||name.length()>16||name.chars().anyMatch(c->c<32||c==127))throw BridgeError.bad("Invalid member name");
+            if(!present.add("user:"+uuid))continue;
+            if(holders.size()>=500)throw new BridgeError(413,"holder_limit","Holder count exceeds 500");
+            holders.add(await(plugin.getStorage().loadUser(uuid,name)));
+        }
+    }
     @Override public JsonObject create(JsonObject body) {
-        ready();fields(body,"owner","botId","contexts","scope","knownPermissions","realtime","contextHints");if(body.has("contextHints"))contextHints(body.get("contextHints"));if(body.has("realtime")&&(!body.get("realtime").isJsonPrimitive()||!body.get("realtime").getAsJsonPrimitive().isBoolean()))throw BridgeError.bad("realtime must be boolean");boolean useRealtime=!body.has("realtime")||body.get("realtime").getAsBoolean();UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);var s=sender(owner,ctx);require(s,"luckperms.editor");
+        ready();fields(body,"owner","botId","contexts","scope","knownPermissions","realtime","contextHints","members");if(body.has("contextHints"))contextHints(body.get("contextHints"));if(body.has("realtime")&&(!body.get("realtime").isJsonPrimitive()||!body.get("realtime").getAsJsonPrimitive().isBoolean()))throw BridgeError.bad("realtime must be boolean");boolean useRealtime=!body.has("realtime")||body.get("realtime").getAsBoolean();UUID owner=owner(body);String bot=string(body,"botId");var ctx=contexts(body);var s=sender(owner,ctx);require(s,"luckperms.editor");
         if(!body.has("scope")||!body.get("scope").isJsonObject())throw BridgeError.bad("scope object required");JsonObject scope=body.getAsJsonObject("scope");fields(scope,"type","id");String type=string(scope,"type");List<PermissionHolder> holders=new ArrayList<>();
         if(type.equals("global")) {
             if(scope.has("id"))throw BridgeError.bad("Global scope has no id");await(plugin.getStorage().loadAllGroups());
@@ -224,6 +250,9 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
         } else throw BridgeError.bad("Unknown scope");
         if(holders.size()>500)throw new BridgeError(413,"holder_limit","Holder count exceeds 500");
         CommandPermission editorPermission=type.equals("user")?CommandPermission.USER_EDITOR:type.equals("group")?CommandPermission.GROUP_EDITOR:CommandPermission.EDITOR;
+        // Display-only members join before the permission pass, so the official
+        // holder checks apply to them exactly as they do to the stored ones.
+        if(type.equals("global"))appendMembers(body,holders);
         for(var h:holders)if(ArgumentPermissions.checkViewPerms(plugin,s,editorPermission,h)||ArgumentPermissions.checkGroup(plugin,s,h,ImmutableContextSet.empty()))throw new BridgeError(403,"argument_permission_denied","Official editor view/group permission denied");
         synchronized(applyLock) {
             if(closed)throw new BridgeError(503,"engine_closed","Bridge closed");if(sessions.size()>=cap)throw new BridgeError(503,"session_limit","Session capacity reached");

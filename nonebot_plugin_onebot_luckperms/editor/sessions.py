@@ -18,7 +18,7 @@ from uuid import UUID
 
 from ..adapter import context as context_adapter
 from ..adapter import permission as permission_adapter
-from ..adapter.identity import canonical_platform, subject_uuid
+from ..adapter.identity import canonical_platform, get_resolver, subject_for_user, subject_uuid
 from ..backend.models import ContextSet
 from ..core.registry import NodeRegistry
 from ..message import msg, format_fault, report_fault
@@ -91,7 +91,7 @@ def _failure(error: Exception, phase: str) -> OperationResult:
 class EditorBridge(Protocol):
     async def create_session(self, owner: str, bot_id: str, contexts: ContextSet,
                              scope: Mapping, known_permissions=(), *,
-                             context_hints=None) -> dict: ...
+                             context_hints=None, members=()) -> dict: ...
     async def apply(self, session_id: str, code: str, owner: str,
                     bot_id: str, contexts: ContextSet) -> dict: ...
     async def trust(self, session_id: str, nonce: str, owner: str,
@@ -477,6 +477,50 @@ class EditorSessionManager:
             pass
         return {key: sorted(values) for key, values in hints.items() if values}
 
+    async def _identity_of(self, bot, event):
+        try:
+            resolver = get_resolver()
+            return await resolver.resolve(bot, event) if resolver is not None else None
+        except Exception:
+            return None
+
+    async def _display_members(self, bot, event, identity) -> list:
+        """Current people whose subjects can be offered in the page list.
+
+        Display only: the bridge loads each entry with its name as a hint and
+        writes nothing, so an unregistered member appears by label rather than as
+        a bare subject. A group message contributes that room members; a private
+        message contributes just the sender.
+        """
+        people = []
+        group_id = getattr(identity, "group_id", None) if identity is not None else None
+        try:
+            if group_id:
+                members = await bot.get_group_member_list(group_id=int(group_id))
+                for entry in members if isinstance(members, list) else []:
+                    if not isinstance(entry, dict):
+                        continue
+                    user_id = entry.get("user_id")
+                    if not isinstance(user_id, int) or isinstance(user_id, bool):
+                        continue
+                    name = entry.get("card") or entry.get("nickname") or ""
+                    people.append((str(user_id), name.strip() if isinstance(name, str) else ""))
+            if identity is not None:
+                people.append((identity.user_id, ""))
+        except Exception:
+            # A transport that cannot list members still opens the editor; the
+            # list then offers only the sender.
+            people = [(identity.user_id, "")] if identity is not None else []
+        described = []
+        for user_id, name in people:
+            try:
+                subject = subject_for_user(user_id)
+            except Exception:
+                continue
+            label = name or user_id
+            label = "".join(c for c in label if ord(c) >= 32 and ord(c) != 127).strip()
+            described.append({"id": subject, "name": (label or user_id)[:16]})
+        return described
     async def _open(self, bot, event, scope: Mapping) -> str:
         binding = await self._authorize(bot, event, "luckperms.editor")
         if binding is None:
@@ -513,7 +557,8 @@ class EditorSessionManager:
                 data = await self.bridge.create_session(
                     owner, bot_id, contexts, scope,
                     known_permissions=tuple(info["key"] for info in NodeRegistry.list_all()),
-                    context_hints=await self._context_hints(bot, event, bot_id, owner))
+                    context_hints=await self._context_hints(bot, event, bot_id, owner),
+                    members=await self._display_members(bot, event, await self._identity_of(bot, event)))
                 session_id = data["sessionId"]
                 expiry = data["expiresAt"]
                 if (not isinstance(session_id, str) or not _CODE.fullmatch(session_id)
