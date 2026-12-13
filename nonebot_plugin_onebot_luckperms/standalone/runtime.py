@@ -404,9 +404,11 @@ class ManagedStandalone:
     async def _wait_ready(self, version):
         # A Jar whose extension refuses to load never listens on its port, so the
         # bridge probe cannot be trusted to succeed eventually. But a healthy
-        # bridge can take a while to come up on a loaded runner, so the give-up
-        # decision is time-based, not attempt-based.
-        bridge_probe_window = 15.0
+        # bridge can take a while to come up on a loaded machine, so the give-up
+        # decision is time-based, not attempt-based. LuckPerms itself needs ~29s
+        # to enable on a cold host before any extension can listen, so the window
+        # has to outlast that, not just the extension's own start-up.
+        bridge_probe_window = 60.0
         bridge_probe_started = None
         # Loopback probes keep trust_env=False even though artifact downloads
         # honour an environment proxy: this target is the owned 127.0.0.1 port,

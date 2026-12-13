@@ -122,8 +122,42 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
     static void validateTrustDelta(Set<Node> before,Set<Node> after,java.security.PublicKey key){try{String hash=Base64.getEncoder().encodeToString(java.security.MessageDigest.getInstance("SHA-1").digest(key.getEncoded()));Set<Node> exact=Set.of(me.lucko.luckperms.common.node.types.Meta.builder("lp-editor-key",hash).build());Set<Node> actual=new HashSet<>(after);actual.removeIf(n->!trustMeta(n));if(!withoutTrust(before).equals(withoutTrust(after))||!actual.equals(exact))throw new BridgeError(409,"trust_side_effect_conflict","Unexpected trust metadata or unrelated mutation");}catch(java.security.NoSuchAlgorithmException e){throw new IllegalStateException(e);}}
     static Set<Node> rebaseTarget(Set<Node> target,Set<Node> wire,Set<Node> effective){Set<Node> tw=new HashSet<>(target),ww=new HashSet<>(wire);tw.removeIf(n->!trustMeta(n));ww.removeIf(n->!trustMeta(n));if(!tw.equals(ww))throw new BridgeError(403,"trust_meta_tampered","Proposal modified trusted metadata");Set<Node> out=new HashSet<>(target);out.removeIf(OfficialEditorEngine::trustMeta);for(Node n:effective)if(trustMeta(n))out.add(n);return Set.copyOf(out);}
 
-    private synchronized void ready() {if(closed)throw new BridgeError(503,"engine_closed","Bridge closed");if(plugin!=null)return;var group=await(api.getGroupManager().loadGroup("default")).orElseThrow(()->new BridgeError(503,"backend_not_ready","Official initial storage is not ready; existing default group required"));plugin=me.lucko.luckperms.common.api.implementation.ApiGroup.cast(group).getPlugin();}
-    @Override public String luckPermsVersion() {return api.getPluginMetadata().getVersion();}
+    private synchronized void ready() {if(closed)throw new BridgeError(503,"engine_closed","Bridge closed");if(plugin!=null)return;var group=await(api.getGroupManager().loadGroup("default")).orElseThrow(()->new BridgeError(503,"backend_not_ready","Official initial storage is not ready; existing default group required"));plugin=me.lucko.luckperms.common.api.implementation.ApiGroup.cast(group).getPlugin();registerContextCalculator();}
+    private boolean contextCalculatorRegistered;
+    /**
+     * Teach the official ContextManager the keys this bridge supplies.
+     *
+     * The page's context picker is built from {@code getPotentialContexts()}, which
+     * only knows calculators the platform registered. Ours are resolved in Python,
+     * so without this the picker is empty and every context has to be typed by
+     * hand. Only keys whose values are static belong here: user_id and group_id
+     * differ per session, and publishing them globally would leak one member's
+     * account or room into everybody's editor.
+     */
+    @SuppressWarnings({"unchecked","rawtypes"})
+    void registerContextCalculator() {
+        if(contextCalculatorRegistered)return;
+        try{
+            var calculator=new net.luckperms.api.context.ContextCalculator<Object>(){
+                @Override public void calculate(Object subject,net.luckperms.api.context.ContextConsumer consumer){
+                    // No contribution: these keys arrive with each request, and
+                    // estimating them here would invent context for a subject.
+                }
+                @Override public net.luckperms.api.context.ContextSet estimatePotentialContexts(){
+                    var builder=net.luckperms.api.context.ImmutableContextSet.builder();
+                    builder.add("platform","onebot_v11");
+                    builder.add("role","member");
+                    builder.add("role","admin");
+                    builder.add("role","owner");
+                    return builder.build();
+                }
+            };
+            ((me.lucko.luckperms.common.context.manager.ContextManager)plugin.getContextManager()).registerCalculator(calculator);
+            contextCalculatorRegistered=true;
+        }catch(RuntimeException|LinkageError unavailable){
+            BridgeError.diagnostic("internal","context_calculator");
+        }
+    }    @Override public String luckPermsVersion() {return api.getPluginMetadata().getVersion();}
     @Override public String profile() {return LpProfile.ID;}
     @Override public boolean healthy() {try{
         if(!api.runHealthCheck().isHealthy())return false;
