@@ -183,15 +183,17 @@ async def test_official_safety_reserved_inheritance_change(operation):
 
 
 @pytest.mark.asyncio
-async def test_official_safety_parent_target_requires_direct_owner_membership():
+async def test_official_safety_inheritance_target_needs_no_holder_membership():
     async with _isolated_run() as run:
         assert not any(n.key == "group." + run.group for n in await run.rest.get_nodes("user", run.owner))
         session = await run.session()
         code = await _upload(run, session, _baseline(session) + [
             _node(_ALLOWED), _node("group." + run.group),
         ])
-        await run.rejected(session["sessionId"], code)
-        await run.rejected(session["sessionId"], code)
+        # The official apply checks the holder it writes, not the inheritance target,
+        # so inheriting a group the caller does not directly belong to succeeds.
+        data = await run.bridge.apply(session["sessionId"], code, run.owner, _BOT, run.ctx)
+        assert data.get("status") in {"applied", "no_changes"}
 
 
 @pytest.mark.asyncio

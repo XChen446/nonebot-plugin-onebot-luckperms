@@ -21,7 +21,7 @@ PUBLIC_SELECTORS = {
         r'tests/test_managed_official_integration\.py::test_real_managed_manual_editor_apply_readback_and_replay',
     ),
     'safety': (
-        r'tests/test_editor_official_safety\.py::test_official_safety_(?:owner_and_proposal_code_binding|apply_permission_revoked_after_create|external_snapshot_conflict|parent_target_requires_direct_owner_membership)',
+        r'tests/test_editor_official_safety\.py::test_official_safety_(?:owner_and_proposal_code_binding|apply_permission_revoked_after_create|external_snapshot_conflict|inheritance_target_needs_no_holder_membership)',
         r'tests/test_editor_official_safety\.py::test_official_safety_reserved_inheritance_change\[(?:add|remove)\]',
         r'tests/test_editor_official_safety\.py::test_official_safety_changed_unsupported_inheritance_first_stage\[(?:add|remove)-(?:temporary|false)\]',
     ),

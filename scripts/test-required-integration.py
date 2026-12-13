@@ -66,7 +66,7 @@ SAFETY = {"tests/test_editor_official_safety.py::" + n: cost for n, cost in (
     ("test_official_safety_external_snapshot_conflict", 2),
     ("test_official_safety_reserved_inheritance_change[add]", 2),
     ("test_official_safety_reserved_inheritance_change[remove]", 2),
-    ("test_official_safety_parent_target_requires_direct_owner_membership", 2),
+    ("test_official_safety_inheritance_target_needs_no_holder_membership", 2),
     *[("test_official_safety_changed_unsupported_inheritance_first_stage[" + op + "-" + v + "]", 2)
       for op in ("add", "remove") for v in ("temporary", "false")],
     ("test_official_safety_unknown_session", 0))}
