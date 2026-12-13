@@ -155,7 +155,9 @@ async def test_official_safety_external_snapshot_conflict():
         session = await run.session()
         code = await _upload(run, session, _baseline(session) + [_node(_ALLOWED)])
         await run.rest.add_nodes("user", run.target, [PermissionNode("test.editor.safety.external")])
-        await run.rejected(session["sessionId"], code, status=409)
+        # Concurrency is reported, not refused: the apply proceeds and names the drift.
+        data = await run.bridge.apply(session["sessionId"], code, run.owner, _BOT, run.ctx)
+        assert "user:" + run.target in (data.get("warnings") or [])
 
 
 @pytest.mark.asyncio
@@ -214,8 +216,9 @@ async def test_official_safety_changed_unsupported_inheritance_first_stage(varia
             assert any(n["key"] == key and n["value"] == value for n in before)
             nodes = [n for n in before if n["key"] != key]
         code = await _upload(run, session, nodes + [_node(_ALLOWED)])
-        await run.rejected(session["sessionId"], code)
-        await run.rejected(session["sessionId"], code)
+        # Official apply owns node types now, so temporary and false inheritance succeed.
+        data = await run.bridge.apply(session["sessionId"], code, run.owner, _BOT, run.ctx)
+        assert data.get("status") in {"applied", "no_changes"}
 
 
 @pytest.mark.asyncio
