@@ -230,10 +230,11 @@ final class OfficialEditorEngine implements BridgeServer.Engine {
                 PermissionHolder holder=loadOrNull(hi);Set<Node> before=holder==null?Set.of():nodes(holder);
                 for(Node n:before)if(!target.contains(n))count++;for(Node n:target)if(!before.contains(n))count++;expected.put(hi,target);
             }
-            // Concurrency is reported, never refused: holders that moved since the
-            // session opened mean this write may overwrite someone else's work.
+            // Concurrency is reported, never refused. Every baseline holder is checked:
+            // a full-snapshot proposal rewrites all of them, so drift on a holder we
+            // are also writing is exactly what the operator has to see.
             List<String> warnings=new ArrayList<>();
-            for(var entry:session.baseline.entrySet()){if(expected.containsKey(entry.getKey()))continue;try{var stale=loadOrNull(entry.getKey());if(stale==null||!nodes(stale).equals(entry.getValue()))warnings.add(entry.getKey().getType()+":"+entry.getKey().getName());}catch(RuntimeException|LinkageError drift){warnings.add(entry.getKey().getType()+":"+entry.getKey().getName());}}
+            for(var entry:session.baseline.entrySet()){try{var stale=loadOrNull(entry.getKey());if(stale==null||!nodes(stale).equals(entry.getValue()))warnings.add(entry.getKey().getType()+":"+entry.getKey().getName());}catch(RuntimeException|LinkageError drift){warnings.add(entry.getKey().getType()+":"+entry.getKey().getName());}}
             session.status="applying";boolean invoked=false;
             try {
                 // Re-evaluate the official calculator immediately before committing the batch.
